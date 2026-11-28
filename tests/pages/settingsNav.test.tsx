@@ -145,7 +145,13 @@ describe('<SettingsNav/>', () => {
 
   it('fits every group tab in one row on narrow screens, with no sideways scrolling', () => {
     renderPage();
-    expect(tabs().style.gridTemplateColumns).toBe('repeat(3, minmax(0, 1fr))');
+    // Compare against the DOM's own serialisation of the same value, so the
+    // jsdom 31 bump (#512), which writes `minmax(0px, 1fr)` where jsdom 30
+    // keeps `minmax(0, 1fr)`, doesn't break an otherwise unchanged layout.
+    const expected = document.createElement('div');
+    expected.style.gridTemplateColumns = 'repeat(3, minmax(0, 1fr))';
+    expect(expected.style.gridTemplateColumns).not.toBe('');
+    expect(tabs().style.gridTemplateColumns).toBe(expected.style.gridTemplateColumns);
     expect(tabs().className).not.toMatch(/overflow-x/);
   });
 

@@ -104,6 +104,15 @@ const HISTORY_FIELDS = [
   '_car_power', '_home_excl_car_power',
 ];
 const EMPTY_HISTORY_DATA: Record<string, TimePoint[]> = {};
+// Power Flow chart height (#517). 320px on phones, portrait screens and the
+// default desktop window; on a large landscape screen it grows so the whole
+// Power Flow card fits the window once scrolled to. 14rem ≈ app header +
+// bottom nav + the card's padding and title row, plus ~1rem headroom; the
+// header and nav also grow by the safe-area insets (e.g. an iPad home-screen
+// app). The loading / empty / error placeholders share this box so the layout
+// never jumps between states.
+const POWER_CHART_AREA_CLASS =
+  'h-[320px] lg:landscape:h-[max(320px,calc(100dvh-14rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)))]';
 
 const POWER_SERIES: { key: PowerSeriesKey; label: string; color: string }[] = [
   { key: 'solarPower', label: 'Combined PV', color: '#F59E0B' },
@@ -1017,7 +1026,7 @@ export default function PowerPage() {
   const gridColor = currentGrid < 0 ? '#EF4444' : currentGrid > 0 ? '#38BDF8' : '#8B949E';
 
   return (
-    <div className="flex flex-col gap-4 max-w-5xl mx-auto">
+    <div data-testid="power-page" className="flex flex-col gap-4 max-w-5xl lg:max-w-6xl xl:max-w-7xl mx-auto">
       <div className="flex items-center justify-between gap-3">
         <div>
           <h1 className="text-text-primary text-lg font-semibold font-sans">Power</h1>
@@ -1201,169 +1210,171 @@ export default function PowerPage() {
           <SeriesLegend items={carInChart ? CAR_POWER_CHART_SERIES : POWER_CHART_SERIES} muted={mutedSeries} onToggle={toggleSeries} />
         </div>
 
-        {loading ? (
-          <div className="flex flex-col items-center justify-center h-[320px] gap-4">
-            <div className="w-8 h-8 border-4 border-accent border-t-transparent rounded-full animate-spin" />
-            <p className="text-text-secondary text-sm font-sans">Loading Power History…</p>
-          </div>
-        ) : error ? (
-          <div className="flex items-center justify-center h-[320px] text-red-400 text-sm font-sans">
-            {error}
-          </div>
-        ) : !hasData ? (
-          <div className="flex flex-col items-center justify-center h-[320px] gap-2">
-            <p className="text-text-secondary text-sm font-sans">No Power History for This Range</p>
-            <p className="text-text-secondary/50 text-xs font-sans">
-              History is recorded while the app is running and connected
-            </p>
-          </div>
-        ) : (
-          <ResponsiveContainer width="100%" height={320}>
-            <ComposedChart data={rows} margin={{ top: 10, right: 4, left: -12, bottom: 0 }}>
-              <defs>
+        <div data-testid="power-chart-area" className={POWER_CHART_AREA_CLASS}>
+          {loading ? (
+            <div className="flex flex-col items-center justify-center h-full gap-4">
+              <div className="w-8 h-8 border-4 border-accent border-t-transparent rounded-full animate-spin" />
+              <p className="text-text-secondary text-sm font-sans">Loading Power History…</p>
+            </div>
+          ) : error ? (
+            <div className="flex items-center justify-center h-full text-red-400 text-sm font-sans">
+              {error}
+            </div>
+          ) : !hasData ? (
+            <div className="flex flex-col items-center justify-center h-full gap-2">
+              <p className="text-text-secondary text-sm font-sans">No Power History for This Range</p>
+              <p className="text-text-secondary/50 text-xs font-sans">
+                History is recorded while the app is running and connected
+              </p>
+            </div>
+          ) : (
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={rows} margin={{ top: 10, right: 4, left: -12, bottom: 0 }}>
+                <defs>
+                  {DIRECTIONAL_POWER_SERIES.map((series) => (
+                    <linearGradient
+                      key={series.key}
+                      id={`power-grad-${series.key}`}
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="1"
+                    >
+                      <stop offset="5%" stopColor={series.color} stopOpacity={0.28} />
+                      <stop offset="95%" stopColor={series.color} stopOpacity={0} />
+                    </linearGradient>
+                  ))}
+                </defs>
+                <CartesianGrid {...getHistoryChartGridProps(gridLineWeight)} />
+                <ReferenceLine
+                  yAxisId="power"
+                  y={0}
+                  stroke="rgba(255,255,255,0.28)"
+                  strokeWidth={1.5}
+                />
+                <XAxis
+                  dataKey="t"
+                  type="number"
+                  domain={displayDomain}
+                  ticks={getHistoryXAxisTicks(range, displayDomain)}
+                  tickFormatter={(v: number) => formatHistoryXAxisTick(v, range)}
+                  stroke="#8B949E"
+                  tick={{ fontSize: 11, style: { fontWeight: 700 } }}
+                  tickLine={false}
+                  axisLine={false}
+                  minTickGap={getHistoryXAxisMinTickGap(range)}
+                />
+                <YAxis
+                  yAxisId="power"
+                  stroke="#8B949E"
+                  tick={{ fontSize: 11, style: { fontWeight: 700 } }}
+                  tickLine={false}
+                  axisLine={false}
+                  domain={yDomain}
+                  tickFormatter={(v: number) => formatAxisWatts(v)}
+                />
+                <YAxis
+                  yAxisId="soc"
+                  orientation="right"
+                  width={36}
+                  stroke={SOC_SERIES.color}
+                  tick={{ fontSize: 11, style: { fontWeight: 700 }, fill: SOC_SERIES.color }}
+                  tickLine={false}
+                  axisLine={false}
+                  domain={[0, 100]}
+                  tickFormatter={(v: number) => formatAxisPercent(v)}
+                />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#21262D',
+                    border: '1px solid rgba(255,255,255,0.1)',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                    color: '#F0F6FC',
+                  }}
+                  labelFormatter={(v) => {
+                    const n = typeof v === 'number' ? v : Number(v);
+                    return new Date(n).toLocaleString();
+                  }}
+                  formatter={(value, name) => {
+                    const n = typeof value === 'number' ? value : Number(value);
+                    const key = String(name) as PowerChartKey;
+                    if (key === SOC_SERIES.key) {
+                      return [formatAxisPercent(n), SOC_SERIES.label];
+                    }
+                    if (String(name) === 'housePower') return [formatPower(Math.abs(n)), HOUSE_POWER_LABEL];
+                    if (key === CAR_POWER_SERIES.key) return [formatPower(Math.abs(n)), CAR_POWER_SERIES.label];
+                    const label = POWER_SERIES.find((series) => series.key === key)?.label ?? name;
+                    const batteryDirection = n < 0 ? 'Charge' : n > 0 ? 'Discharge' : '';
+                    const gridDirection = n < 0 ? 'Export' : n > 0 ? 'Import' : '';
+                    const displayLabel = key === 'batteryPower' && batteryDirection
+                      ? 'Battery ' + batteryDirection
+                      : key === 'gridPower' && gridDirection
+                        ? 'Grid ' + gridDirection
+                        : label;
+                    return [formatPower(Math.abs(n)), displayLabel];
+                  }}
+                />
                 {DIRECTIONAL_POWER_SERIES.map((series) => (
-                  <linearGradient
+                  <Area
                     key={series.key}
-                    id={`power-grad-${series.key}`}
-                    x1="0"
-                    y1="0"
-                    x2="0"
-                    y2="1"
-                  >
-                    <stop offset="5%" stopColor={series.color} stopOpacity={0.28} />
-                    <stop offset="95%" stopColor={series.color} stopOpacity={0} />
-                  </linearGradient>
+                    yAxisId="power"
+                    type="monotone"
+                    dataKey={series.key}
+                    stroke={series.color}
+                    fill={`url(#power-grad-${series.key})`}
+                    opacity={getSeriesOpacity(mutedSeries[series.key] ?? false)}
+                    strokeWidth={2}
+                    dot={false}
+                    isAnimationActive={false}
+                    connectNulls
+                  />
                 ))}
-              </defs>
-              <CartesianGrid {...getHistoryChartGridProps(gridLineWeight)} />
-              <ReferenceLine
-                yAxisId="power"
-                y={0}
-                stroke="rgba(255,255,255,0.28)"
-                strokeWidth={1.5}
-              />
-              <XAxis
-                dataKey="t"
-                type="number"
-                domain={displayDomain}
-                ticks={getHistoryXAxisTicks(range, displayDomain)}
-                tickFormatter={(v: number) => formatHistoryXAxisTick(v, range)}
-                stroke="#8B949E"
-                tick={{ fontSize: 11, style: { fontWeight: 700 } }}
-                tickLine={false}
-                axisLine={false}
-                minTickGap={getHistoryXAxisMinTickGap(range)}
-              />
-              <YAxis
-                yAxisId="power"
-                stroke="#8B949E"
-                tick={{ fontSize: 11, style: { fontWeight: 700 } }}
-                tickLine={false}
-                axisLine={false}
-                domain={yDomain}
-                tickFormatter={(v: number) => formatAxisWatts(v)}
-              />
-              <YAxis
-                yAxisId="soc"
-                orientation="right"
-                width={36}
-                stroke={SOC_SERIES.color}
-                tick={{ fontSize: 11, style: { fontWeight: 700 }, fill: SOC_SERIES.color }}
-                tickLine={false}
-                axisLine={false}
-                domain={[0, 100]}
-                tickFormatter={(v: number) => formatAxisPercent(v)}
-              />
-              <Tooltip
-                contentStyle={{
-                  backgroundColor: '#21262D',
-                  border: '1px solid rgba(255,255,255,0.1)',
-                  borderRadius: '8px',
-                  fontSize: '12px',
-                  color: '#F0F6FC',
-                }}
-                labelFormatter={(v) => {
-                  const n = typeof v === 'number' ? v : Number(v);
-                  return new Date(n).toLocaleString();
-                }}
-                formatter={(value, name) => {
-                  const n = typeof value === 'number' ? value : Number(value);
-                  const key = String(name) as PowerChartKey;
-                  if (key === SOC_SERIES.key) {
-                    return [formatAxisPercent(n), SOC_SERIES.label];
-                  }
-                  if (String(name) === 'housePower') return [formatPower(Math.abs(n)), HOUSE_POWER_LABEL];
-                  if (key === CAR_POWER_SERIES.key) return [formatPower(Math.abs(n)), CAR_POWER_SERIES.label];
-                  const label = POWER_SERIES.find((series) => series.key === key)?.label ?? name;
-                  const batteryDirection = n < 0 ? 'Charge' : n > 0 ? 'Discharge' : '';
-                  const gridDirection = n < 0 ? 'Export' : n > 0 ? 'Import' : '';
-                  const displayLabel = key === 'batteryPower' && batteryDirection
-                    ? 'Battery ' + batteryDirection
-                    : key === 'gridPower' && gridDirection
-                      ? 'Grid ' + gridDirection
-                      : label;
-                  return [formatPower(Math.abs(n)), displayLabel];
-                }}
-              />
-              {DIRECTIONAL_POWER_SERIES.map((series) => (
-                <Area
-                  key={series.key}
-                  yAxisId="power"
+                {HOME_POWER_SERIES && (
+                  <Line
+                    yAxisId="power"
+                    type="monotone"
+                    dataKey={carInChart ? 'housePower' : HOME_POWER_SERIES.key}
+                    stroke={HOME_POWER_SERIES.color}
+                    opacity={getSeriesOpacity(mutedSeries[HOME_POWER_SERIES.key] ?? false)}
+                    strokeWidth={3}
+                    dot={false}
+                    activeDot={mutedSeries[HOME_POWER_SERIES.key] ? false : { r: 4 }}
+                    isAnimationActive={false}
+                    connectNulls
+                  />
+                )}
+                {carInChart && (
+                  <Line
+                    yAxisId="power"
+                    type="monotone"
+                    dataKey={CAR_POWER_SERIES.key}
+                    stroke={CAR_POWER_SERIES.color}
+                    opacity={getSeriesOpacity(mutedSeries[CAR_POWER_SERIES.key] ?? false)}
+                    strokeWidth={3}
+                    dot={false}
+                    activeDot={mutedSeries[CAR_POWER_SERIES.key] ? false : { r: 4 }}
+                    isAnimationActive={false}
+                    connectNulls
+                  />
+                )}
+                <Line
+                  yAxisId="soc"
                   type="monotone"
-                  dataKey={series.key}
-                  stroke={series.color}
-                  fill={`url(#power-grad-${series.key})`}
-                  opacity={getSeriesOpacity(mutedSeries[series.key] ?? false)}
+                  dataKey={SOC_SERIES.key}
+                  stroke={SOC_SERIES.color}
+                  opacity={getSeriesOpacity(mutedSeries[SOC_SERIES.key] ?? false)}
                   strokeWidth={2}
+                  strokeDasharray="5 4"
                   dot={false}
+                  activeDot={mutedSeries[SOC_SERIES.key] ? false : { r: 4 }}
                   isAnimationActive={false}
                   connectNulls
                 />
-              ))}
-              {HOME_POWER_SERIES && (
-                <Line
-                  yAxisId="power"
-                  type="monotone"
-                  dataKey={carInChart ? 'housePower' : HOME_POWER_SERIES.key}
-                  stroke={HOME_POWER_SERIES.color}
-                  opacity={getSeriesOpacity(mutedSeries[HOME_POWER_SERIES.key] ?? false)}
-                  strokeWidth={3}
-                  dot={false}
-                  activeDot={mutedSeries[HOME_POWER_SERIES.key] ? false : { r: 4 }}
-                  isAnimationActive={false}
-                  connectNulls
-                />
-              )}
-              {carInChart && (
-                <Line
-                  yAxisId="power"
-                  type="monotone"
-                  dataKey={CAR_POWER_SERIES.key}
-                  stroke={CAR_POWER_SERIES.color}
-                  opacity={getSeriesOpacity(mutedSeries[CAR_POWER_SERIES.key] ?? false)}
-                  strokeWidth={3}
-                  dot={false}
-                  activeDot={mutedSeries[CAR_POWER_SERIES.key] ? false : { r: 4 }}
-                  isAnimationActive={false}
-                  connectNulls
-                />
-              )}
-              <Line
-                yAxisId="soc"
-                type="monotone"
-                dataKey={SOC_SERIES.key}
-                stroke={SOC_SERIES.color}
-                opacity={getSeriesOpacity(mutedSeries[SOC_SERIES.key] ?? false)}
-                strokeWidth={2}
-                strokeDasharray="5 4"
-                dot={false}
-                activeDot={mutedSeries[SOC_SERIES.key] ? false : { r: 4 }}
-                isAnimationActive={false}
-                connectNulls
-              />
-            </ComposedChart>
-          </ResponsiveContainer>
-        )}
+              </ComposedChart>
+            </ResponsiveContainer>
+          )}
+        </div>
       </div>
     </div>
   );

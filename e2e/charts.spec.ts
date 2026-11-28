@@ -128,3 +128,71 @@ test.describe('Chart legends', () => {
     await expectLegendToggle(page.getByRole('button', { name: 'Charge' }).first());
   });
 });
+
+// Issue #517 (discussion #516): on a large landscape screen the Power Flow
+// chart grows so its card fills the window, and the page uses more width;
+// phones, portrait screens and the default desktop window keep 320px / 1024px.
+test.describe('Power chart sizing', () => {
+  async function measure(page: Page) {
+    await page.goto('/#/power');
+    await expect(page.getByRole('heading', { name: 'Power Flow' })).toBeVisible();
+    return page.evaluate(() => {
+      const box = (el: Element | null) => el?.getBoundingClientRect() ?? null;
+      const area = document.querySelector('[data-testid="power-chart-area"]');
+      return {
+        area: box(area),
+        card: box(area?.parentElement ?? null),
+        page: box(document.querySelector('[data-testid="power-page"]')),
+        header: box(document.querySelector('header')),
+        nav: box(document.querySelector('nav')),
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      };
+    });
+  }
+
+  test('fills a large landscape window', async ({ page }) => {
+    await page.setViewportSize({ width: 1600, height: 900 });
+    const m = await measure(page);
+    expect(m.area!.height).toBeGreaterThan(600);
+    expect(m.page!.width).toBeGreaterThan(1024);
+    expect(m.scrollWidth).toBeLessThanOrEqual(m.innerWidth);
+
+    // Scrolled to, the whole card sits between the sticky header and the
+    // bottom nav: nothing hidden under either.
+    const edges = await page.evaluate(() => {
+      const card = document.querySelector('[data-testid="power-chart-area"]')!.parentElement!;
+      // The card is the last thing on the page: scroll to the end, as a user
+      // would, on whichever element scrolls (the document or <main>).
+      for (const el of [document.scrollingElement!, document.querySelector('main')!]) {
+        el.scrollTop = el.scrollHeight;
+      }
+      return {
+        card: card.getBoundingClientRect().toJSON() as DOMRect,
+        header: document.querySelector('header')!.getBoundingClientRect().toJSON() as DOMRect,
+        nav: document.querySelector('nav')!.getBoundingClientRect().toJSON() as DOMRect,
+      };
+    });
+    expect(edges.card.top).toBeGreaterThanOrEqual(edges.header.bottom);
+    expect(edges.card.bottom).toBeLessThanOrEqual(edges.nav.top);
+  });
+
+  test('never shrinks below 320px on a short landscape window', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 500 });
+    const m = await measure(page);
+    expect(m.area!.height).toBe(320);
+  });
+
+  test('keeps 320px and the 1024px cap in the default desktop window', async ({ page }) => {
+    await page.setViewportSize({ width: 940, height: 975 });
+    const m = await measure(page);
+    expect(m.area!.height).toBe(320);
+    expect(m.page!.width).toBeLessThanOrEqual(1024);
+  });
+
+  test('keeps 320px on a wide portrait screen', async ({ page }) => {
+    await page.setViewportSize({ width: 1080, height: 1920 });
+    const m = await measure(page);
+    expect(m.area!.height).toBe(320);
+  });
+});
