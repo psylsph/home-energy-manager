@@ -620,6 +620,9 @@ pub struct AppState {
     /// it while holding the detector lock so a poll cycle can reject stale
     /// write-back even when both the old and reset detector happen to be Idle.
     pub timed_export_rearm_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The other controller's export set-up last reported, so one clash is
+    /// logged and alerted once (issue #501).
+    pub export_clash: Arc<Mutex<crate::inverter::export_clash::ExportClashMemory>>,
     /// Whether cosy charging is currently active (force-charging in a slot).
     pub cosy_active: Arc<Mutex<bool>>,
     /// The Cosy slot already notified about as blocked, so a slot raises one
@@ -894,6 +897,9 @@ impl AppState {
                 crate::inverter::state_machines::TimedExportRearmDetector::default(),
             )),
             timed_export_rearm_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            export_clash: Arc::new(Mutex::new(
+                crate::inverter::export_clash::ExportClashMemory::default(),
+            )),
             timed_export_config: Arc::new(Mutex::new({
                 let settings = crate::settings::Settings::load();
                 crate::inverter::state_machines::TimedExportConfig {
@@ -4272,6 +4278,8 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                     let timed_export_previous_repair_read = timed_export_repair_reads.begin_poll();
                     let invalid_timed_export_previous_read =
                         invalid_timed_export_reads.begin_poll();
+                    // A clash's charging-off read lives one poll too (#501).
+                    state.export_clash.lock().await.begin_poll();
                     // Capture version BEFORE the poll to detect changes that
                     // happen during the poll (API bumps version while we read).
                     // NOTE: this is the INSTANTANEOUS version, not a stored
@@ -5376,6 +5384,13 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                     // that readback is exactly what re-arming
                                     // firmware leaves behind outside a
                                     // window.
+                                    // Every read, so a clash's alert knows
+                                    // whether charging was on before it (#501).
+                                    state
+                                        .export_clash
+                                        .lock()
+                                        .await
+                                        .observe_read(&snapshot, chrono::Utc::now().timestamp());
                                     let managed_schedule_live =
                                         state.timed_export_config.lock().await.schedule_enabled;
                                     if reaches_battery
@@ -5418,6 +5433,28 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         };
                                         let mut te_state = te_state_at_decision.clone();
                                         let mut te_rearm = te_rearm_at_decision.clone();
+
+                                        // Standing back from another
+                                        // controller's export set-up (issue
+                                        // #501): log it once, and alert when
+                                        // it has stopped a charge.
+                                        if let Some(other) =
+                                            crate::inverter::state_machines::stands_back_for_other_export(
+                                                &te_config,
+                                                &te_state,
+                                                &snapshot,
+                                                minute_of_day,
+                                            )
+                                        {
+                                            crate::inverter::export_clash::note_export_clash(
+                                                &state,
+                                                &snapshot,
+                                                minute_of_day,
+                                                &other,
+                                                crate::inverter::export_clash::ClashRead::Poll,
+                                            )
+                                            .await;
+                                        }
 
                                         let repair_confirmed = timed_export_repair_reads.judge(
                                             timed_export_previous_repair_read,
@@ -5495,9 +5532,14 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                                 minute_of_day,
                                             );
                                             let hem_boundary_write_pending = te_state.is_boundary_pending();
-                                            let rearm_confirmed = te_rearm.observe(
+                                            // Another controller's imminent
+                                            // export set-up isn't firmware
+                                            // re-arming HR59 (issue #501).
+                                            let rearm_confirmed = crate::inverter::state_machines::observe_rearm(
+                                                &mut te_rearm,
                                                 outside_window,
-                                                snapshot.enable_discharge,
+                                                &snapshot,
+                                                minute_of_day,
                                                 hem_boundary_write_pending,
                                             );
                                             if rearm_confirmed {

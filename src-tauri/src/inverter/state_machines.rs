@@ -2561,6 +2561,7 @@ pub struct TimedExportConfig {
 }
 
 /// Decision output from the Timed Export state machine.
+#[derive(Debug)]
 pub struct TimedExportDecision {
     /// New state after evaluation.
     pub new_state: TimedExportState,
@@ -2681,11 +2682,47 @@ pub struct RepairReadContext {
     pub repair_confirmed: bool,
 }
 
+/// Whether HEM's own export may be what has the inverter armed (issue #501):
+/// entering, in, paused in or leaving a window, or errored inside one. HEM's
+/// own arm reads just like another controller's, so it is never stood back
+/// from; only `Off`, `Configured` and an `Error` outside HEM's windows are.
+pub fn hem_export_may_be_armed(
+    state: &TimedExportState,
+    hem_slots: &[ScheduleSlot],
+    minute_of_day: u16,
+) -> bool {
+    let _ = (hem_slots, minute_of_day);
+    !matches!(state, TimedExportState::Off | TimedExportState::Configured)
+}
+
+/// The other controller's slot HEM's enabled schedule stands back from
+/// (issue #501): before HEM's own window, with HEM's own export not armed
+/// ([`hem_export_may_be_armed`]), the inverter reads set up for an export
+/// that is running or about to start. No Eco repair or error retry is
+/// written over it; HEM still arms when its window opens.
+pub fn stands_back_for_other_export(
+    config: &TimedExportConfig,
+    state: &TimedExportState,
+    snapshot: &InverterSnapshot,
+    minute_of_day: u16,
+) -> Option<ScheduleSlot> {
+    let schedule_live =
+        config.schedule_enabled && config.slots.iter().any(ScheduleSlot::is_configured);
+    if !schedule_live
+        || hem_export_may_be_armed(state, &config.slots, minute_of_day)
+        || is_in_export_window(&config.slots, minute_of_day)
+    {
+        return None;
+    }
+    crate::inverter::export_clash::export_set_up_imminent(snapshot, minute_of_day)
+}
+
 /// Whether this read meets an outside-window repair condition of
 /// [`check_timed_export`], judged from the machine state before the decision:
 /// a stopped schedule parked in `Off` reading non-Eco with no physical slot
 /// (and no stop of HEM's own pending), or an enabled schedule in `Off` or
-/// `Configured` reading non-Eco outside every window. The one source for both
+/// `Configured` reading non-Eco outside every window and not standing back
+/// from another controller's imminent export. The one source for both
 /// the decision's repair branches and the poll loop's two-read memory, so a
 /// legitimate export (another controller's slot, an in-window export) never
 /// counts as the first of two reads (issue #501).
@@ -2709,6 +2746,7 @@ pub fn outside_window_repair_candidate(
     } else {
         matches!(state, TimedExportState::Off | TimedExportState::Configured)
             && !is_in_export_window(&config.slots, minute_of_day)
+            && stands_back_for_other_export(config, state, snapshot, minute_of_day).is_none()
     }
 }
 
@@ -2784,6 +2822,25 @@ impl RepairReads {
     pub fn forget(&mut self) {
         self.last = None;
     }
+}
+
+/// Feed one poll's read to the re-arm detector (issue #289). A read showing
+/// another controller's export set-up about to run proves nothing either way,
+/// like one taken while HEM's own boundary writes are in flight: it is
+/// neither firmware re-arming HR59 nor HEM's exit landing (issue #501).
+pub(crate) fn observe_rearm(
+    detector: &mut TimedExportRearmDetector,
+    outside_window: bool,
+    snapshot: &InverterSnapshot,
+    minute_of_day: u16,
+    hem_boundary_write_pending: bool,
+) -> bool {
+    let _ = minute_of_day;
+    detector.observe(
+        outside_window,
+        snapshot.enable_discharge,
+        hem_boundary_write_pending,
+    )
 }
 
 /// What a read showed of the registers behind the outside-window repairs, for
@@ -2986,6 +3043,17 @@ pub fn check_timed_export(
     // Outside-window repairs need two non-Eco reads in a row (issue #501),
     // and never run while the re-arm detector is holding writes to watch.
     let repair_confirmed = repair_confirmed && !rearm_observation_in_progress;
+    // Another controller's export set-up about to run is left alone before
+    // HEM's own window (issue #501, 27 Nov). Judged from the state before
+    // this decision, as the repair candidate is.
+    let standing_back =
+        stands_back_for_other_export(config, state, snapshot, minute_of_day).is_some();
+    // A repair that does go ahead over an export set up a little further
+    // ahead says how far, so a controller preparing earlier than the lead
+    // shows in the log.
+    let near_miss = crate::inverter::export_clash::near_miss_note(snapshot, minute_of_day)
+        .map(|note| format!("; {note}"))
+        .unwrap_or_default();
 
     let quiet = |st: &TimedExportState| TimedExportDecision {
         new_state: st.clone(),
@@ -3142,6 +3210,9 @@ pub fn check_timed_export(
                     log_message: Some("Timed Export blocked by Pause Discharge".to_string()),
                     is_exit_transition: false,
                 }
+            } else if standing_back {
+                *state = TimedExportState::Configured;
+                quiet(state)
             } else if !eco_confirmed && repair_confirmed {
                 // Startup outside a window with registers left over from an
                 // export (previous process stopped mid-window): repair. A
@@ -3155,7 +3226,7 @@ pub fn check_timed_export(
                     new_state: state.clone(),
                     writes: build_timed_export_exit_writes(device_type, config),
                     log_message: Some(format!(
-                        "Timed Export: startup repair — export-armed outside window ({})",
+                        "Timed Export: startup repair — export-armed outside window ({}){near_miss}",
                         readback_detail(snapshot)
                     )),
                     is_exit_transition: true,
@@ -3193,6 +3264,8 @@ pub fn check_timed_export(
                         build_timed_export_entry_writes(device_type, config),
                     )
                 }
+            } else if standing_back {
+                quiet(state)
             } else if !eco_confirmed && repair_confirmed {
                 // Outside a window but registers say maximum-power export is
                 // still armed — another controller, a failed exit, or firmware
@@ -3206,7 +3279,7 @@ pub fn check_timed_export(
                     new_state: state.clone(),
                     writes: build_timed_export_exit_writes(device_type, config),
                     log_message: Some(format!(
-                        "Timed Export: repair — export-armed outside window ({})",
+                        "Timed Export: repair — export-armed outside window ({}){near_miss}",
                         readback_detail(snapshot)
                     )),
                     is_exit_transition: true,
@@ -3441,6 +3514,15 @@ pub fn check_timed_export(
                     "Timed Export: retrying entry after an earlier error",
                     build_timed_export_entry_writes(device_type, config),
                 )
+            } else if standing_back {
+                // Another controller's export is about to run (#501): the
+                // exit retry would write Eco over it. Retry once it's gone.
+                *state = TimedExportState::Error {
+                    reason,
+                    recoverable: true,
+                    polls,
+                };
+                quiet(state)
             } else {
                 exiting_decision(
                     state,
@@ -8719,6 +8801,273 @@ mod tests {
             &eco_snapshot(),
             6 * 60 + 50
         ));
+    }
+
+    // ---- 27 Nov: another controller's export set-up (issue #501) ----
+
+    /// The inverter as Axle left it at 14:50 on 27 Nov: Eco off, discharge
+    /// on, discharge slot 1 15:00-16:00, AC charging off inside the
+    /// 13:00-15:59 charge slot.
+    fn axle_armed_snapshot(inverter_time: &str) -> InverterSnapshot {
+        let mut snap = InverterSnapshot {
+            enable_charge: false,
+            inverter_time: inverter_time.into(),
+            ..export_armed_snapshot()
+        };
+        snap.discharge_slots[0] = ScheduleSlot {
+            enabled: true,
+            start_hour: 15,
+            start_minute: 0,
+            end_hour: 16,
+            end_minute: 0,
+            target_soc: 4,
+        };
+        snap.charge_slots[0] = ScheduleSlot {
+            enabled: true,
+            start_hour: 13,
+            start_minute: 0,
+            end_hour: 15,
+            end_minute: 59,
+            target_soc: 100,
+        };
+        snap
+    }
+
+    /// HEM's Saving Session booking for the same 15:00-16:00.
+    fn saving_session_config() -> TimedExportConfig {
+        TimedExportConfig {
+            slots: vec![ScheduleSlot {
+                enabled: true,
+                start_hour: 15,
+                start_minute: 0,
+                end_hour: 16,
+                end_minute: 0,
+                target_soc: 20,
+            }],
+            ..issue_501_config()
+        }
+    }
+
+    fn decide_at(
+        snap: &InverterSnapshot,
+        state: &mut TimedExportState,
+        minute: u16,
+    ) -> TimedExportDecision {
+        check_timed_export(
+            snap,
+            &saving_session_config(),
+            state,
+            minute,
+            DeviceType::Gen2Hybrid,
+            TimedExportWriteOutcome::NoneIssued,
+            RepairReadContext {
+                rearm_observation_in_progress: false,
+                repair_confirmed: true,
+            },
+        )
+    }
+
+    #[test]
+    fn an_error_retry_leaves_another_controllers_imminent_export_alone() {
+        // Second code review of #501: a recoverable Error retries its exit
+        // after 30 polls. Outside HEM's window that retry is an Eco write
+        // too, and must stand back from Axle's set-up like the repairs do.
+        let error = |polls| TimedExportState::Error {
+            reason: "earlier exit not confirmed".into(),
+            recoverable: true,
+            polls,
+        };
+        let axle = axle_armed_snapshot("2026-11-27 14:50:42");
+        let mut state = error(TIMED_EXPORT_ERROR_RETRY_POLLS - 1);
+        let decision = decide_at(&axle, &mut state, 14 * 60 + 50);
+        assert!(decision.writes.is_empty(), "{decision:?}");
+        assert!(
+            matches!(
+                state,
+                TimedExportState::Error {
+                    recoverable: true,
+                    ..
+                }
+            ),
+            "{state:?}"
+        );
+        assert!(
+            stands_back_for_other_export(&saving_session_config(), &state, &axle, 14 * 60 + 50)
+                .is_some(),
+            "and the clash is noted"
+        );
+        // Further ahead the retry still goes out, so a stale arm is cleared.
+        let mut state = error(TIMED_EXPORT_ERROR_RETRY_POLLS - 1);
+        let decision = decide_at(&axle, &mut state, 14 * 60 + 15);
+        assert!(!decision.writes.is_empty(), "{decision:?}");
+    }
+
+    #[test]
+    fn another_controllers_imminent_export_is_not_a_repair_candidate() {
+        let config = saving_session_config();
+        let axle = axle_armed_snapshot("2026-11-27 14:50:42");
+        for state in [TimedExportState::Off, TimedExportState::Configured] {
+            assert!(
+                !outside_window_repair_candidate(&config, &state, &axle, 14 * 60 + 50),
+                "{state:?}: ten minutes before its slot"
+            );
+            assert!(
+                outside_window_repair_candidate(&config, &state, &axle, 14 * 60 + 20),
+                "{state:?}: forty minutes ahead is still repaired"
+            );
+            assert!(
+                outside_window_repair_candidate(
+                    &config,
+                    &state,
+                    &export_armed_snapshot(),
+                    14 * 60 + 50
+                ),
+                "{state:?}: slotless is still repaired"
+            );
+        }
+    }
+
+    #[test]
+    fn timed_export_leaves_another_controllers_imminent_export_alone() {
+        let axle = axle_armed_snapshot("2026-11-27 14:50:42");
+        for start in [TimedExportState::Off, TimedExportState::Configured] {
+            let mut state = start.clone();
+            let decision = decide_at(&axle, &mut state, 14 * 60 + 50);
+            assert!(decision.writes.is_empty(), "{start:?}: {decision:?}");
+            assert!(!decision.is_exit_transition, "{start:?}");
+            assert_eq!(state, TimedExportState::Configured, "{start:?}");
+        }
+    }
+
+    #[test]
+    fn hem_still_arms_its_own_window_over_another_controllers_set_up() {
+        let axle = axle_armed_snapshot("2026-11-27 15:00:30");
+        let mut state = TimedExportState::Configured;
+        let decision = decide_at(&axle, &mut state, 15 * 60);
+        assert!(!decision.writes.is_empty(), "{decision:?}");
+        assert!(
+            matches!(state, TimedExportState::Entering { .. }),
+            "{state:?}"
+        );
+    }
+
+    #[test]
+    fn another_controllers_set_up_left_after_its_slot_is_repaired() {
+        let axle = axle_armed_snapshot("2026-11-27 16:05:00");
+        let mut state = TimedExportState::Configured;
+        let decision = decide_at(&axle, &mut state, 16 * 60 + 5);
+        assert!(decision.is_exit_transition, "{decision:?}");
+        assert!(!decision.writes.is_empty());
+    }
+
+    #[test]
+    fn a_repair_over_an_export_set_up_further_ahead_says_how_far() {
+        let axle = axle_armed_snapshot("2026-11-27 14:15:00");
+        let mut state = TimedExportState::Configured;
+        let decision = decide_at(&axle, &mut state, 14 * 60 + 15);
+        assert!(decision.is_exit_transition, "{decision:?}");
+        let message = decision.log_message.expect("the repair is logged");
+        assert!(
+            message.contains("set up 45 min before its slot (15:00-16:00)"),
+            "{message}"
+        );
+
+        // Slotless: nothing to measure from.
+        let mut state = TimedExportState::Configured;
+        let decision = decide_at(&export_armed_snapshot(), &mut state, 14 * 60 + 15);
+        let message = decision.log_message.expect("the repair is logged");
+        assert!(!message.contains("before its slot"), "{message}");
+    }
+
+    #[test]
+    fn a_deferred_read_never_counts_as_the_first_of_two() {
+        let config = saving_session_config();
+        let state = TimedExportState::Configured;
+        let mut reads = RepairReads::default();
+        let judge = |reads: &mut RepairReads, time: &str, minute: u16| {
+            let snap = axle_armed_snapshot(time);
+            let previous = reads.begin_poll();
+            let candidate = outside_window_repair_candidate(&config, &state, &snap, minute);
+            reads.judge(previous, candidate, &snap)
+        };
+        // 14:59 stands back, so the first read after the slot starts a new pair.
+        assert!(!judge(&mut reads, "2026-11-27 14:59:50", 14 * 60 + 59));
+        assert!(!judge(&mut reads, "2026-11-27 16:00:20", 16 * 60));
+        assert!(judge(&mut reads, "2026-11-27 16:00:55", 16 * 60));
+    }
+
+    #[test]
+    fn another_controllers_arm_is_not_firmware_rearm_evidence() {
+        let axle = axle_armed_snapshot("2026-11-27 14:50:42");
+        let firmware = InverterSnapshot {
+            battery_power_mode: 1,
+            ..axle.clone()
+        };
+        let landed = InverterSnapshot {
+            enable_discharge: false,
+            ..firmware.clone()
+        };
+        let mut detector = TimedExportRearmDetector::default();
+        detector.note_exit_written();
+        observe_rearm(&mut detector, true, &landed, 14 * 60 + 40, false);
+        for minute in 14 * 60 + 41..14 * 60 + 50 {
+            assert!(!observe_rearm(&mut detector, true, &axle, minute, false));
+        }
+        // 45 minutes ahead is no imminent set-up, so it counts as before;
+        // so does firmware re-arm, which sets HR59 but leaves Eco (HR27=1).
+        let mut detector = TimedExportRearmDetector::default();
+        detector.note_exit_written();
+        observe_rearm(&mut detector, true, &landed, 14 * 60 + 10, false);
+        let counted: Vec<bool> = [(&axle, 15), (&firmware, 16), (&firmware, 17)]
+            .into_iter()
+            .map(|(snap, m)| observe_rearm(&mut detector, true, snap, 14 * 60 + m, false))
+            .collect();
+        assert_eq!(counted, [false, false, true]);
+    }
+
+    #[test]
+    fn another_controllers_set_up_never_confirms_hems_exit() {
+        // Code review of #501: HEM exits its 14:00-14:30 window but the first
+        // read still shows discharge on, with Axle's 15:00 slot 20 minutes
+        // away. That read must not count as "our exit landed", or later
+        // firmware-looking reads could confirm re-arm firmware that isn't.
+        let axle = axle_armed_snapshot("2026-11-27 14:40:02");
+        let mut detector = TimedExportRearmDetector::default();
+        detector.note_exit_written();
+        assert!(!observe_rearm(
+            &mut detector,
+            true,
+            &axle,
+            14 * 60 + 40,
+            false
+        ));
+        let firmware_looking = InverterSnapshot {
+            battery_power_mode: 1,
+            ..axle
+        };
+        for minute in [14 * 60 + 41, 14 * 60 + 42, 14 * 60 + 43] {
+            assert!(
+                !observe_rearm(&mut detector, true, &firmware_looking, minute, false),
+                "the exit was never seen to land, so nothing counts at {minute}"
+            );
+        }
+        // Once the exit is seen to land, firmware re-arming still counts.
+        let landed = InverterSnapshot {
+            enable_discharge: false,
+            ..firmware_looking.clone()
+        };
+        assert!(!observe_rearm(
+            &mut detector,
+            true,
+            &landed,
+            14 * 60 + 44,
+            false
+        ));
+        let confirmed: Vec<bool> = [45, 46, 47]
+            .into_iter()
+            .map(|m| observe_rearm(&mut detector, true, &firmware_looking, 14 * 60 + m, false))
+            .collect();
+        assert_eq!(confirmed, [false, false, true]);
     }
 
     #[test]

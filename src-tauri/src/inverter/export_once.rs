@@ -3031,6 +3031,103 @@ mod tests {
         .await;
     }
 
+    #[tokio::test]
+    async fn a_session_applied_over_another_controllers_set_up_leaves_it_alone() {
+        // Issue #501, 27 Nov: at 14:50 Axle got the inverter ready for its
+        // 15:00 export (Eco off, slot 15:00-16:00, discharge on, AC charge
+        // off). HEM's Saving Session for the same hour then applied and wrote
+        // Eco over it, and the battery ran the house until 15:00.
+        with_isolated_config_dir_async(|| async {
+            let mock = NtfyMock::spawn().await;
+            let state = make_state().await;
+            alerts_to(&state, &mock).await;
+            {
+                let mut snapshot = state.latest_snapshot.lock().await;
+                let snapshot = snapshot.as_mut().unwrap();
+                snapshot.device_type = DeviceType::Gen2Hybrid;
+                snapshot.battery_reserve = 4;
+                snapshot.battery_power_mode = 0;
+                snapshot.enable_discharge = true;
+                snapshot.enable_charge = false;
+                snapshot.discharge_slots[0] = sched(15, 0, 16, 0, 4);
+                snapshot.charge_slots[0] = sched(13, 0, 15, 59, 100);
+            }
+            state
+                .timed_export_config
+                .lock()
+                .await
+                .device_rearm_confirmed = true;
+            store(vec![ExportOnceEvent {
+                source: "saving_session:9".to_string(),
+                ..event("e1", 1, "2026-11-27 15:00", "2026-11-27 16:00")
+            }]);
+
+            // Charging was on until Axle switched it off at 14:50.
+            {
+                let charging = InverterSnapshot {
+                    enable_charge: true,
+                    ..state.latest_snapshot.lock().await.clone().unwrap()
+                };
+                state
+                    .export_clash
+                    .lock()
+                    .await
+                    .observe_read(&charging, chrono::Utc::now().timestamp() - 600);
+            }
+            set_clock(&state, "2026-11-27 14:50").await;
+            run_tick(&state).await;
+
+            assert!(stored("e1").applied, "the booking still applies");
+            assert!(reserve_written(&state, 20).await, "and raises its floor");
+            let touched: Vec<_> = queued_writes(&state)
+                .await
+                .into_iter()
+                .filter(|(address, _)| {
+                    *address == crate::modbus::registers::HR_BATTERY_POWER_MODE
+                        || *address == crate::modbus::registers::HR_ENABLE_DISCHARGE
+                })
+                .collect();
+            assert!(touched.is_empty(), "no Eco over Axle's set-up: {touched:?}");
+
+            // The next two polls read the same set-up from fresh frames,
+            // which confirms it and sends the alert.
+            for clock in ["14:51:20", "14:52:20"] {
+                let next_read = {
+                    let mut snapshot = state.latest_snapshot.lock().await;
+                    let snapshot = snapshot.as_mut().unwrap();
+                    snapshot.inverter_time = format!("2026-11-27 {clock}");
+                    snapshot.clone()
+                };
+                state.export_clash.lock().await.begin_poll();
+                crate::inverter::export_clash::note_export_clash(
+                    &state,
+                    &next_read,
+                    14 * 60 + 51,
+                    &next_read.discharge_slots[0],
+                    crate::inverter::export_clash::ClashRead::Poll,
+                )
+                .await;
+            }
+
+            let alerts = mock.alerts_after(2).await;
+            assert_eq!(alerts.len(), 2, "{alerts:?}");
+            assert!(
+                alerts.iter().any(|a| a.contains("export started")),
+                "{alerts:?}"
+            );
+            let clash = alerts
+                .iter()
+                .find(|a| a.contains("Another app has set up an export"))
+                .expect("the clash is alerted");
+            assert!(
+                clash.contains("ready to export from 15:00 to 16:00")
+                    && clash.contains("Charging is switched off"),
+                "{clash}"
+            );
+        })
+        .await;
+    }
+
     async fn set_battery(state: &Arc<AppState>, soc: u8, export_kwh: f32) {
         let mut snapshot = state.latest_snapshot.lock().await;
         let snapshot = snapshot.as_mut().unwrap();

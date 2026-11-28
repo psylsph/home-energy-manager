@@ -15,6 +15,7 @@ pub mod decoder;
 pub mod discovery;
 pub mod dispatch_charge;
 pub mod encoder;
+pub mod export_clash;
 pub mod export_once;
 pub(crate) mod forecast_plan;
 #[cfg(test)]

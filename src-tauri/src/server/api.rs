@@ -3837,6 +3837,77 @@ async fn reset_timed_export_machine_after_schedule_change(
     *state.timed_export_state.lock().await = next;
 }
 
+/// HEM's Timed Export as a request found it, before changing it.
+struct TimedExportBefore {
+    machine: crate::inverter::state_machines::TimedExportState,
+    slots: Vec<crate::inverter::model::ScheduleSlot>,
+}
+
+impl TimedExportBefore {
+    async fn capture(state: &AppState) -> Self {
+        let machine = state.timed_export_state.lock().await.clone();
+        let slots = state.timed_export_config.lock().await.slots.clone();
+        Self { machine, slots }
+    }
+}
+
+/// The Eco baseline a future Timed Export window starts from: nothing when
+/// the inverter already reads Eco, and nothing when another controller has it
+/// set up for an export that is running or about to start (issue #501). The
+/// firmware only discharges inside that slot, and writing Eco over it undoes
+/// the mode but not a charging-off, so the battery runs the house. HEM still
+/// arms when its own window opens. A clash is logged, and alerted when it has
+/// stopped a charge.
+///
+/// `before` is HEM's Timed Export as it was before this request: while HEM's
+/// own export may be what has the inverter armed, Eco is always written,
+/// because moving or cancelling a running export must stop it. `written` are
+/// the physical discharge slots (by slot number) this request has already
+/// written, judged as they now are rather than as last read.
+async fn future_window_eco_writes(
+    state: &Arc<AppState>,
+    device_type: DeviceType,
+    before: &TimedExportBefore,
+    written: &[(u8, crate::inverter::model::ScheduleSlot)],
+) -> Vec<RegisterWrite> {
+    let snapshot = state.latest_snapshot.lock().await.clone();
+    let Some(snapshot) = snapshot else {
+        return crate::inverter::state_machines::build_timed_export_disable_writes(device_type);
+    };
+    if snapshot.battery_power_mode == 1 && !snapshot.enable_discharge {
+        return Vec::new();
+    }
+    let minute =
+        crate::inverter::export_clash::minute_now(&snapshot, chrono::Utc::now().timestamp())
+            .unwrap_or_else(host_minute_of_day);
+    let hem_armed = crate::inverter::state_machines::hem_export_may_be_armed(
+        &before.machine,
+        &before.slots,
+        minute,
+    );
+    let other =
+        crate::inverter::export_clash::export_set_up_imminent_after(&snapshot, written, minute)
+            .filter(|_| !hem_armed);
+    if let Some(other) = other {
+        crate::inverter::export_clash::note_export_clash(
+            state,
+            &snapshot,
+            minute,
+            &other,
+            crate::inverter::export_clash::ClashRead::Request,
+        )
+        .await;
+        return Vec::new();
+    }
+    if let Some(note) = crate::inverter::export_clash::near_miss_note(&snapshot, minute) {
+        tracing::info!(
+            "Timed Export: writing Eco over an export {note}; {}",
+            crate::inverter::state_machines::readback_detail(&snapshot)
+        );
+    }
+    crate::inverter::state_machines::build_timed_export_disable_writes(device_type)
+}
+
 /// Whether "now" (inverter-local when the clock registers are readable)
 /// falls inside an enabled desired slot and HR318 is not blocking discharge
 /// — the condition for entering Timed Export immediately rather than
@@ -3914,6 +3985,7 @@ pub(crate) async fn set_timed_export_locked(
     enabled: bool,
     requested_soc_reserve: Option<u16>,
 ) -> (StatusCode, Json<Value>) {
+    let timed_export_before = TimedExportBefore::capture(&state).await;
     if enabled {
         // An explicit Arm supersedes any pending stop/exit — but the marker
         // is retired at COMMIT time (the same settings transaction that
@@ -4072,18 +4144,18 @@ pub(crate) async fn set_timed_export_locked(
         }
 
         if !arm_now {
-            let eco_confirmed =
-                state
-                    .latest_snapshot
-                    .lock()
-                    .await
-                    .as_ref()
-                    .is_some_and(|snapshot| {
-                        snapshot.battery_power_mode == 1 && !snapshot.enable_discharge
-                    });
-            if !eco_confirmed {
-                let eco_writes =
-                    crate::inverter::state_machines::build_timed_export_disable_writes(device_type);
+            // On normal firmware the desired slots were just restored.
+            let written: Vec<(u8, crate::inverter::model::ScheduleSlot)> = if rearm_confirmed {
+                Vec::new()
+            } else {
+                (1..=device_type.max_discharge_slots())
+                    .zip(desired_slots.iter().cloned())
+                    .filter(|(_, slot)| slot.is_configured())
+                    .collect()
+            };
+            let eco_writes =
+                future_window_eco_writes(&state, device_type, &timed_export_before, &written).await;
+            if !eco_writes.is_empty() {
                 // User-issued Eco restore (the user just enabled a future
                 // window): queue as ManualMode so a register-derived
                 // ExplicitPause cannot starve it (see the stop path).
@@ -4856,6 +4928,7 @@ pub(crate) async fn set_discharge_slot_locked(
     state: Arc<AppState>,
     body: serde_json::Value,
 ) -> (StatusCode, Json<Value>) {
+    let timed_export_before = TimedExportBefore::capture(&state).await;
     let Some(slot_raw) = body["slot"].as_u64() else {
         return error_response("Missing 'slot' field (1-2)");
     };
@@ -5184,25 +5257,32 @@ pub(crate) async fn set_discharge_slot_locked(
                     // A future slot uses Eco as its baseline. This also makes
                     // an explicit user Timed Export request replace an
                     // unclaimed Timed Demand/ManualMode owner immediately.
-                    let eco_confirmed =
-                        state
-                            .latest_snapshot
-                            .lock()
-                            .await
-                            .as_ref()
-                            .is_some_and(|snapshot| {
-                                snapshot.battery_power_mode == 1 && !snapshot.enable_discharge
-                            });
-                    if !eco_confirmed {
+                    // On normal firmware this slot was just written.
+                    let written_slot: Vec<(u8, crate::inverter::model::ScheduleSlot)> =
+                        if rearm_confirmed {
+                            Vec::new()
+                        } else {
+                            desired_slots
+                                .get(usize::from(slot) - 1)
+                                .map(|edited| (slot, edited.clone()))
+                                .into_iter()
+                                .collect()
+                        };
+                    let eco_writes = future_window_eco_writes(
+                        &state,
+                        device_type,
+                        &timed_export_before,
+                        &written_slot,
+                    )
+                    .await;
+                    if !eco_writes.is_empty() {
                         // User-issued Eco restore: queue as ManualMode so a
                         // register-derived ExplicitPause cannot starve it
                         // (see the stop path and the poll.rs admission
                         // matrix).
                         let (rx, budget) = queue_owned_writes_transactional(
                             &state,
-                            crate::inverter::state_machines::build_timed_export_disable_writes(
-                                device_type,
-                            ),
+                            eco_writes,
                             DischargeControlOwner::ManualMode,
                         )
                         .await;
@@ -14193,6 +14273,410 @@ pub(crate) mod tests {
                 .iter()
                 .any(|write| { write.address == HR_BATTERY_POWER_MODE && write.value == 1 }));
             assert!(state.timed_export_config.lock().await.schedule_enabled);
+        })
+        .await;
+    }
+
+    /// The inverter as Axle left it at 14:50 on 27 Nov (issue #501): Eco off,
+    /// discharge on, discharge slot 1 15:00-16:00, AC charging off inside the
+    /// 13:00-15:59 charge slot, on re-arm firmware.
+    async fn axle_set_up_state() -> Arc<AppState> {
+        use crate::inverter::model::{BatteryMode, ScheduleSlot};
+        let state = make_state_with_device(DeviceType::Gen2Hybrid).await;
+        {
+            let mut snapshot = state.latest_snapshot.lock().await;
+            let snapshot = snapshot.as_mut().expect("seeded snapshot");
+            snapshot.inverter_time = "2026-11-27 14:50:56".into();
+            snapshot.battery_mode = BatteryMode::TimedDemand;
+            snapshot.battery_power_mode = 0;
+            snapshot.enable_discharge = true;
+            snapshot.enable_charge = false;
+            snapshot.discharge_slots[0] = ScheduleSlot {
+                enabled: true,
+                start_hour: 15,
+                start_minute: 0,
+                end_hour: 16,
+                end_minute: 0,
+                target_soc: 4,
+            };
+            snapshot.charge_slots[0] = ScheduleSlot {
+                enabled: true,
+                start_hour: 13,
+                start_minute: 0,
+                end_hour: 15,
+                end_minute: 59,
+                target_soc: 100,
+            };
+        }
+        state
+            .timed_export_config
+            .lock()
+            .await
+            .device_rearm_confirmed = true;
+        state
+    }
+
+    fn saving_session_slot_body() -> serde_json::Value {
+        serde_json::json!({
+            "slot": 1,
+            "enabled": true,
+            "start_hour": 15,
+            "start_minute": 0,
+            "end_hour": 16,
+            "end_minute": 0,
+            "target_soc": 20
+        })
+    }
+
+    fn touches_mode_or_discharge(writes: &[RegisterWrite]) -> bool {
+        use crate::modbus::registers::{HR_BATTERY_POWER_MODE, HR_ENABLE_DISCHARGE};
+        writes
+            .iter()
+            .any(|w| w.address == HR_BATTERY_POWER_MODE || w.address == HR_ENABLE_DISCHARGE)
+    }
+
+    /// Whether the clash with Axle's 15:00-16:00 set-up was already reported.
+    async fn clash_reported(state: &Arc<AppState>) -> bool {
+        let snapshot = state.latest_snapshot.lock().await.clone().unwrap();
+        let other = snapshot.discharge_slots[0].clone();
+        state
+            .export_clash
+            .lock()
+            .await
+            .note(
+                &snapshot,
+                14 * 60 + 50,
+                &other,
+                &[],
+                chrono::Utc::now().timestamp(),
+                crate::inverter::export_clash::ClashRead::Request,
+            )
+            .is_none()
+    }
+
+    #[tokio::test]
+    async fn a_future_slot_leaves_another_controllers_imminent_export_alone() {
+        // Issue #501, 27 Nov: Export Once applied its 15:00 Saving Session at
+        // 14:50, over Axle's set-up for the same hour. The Eco baseline undid
+        // Axle's mode but not its charging-off, so the battery ran the house.
+        with_isolated_config_dir_async(|| async {
+            let state = axle_set_up_state().await;
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                saving_session_slot_body(),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(!touches_mode_or_discharge(&writes), "{writes:?}");
+            let config = state.timed_export_config.lock().await.clone();
+            assert!(config.schedule_enabled);
+            assert!(config
+                .slots
+                .iter()
+                .any(|s| s.start_hour == 15 && s.end_hour == 16));
+            assert!(clash_reported(&state).await, "the clash is noted once");
+        })
+        .await;
+    }
+
+    /// HEM's own export, armed in its 15:00-16:00 window, reads exactly like
+    /// another controller's. Moving it to 18:00 at 15:20 (or an Export Once
+    /// cancel restoring the user's slot) must still put the inverter back to
+    /// Eco from `machine`, not stand back and leave it exporting until 16:00.
+    async fn assert_moving_hems_export_restores_eco(
+        machine: crate::inverter::state_machines::TimedExportState,
+    ) {
+        use crate::inverter::model::ScheduleSlot;
+        use crate::modbus::registers::{HR_BATTERY_POWER_MODE, HR_ENABLE_DISCHARGE};
+        let state = axle_set_up_state().await;
+        {
+            let mut snapshot = state.latest_snapshot.lock().await;
+            let snapshot = snapshot.as_mut().unwrap();
+            snapshot.inverter_time = "2026-11-27 15:20:10".into();
+            snapshot.enable_charge = true;
+        }
+        {
+            let mut config = state.timed_export_config.lock().await;
+            config.schedule_enabled = true;
+            config.slots = vec![ScheduleSlot {
+                enabled: true,
+                start_hour: 15,
+                start_minute: 0,
+                end_hour: 16,
+                end_minute: 0,
+                target_soc: 20,
+            }];
+        }
+        *state.timed_export_state.lock().await = machine.clone();
+        let (status, response) = drive_set_discharge_slot_completion_with(
+            &state,
+            serde_json::json!({
+                "slot": 1,
+                "enabled": true,
+                "start_hour": 18,
+                "start_minute": 0,
+                "end_hour": 19,
+                "end_minute": 0,
+                "target_soc": 20
+            }),
+            WriteOutcome::Ok,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{machine:?}: got {response:?}");
+        let writes = drain_pending_writes(&state).await;
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0),
+            "{machine:?}: {writes:?}"
+        );
+        assert!(
+            writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1),
+            "{machine:?}: {writes:?}"
+        );
+        assert!(
+            !clash_reported(&state).await,
+            "{machine:?}: HEM's own export is no clash"
+        );
+    }
+
+    #[tokio::test]
+    async fn moving_hems_own_running_export_still_restores_eco() {
+        // Code review of #501.
+        with_isolated_config_dir_async(|| async {
+            assert_moving_hems_export_restores_eco(
+                crate::inverter::state_machines::TimedExportState::Active,
+            )
+            .await;
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn moving_hems_own_paused_or_errored_export_still_restores_eco() {
+        // Second code review of #501: a pause (Active -> BlockedByPause)
+        // writes nothing, and an Error inside HEM's window may have left
+        // HEM's own arm, so both still count as HEM exporting.
+        use crate::inverter::state_machines::TimedExportState;
+        for machine in [
+            TimedExportState::BlockedByPause,
+            TimedExportState::Error {
+                reason: "entry not confirmed".into(),
+                recoverable: true,
+                polls: 3,
+            },
+        ] {
+            with_isolated_config_dir_async(|| async {
+                assert_moving_hems_export_restores_eco(machine.clone()).await;
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_a_slot_off_axles_set_up_judges_the_slot_it_wrote() {
+        // Second code review of #501: on normal firmware the edited slot is
+        // written before the Eco baseline. Moving slot 1 from Axle's 15:00
+        // to 18:00 at 14:50 leaves the inverter armed with only an 18:00
+        // slot, which is a stale arm to restore, not a set-up to leave.
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::{HR_BATTERY_POWER_MODE, HR_ENABLE_DISCHARGE};
+            let state = axle_set_up_state().await;
+            state
+                .timed_export_config
+                .lock()
+                .await
+                .device_rearm_confirmed = false;
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                serde_json::json!({
+                    "slot": 1,
+                    "enabled": true,
+                    "start_hour": 18,
+                    "start_minute": 0,
+                    "end_hour": 19,
+                    "end_minute": 0,
+                    "target_soc": 20
+                }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0),
+                "{writes:?}"
+            );
+            assert!(writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
+            assert!(
+                !clash_reported(&state).await,
+                "no clash with a slot now gone"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hems_own_new_slot_over_a_slotless_arm_still_restores_eco() {
+        // Third code review of #501: on normal firmware the slot this
+        // request writes lands before the Eco check. Over a slotless arm it
+        // is HEM's own slot, not another controller's set-up.
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::{HR_BATTERY_POWER_MODE, HR_ENABLE_DISCHARGE};
+            let state = axle_set_up_state().await;
+            state
+                .timed_export_config
+                .lock()
+                .await
+                .device_rearm_confirmed = false;
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .discharge_slots[0] = Default::default();
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                saving_session_slot_body(),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0),
+                "{writes:?}"
+            );
+            assert!(writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
+            assert!(
+                !clash_reported(&state).await,
+                "no clash with HEM's own slot"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_eco_baseline_judges_the_inverter_clock_as_it_is_now() {
+        // Second code review of #501: the snapshot can be most of a poll
+        // old. Read at 14:29:40 and judged 40 s later, Axle's 15:00 slot is
+        // 30 minutes away (stand back), not 31 (write Eco over it).
+        with_isolated_config_dir_async(|| async {
+            let state = axle_set_up_state().await;
+            {
+                let mut snapshot = state.latest_snapshot.lock().await;
+                let snapshot = snapshot.as_mut().unwrap();
+                snapshot.inverter_time = "2026-11-27 14:29:40".into();
+                snapshot.timestamp = chrono::Utc::now().timestamp() - 40;
+            }
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                saving_session_slot_body(),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(!touches_mode_or_discharge(&writes), "{writes:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_future_slot_still_restores_eco_over_a_slotless_arm() {
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::{HR_BATTERY_POWER_MODE, HR_ENABLE_DISCHARGE};
+            let state = axle_set_up_state().await;
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .discharge_slots[0] = Default::default();
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                saving_session_slot_body(),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(writes
+                .iter()
+                .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0));
+            assert!(writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
+            assert!(!clash_reported(&state).await, "no clash to report");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_future_slot_still_restores_eco_over_an_export_set_up_further_ahead() {
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::HR_BATTERY_POWER_MODE;
+            let state = axle_set_up_state().await;
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .inverter_time = "2026-11-27 14:15:00".into();
+            let (status, response) = drive_set_discharge_slot_completion_with(
+                &state,
+                saving_session_slot_body(),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn enabling_a_future_schedule_leaves_another_controllers_imminent_export_alone() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::model::ScheduleSlot;
+            let state = axle_set_up_state().await;
+            state.timed_export_config.lock().await.slots = vec![ScheduleSlot {
+                enabled: true,
+                start_hour: 15,
+                start_minute: 0,
+                end_hour: 16,
+                end_minute: 0,
+                target_soc: 20,
+            }];
+            let (status, response) = drive_set_timed_export_completion_with(
+                &state,
+                serde_json::json!({ "enabled": true }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "got {response:?}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(!touches_mode_or_discharge(&writes), "{writes:?}");
+            assert!(state.timed_export_config.lock().await.schedule_enabled);
+            assert!(clash_reported(&state).await);
         })
         .await;
     }
