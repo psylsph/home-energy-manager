@@ -2691,8 +2691,11 @@ pub fn hem_export_may_be_armed(
     hem_slots: &[ScheduleSlot],
     minute_of_day: u16,
 ) -> bool {
-    let _ = (hem_slots, minute_of_day);
-    !matches!(state, TimedExportState::Off | TimedExportState::Configured)
+    match state {
+        TimedExportState::Off | TimedExportState::Configured => false,
+        TimedExportState::Error { .. } => is_in_export_window(hem_slots, minute_of_day),
+        _ => true,
+    }
 }
 
 /// The other controller's slot HEM's enabled schedule stands back from
@@ -2835,11 +2838,12 @@ pub(crate) fn observe_rearm(
     minute_of_day: u16,
     hem_boundary_write_pending: bool,
 ) -> bool {
-    let _ = minute_of_day;
+    let other_set_up =
+        crate::inverter::export_clash::export_set_up_imminent(snapshot, minute_of_day).is_some();
     detector.observe(
         outside_window,
         snapshot.enable_discharge,
-        hem_boundary_write_pending,
+        hem_boundary_write_pending || other_set_up,
     )
 }
 

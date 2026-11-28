@@ -49,8 +49,7 @@ const CLASH_MEMORY_SECS: i64 = 12 * 60 * 60;
 /// Whether the inverter reads set up for an export: HR27 = 0 (not Eco) and
 /// discharge enabled.
 fn armed(snap: &InverterSnapshot) -> bool {
-    let _ = snap;
-    false
+    snap.battery_power_mode == 0 && snap.enable_discharge
 }
 
 fn start_of(slot: &ScheduleSlot) -> u16 {
@@ -75,8 +74,22 @@ const SNAPSHOT_AGE_LIMIT_SECS: i64 = 600;
 /// over ten minutes (a clock jump, a stalled poll) isn't trusted and adds
 /// nothing. `None` without a readable clock.
 pub fn minute_now(snap: &InverterSnapshot, now_secs: i64) -> Option<u16> {
-    let _ = (now_secs, SNAPSHOT_AGE_LIMIT_SECS);
-    crate::inverter::state_machines::inverter_minute_of_day(snap)
+    let time = snap.inverter_time.split(' ').nth(1)?;
+    let mut parts = time.split(':');
+    let hour: i64 = parts.next()?.parse().ok()?;
+    let minute: i64 = parts.next()?.parse().ok()?;
+    let second: i64 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+    if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&second) {
+        return None;
+    }
+    let age = now_secs - snap.timestamp;
+    let age = if (0..=SNAPSHOT_AGE_LIMIT_SECS).contains(&age) {
+        age
+    } else {
+        0
+    };
+    let secs = hour * 3600 + minute * 60 + second + age;
+    u16::try_from(secs / 60 % (24 * 60)).ok()
 }
 
 /// `15:00-16:00`.
@@ -126,22 +139,24 @@ fn armed_lead(snap: &InverterSnapshot, minute: u16) -> Option<(u16, ScheduleSlot
 /// The physical slot an armed inverter is set up to export in, when it is
 /// running or opens within [`OTHER_EXPORT_LEAD_MINUTES`].
 pub fn export_set_up_imminent(snap: &InverterSnapshot, minute: u16) -> Option<ScheduleSlot> {
-    let _ = (snap, minute, armed_lead(snap, minute));
-    None
+    armed_lead(snap, minute)
+        .filter(|(lead, _)| *lead <= OTHER_EXPORT_LEAD_MINUTES)
+        .map(|(_, slot)| slot)
 }
 
 /// For a repair that does go ahead over an armed inverter whose slot opens
 /// 31–120 minutes away: how far ahead it was set up, for the log.
 pub fn near_miss_note(snap: &InverterSnapshot, minute: u16) -> Option<String> {
-    let _ = (snap, minute);
-    None
+    armed_lead(snap, minute)
+        .filter(|(lead, _)| (OTHER_EXPORT_LEAD_MINUTES + 1..=NEAR_MISS_MINUTES).contains(lead))
+        .map(|(lead, slot)| format!("set up {lead} min before its slot ({})", span(&slot)))
 }
 
 /// Charging switched off while a charge slot would be charging: what the
 /// clash costs the user.
 fn charging_switched_off(snap: &InverterSnapshot, minute: u16) -> bool {
-    let _ = (snap, minute);
-    false
+    !snap.enable_charge
+        && crate::inverter::state_machines::export_window_contains(&snap.charge_slots, minute)
 }
 
 /// HEM's own export window that opens next.
@@ -171,8 +186,24 @@ pub fn export_set_up_imminent_after(
     written: &[(u8, ScheduleSlot)],
     minute: u16,
 ) -> Option<ScheduleSlot> {
-    let _ = (before, written, minute);
-    None
+    if !armed(before) {
+        return None;
+    }
+    before
+        .discharge_slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.is_configured())
+        .filter(|(index, slot)| {
+            written
+                .iter()
+                .filter(|(number, _)| usize::from(*number) == index + 1)
+                .all(|(_, new)| new.is_configured() && slot_key(new) == slot_key(slot))
+        })
+        .map(|(_, slot)| (minutes_until(slot, minute), slot.clone()))
+        .filter(|(lead, _)| *lead <= OTHER_EXPORT_LEAD_MINUTES)
+        .min_by_key(|(lead, _)| *lead)
+        .map(|(_, slot)| slot)
 }
 
 /// What HEM says about one clash.
@@ -215,26 +246,32 @@ impl ExportClashMemory {
     /// reads Eco, fails, or doesn't stand back for any other reason breaks
     /// a run of charging-off reads.
     pub fn begin_poll(&mut self) {
-        let _ = self.poll;
+        self.poll = self.poll.wrapping_add(1);
     }
 
     /// Record one poll's read, so the alert knows whether charging was on
     /// before the clash.
     pub fn observe_read(&mut self, snap: &InverterSnapshot, now_secs: i64) {
-        let _ = (snap, now_secs, self.charging_on_at);
+        if snap.enable_charge {
+            self.charging_on_at = Some(now_secs);
+        }
     }
 
     /// Whether a poll read charging on within the last day, so switching it
     /// off is something the clash did rather than how the user runs.
     fn charging_was_on(&self, now_secs: i64) -> bool {
-        let _ = (now_secs, CHARGING_ON_LOOKBACK_SECS);
-        false
+        self.charging_on_at
+            .is_some_and(|at| (0..=CHARGING_ON_LOOKBACK_SECS).contains(&(now_secs - at)))
     }
 
     /// The alert for the clash with `other` reached no channel: count it as
     /// not sent, so the next read that still shows charging off sends it.
     pub fn alert_failed(&mut self, other: &ScheduleSlot) {
-        let _ = (other, slot_key);
+        if let Some(clash) = self.last.as_mut() {
+            if clash.slot == slot_key(other) {
+                clash.alerted = false;
+            }
+        }
     }
 
     /// Report standing back from `other`. The first sighting of a slot in
@@ -253,25 +290,72 @@ impl ExportClashMemory {
         now_secs: i64,
         read: ClashRead,
     ) -> Option<ExportClashNotice> {
-        let _ = (
-            snap,
-            minute,
-            other,
-            hem_slots,
-            now_secs,
-            read,
-            &self.last,
-            next_hem_window,
-            from_to,
-            Self::charging_was_on,
-        );
-        let _ = Clash {
-            slot: (0, 0),
-            first_seen: 0,
-            alerted: false,
-            charging_off_read: None,
-        };
-        None
+        let key = slot_key(other);
+        let theirs = from_to(other);
+        let detail = crate::inverter::state_machines::readback_detail(snap);
+        let remembered = self.last.as_ref().is_some_and(|c| {
+            c.slot == key && (0..CLASH_MEMORY_SECS).contains(&(now_secs - c.first_seen))
+        });
+        let first_log = (!remembered).then(|| {
+            self.last = Some(Clash {
+                slot: key,
+                first_seen: now_secs,
+                alerted: false,
+                charging_off_read: None,
+            });
+            format!(
+                "Timed Export: leaving the inverter alone, something else has set it up to \
+                 export {theirs} ({detail}); not writing Eco before HEM's own window"
+            )
+        });
+
+        // Only the poll loop's own reads mark and confirm: a request judges
+        // from the last poll's frame, which proves nothing new. Two reads
+        // must come from consecutive polls, and from different frames when
+        // the clock is decoded (with none, two polls are two reads).
+        let poll = self.poll;
+        let charging_was_on = self.charging_was_on(now_secs);
+        let clash = self.last.as_mut()?;
+        let mut confirmed = false;
+        if read == ClashRead::Poll {
+            let charging_off =
+                !clash.alerted && charging_was_on && charging_switched_off(snap, minute);
+            confirmed = charging_off
+                && clash
+                    .charging_off_read
+                    .as_ref()
+                    .is_some_and(|(earlier, at_poll)| {
+                        poll.wrapping_sub(*at_poll) == 1
+                            && (earlier.is_empty() || *earlier != snap.inverter_time)
+                    });
+            // A confirming read stays as the mark, so an alert that fails to
+            // send goes again on the next poll that still shows charging off.
+            clash.charging_off_read = charging_off.then(|| (snap.inverter_time.clone(), poll));
+            clash.alerted |= confirmed;
+        }
+        let alert = confirmed.then(|| {
+            let ours = next_hem_window(hem_slots, minute)
+                .map(|slot| format!(" Your HEM export {} still runs.", from_to(slot)))
+                .unwrap_or_default();
+            format!(
+                "⚡ HEM — Another app has set up an export\n\
+                 Something other than HEM (Axle, the GivEnergy app or similar) has got your \
+                 inverter ready to export {theirs}. HEM has left it alone.{ours}\n\
+                 Charging is switched off, so the battery isn't charging."
+            )
+        });
+
+        match (first_log, alert) {
+            (None, None) => None,
+            (Some(log_line), alert) => Some(ExportClashNotice { log_line, alert }),
+            (None, Some(alert)) => Some(ExportClashNotice {
+                log_line: format!(
+                    "Timed Export: charging is switched off under the export set up {theirs} \
+                     ({detail}); alerting"
+                ),
+                alert: Some(alert),
+            }),
+        }
     }
 }
 
