@@ -307,6 +307,48 @@ describe('<PowerPage/> — stats, ranges, navigation, states', () => {
     });
   });
 
+  // Issue #517 (discussion #516): on a landscape laptop the chart was a fixed
+  // 320px tall inside a 1024px-wide page. jsdom can't evaluate media queries,
+  // so these pin the classes; e2e/charts.spec.ts measures the real layout.
+  describe('large-screen layout (#517)', () => {
+    const SMALL_HEIGHT = 'h-[320px]';
+    const LANDSCAPE_HEIGHT =
+      'lg:landscape:h-[max(320px,calc(100dvh-14rem-env(safe-area-inset-top,0px)-env(safe-area-inset-bottom,0px)))]';
+
+    function chartAreaClasses(): string[] {
+      return screen.getByTestId('power-chart-area').className.split(/\s+/);
+    }
+
+    it('keeps 320px by default and grows with the window on large landscape screens', async () => {
+      const t0 = Math.floor(Date.now() / 1000) - 600;
+      fetchHistoryMock.mockResolvedValue({
+        solar_power: [{ t: t0, v: 1800 }, { t: t0 + 300, v: 2200 }],
+      });
+      render(<PowerPage />);
+      await waitFor(() => expect(document.querySelector('.recharts-responsive-container')).not.toBeNull());
+      expect(chartAreaClasses()).toEqual(expect.arrayContaining([SMALL_HEIGHT, LANDSCAPE_HEIGHT]));
+    });
+
+    it.each([
+      ['loading', () => fetchHistoryMock.mockImplementation(() => new Promise(() => {})), 'Loading Power History…'],
+      ['empty', () => fetchHistoryMock.mockResolvedValue({}), 'No Power History for This Range'],
+      ['error', () => fetchHistoryMock.mockRejectedValue(new Error('database locked')), 'database locked'],
+    ])('gives the %s placeholder the same height as the chart, so nothing jumps', async (_state, arrange, text) => {
+      arrange();
+      render(<PowerPage />);
+      await screen.findByText(text);
+      expect(chartAreaClasses()).toEqual(expect.arrayContaining([SMALL_HEIGHT, LANDSCAPE_HEIGHT]));
+    });
+
+    it('applies the 1024px page cap with wider caps for large screens', async () => {
+      fetchHistoryMock.mockResolvedValue({});
+      render(<PowerPage />);
+      await screen.findByText('Live and historical power direction');
+      const root = screen.getByTestId('power-page').className.split(/\s+/);
+      expect(root).toEqual(expect.arrayContaining(['max-w-5xl', 'lg:max-w-6xl', 'xl:max-w-7xl']));
+    });
+  });
+
   describe('export buttons', () => {
     it('disables CSV and Consumption Report buttons when there is no data', async () => {
       fetchHistoryMock.mockResolvedValue({});
