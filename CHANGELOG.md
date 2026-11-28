@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.27.1] - 2026-11-28
+
 ### Fixed
 
 - **HEM no longer undoes another app's export setup.** If Axle or another service gets your inverter ready for an export just before one of yours, HEM now leaves it alone and still starts its own export on time, instead of switching back to Eco and letting the battery run the house until then. If the clash has stopped a charge, HEM sends you an alert so you can sort it out. (#501)
