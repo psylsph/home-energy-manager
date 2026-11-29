@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.28.1] - 2026-11-29
+
+### Fixed
+
+- **A new Octopus API key works straight away.** After you replace your Octopus API key or account number in Settings, the Octopus page, Saving Sessions and smart-charge dispatches all check again with the new details at once, instead of showing the old key's error until you restart HEM. (#518)
+
 ## [1.28.0] - 2026-11-29
 
 ### Changed
