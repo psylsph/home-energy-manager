@@ -1999,6 +1999,7 @@ pub async fn update_settings(
     let incoming_for_update = incoming.clone();
     let body_for_response = body.clone();
     let save_result = crate::settings::Settings::try_update_async(move |persist| {
+        let prev_octopus_credentials = crate::octopus::credentials_key(persist);
         if !incoming_for_update.host.is_empty() {
             persist.host = incoming_for_update.host.clone();
         }
@@ -2461,16 +2462,22 @@ pub async fn update_settings(
         // apply/revert the listener after the commit. We must clone here
         // because the closure's `persist` is dropped when the lock is
         // released at the end of Settings::update.
-        Ok((persist.clone(), generated_secret, prev_api_identity))
+        Ok((
+            persist.clone(),
+            generated_secret,
+            prev_api_identity,
+            prev_octopus_credentials,
+        ))
     })
     .await;
     // Outer Err = lock/save failure (500); inner Err = validation
     // rejection (400, nothing persisted); Ok = saved, snapshot returned.
-    let (persist_for_log, generated_secret, prev_api_identity) = match save_result {
-        Err(e) => return server_error(&format!("Failed to save settings: {e}")),
-        Ok(Err(msg)) => return error_response(&msg),
-        Ok(Ok((snapshot, generated, prev))) => (snapshot, generated, prev),
-    };
+    let (persist_for_log, generated_secret, prev_api_identity, prev_octopus_credentials) =
+        match save_result {
+            Err(e) => return server_error(&format!("Failed to save settings: {e}")),
+            Ok(Err(msg)) => return error_response(&msg),
+            Ok(Ok(saved)) => saved,
+        };
 
     // Build the log/response message from the just-persisted settings so
     // it reflects the values actually written to disk (not the raw
@@ -2484,6 +2491,15 @@ pub async fn update_settings(
         format!("Settings updated: {}", fields.join(", "))
     };
     tracing::info!("{}", msg);
+
+    // Issue #518: a new Octopus key or account number takes effect at once.
+    // The dispatch and Saving Sessions checks run again now, without the
+    // old key's token; the Octopus settings card starts the consumption
+    // sync itself.
+    if crate::octopus::credentials_key(&persist_for_log) != prev_octopus_credentials {
+        crate::octopus_dispatches::credentials_changed(&state).await;
+        state.octopus_sessions_wake.notify_one();
+    }
 
     // Issue #474: the car line switched; drop any display-only list and
     // let the dispatch loop fetch (or stop fetching) now.

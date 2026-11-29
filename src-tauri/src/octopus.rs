@@ -66,7 +66,9 @@ pub struct OctopusState {
     /// runs.
     #[serde(skip)]
     pub failed_with: Option<u64>,
-    /// A sync was asked for while this one ran (issue #518). Not yet used.
+    /// A sync was asked for while this one ran (issue #518: a new key was
+    /// saved, say). The running pass's answer is then out of date, so when
+    /// it finishes another runs with the settings saved by then.
     #[serde(skip)]
     rerun_requested: bool,
 }
@@ -917,92 +919,106 @@ fn summarize_sync_errors(errors: Vec<String>) -> Option<String> {
     })
 }
 
+/// Sync, or queue another pass if a sync is already running (issue #518):
+/// the running one may have read the settings before a new key was saved.
+/// Settings are read after claiming the sync, so the pass that runs always
+/// sees what was saved before it was asked for.
 async fn run_sync(state: Arc<AppState>) -> Result<(), String> {
-    let settings = Settings::load_async().await;
-    if !configured(&settings) {
-        return Err("Octopus integration is not fully configured".to_string());
-    }
     {
         let mut status = state.octopus.lock().await;
         if status.syncing {
-            return Err("Octopus sync is already running".to_string());
+            status.rerun_requested = true;
+            return Ok(());
         }
         status.syncing = true;
         status.last_error = None;
+        status.rerun_requested = false;
     }
+    loop {
+        let settings = Settings::load_async().await;
+        if !configured(&settings) {
+            // Switched off meanwhile: nothing to sync, nothing to report.
+            state.octopus.lock().await.syncing = false;
+            return Err("Octopus integration is not fully configured".to_string());
+        }
+        let result = sync_once(&state, &settings).await;
+        let mut status = state.octopus.lock().await;
+        // Decided under the lock a rerun is queued under, so a request
+        // can't land between this check and `syncing` clearing.
+        if !std::mem::take(&mut status.rerun_requested) {
+            return finish_sync(
+                &mut status,
+                result,
+                Utc::now(),
+                std::time::Instant::now(),
+                credentials_key(&settings),
+            );
+        }
+    }
+}
 
-    let result = async {
-        let db = state
-            .history
-            .lock()
-            .await
-            .clone()
-            .ok_or("history database is unavailable")?;
-        let now = Utc::now().timestamp();
-        let streams = streams_for(&settings, fetch_account(&settings).await?, now);
-        if streams.is_empty() {
-            return Err("Octopus account has no active electricity or gas meters".to_string());
-        }
-        let mut imported = 0u64;
-        let mut sync_errors = Vec::new();
-        // Fetch the recent window for every stream first. Users therefore see
-        // import, export and gas graphs quickly even when a multi-year
-        // backfill takes much longer to finish.
-        let (recent_imported, recent_errors) =
-            sync_recent_streams(&settings, db.clone(), &streams, now).await;
-        let every_stream_failed = recent_errors.len() >= streams.len();
-        imported += recent_imported;
-        sync_errors.extend(recent_errors);
-        let (tariff_prices, tariff_error) =
-            sync_tariffs(&settings, db.clone(), &streams, now).await;
-        if let Some(error) = &tariff_error {
-            sync_errors.push(format!("tariff sync: {error}"));
-        }
-        // Energy Tariffs that follow Octopus are brought up to date from the
-        // rates just downloaded. A part that can't be read as fixed windows
-        // is left as it was, and nothing changes after a sync that reported a
-        // tariff error; only a failure to write is reported.
-        if let Err(error) = crate::octopus_tariff_follow::follow_after_clean_sync(
-            db.clone(),
-            now,
-            tariff_error.as_deref(),
-        )
+/// One pass over the account's meters and tariffs with `settings`.
+async fn sync_once(state: &Arc<AppState>, settings: &Settings) -> Result<SyncSummary, String> {
+    let db = state
+        .history
+        .lock()
         .await
-        {
-            sync_errors.push(format!("following Octopus tariffs: {error}"));
-        }
-        let mut all_complete = true;
-        for stream in &streams {
-            match backfill_stream(&settings, db.clone(), stream).await {
-                Ok((count, complete)) => {
-                    imported += count;
-                    all_complete &= complete;
-                }
-                Err(error) => {
-                    all_complete = false;
-                    sync_errors.push(format!("{} backfill: {error}", stream.key()));
-                }
+        .clone()
+        .ok_or("history database is unavailable")?;
+    let now = Utc::now().timestamp();
+    let streams = streams_for(settings, fetch_account(settings).await?, now);
+    if streams.is_empty() {
+        return Err("Octopus account has no active electricity or gas meters".to_string());
+    }
+    let mut imported = 0u64;
+    let mut sync_errors = Vec::new();
+    // Fetch the recent window for every stream first. Users therefore see
+    // import, export and gas graphs quickly even when a multi-year
+    // backfill takes much longer to finish.
+    let (recent_imported, recent_errors) =
+        sync_recent_streams(settings, db.clone(), &streams, now).await;
+    let every_stream_failed = recent_errors.len() >= streams.len();
+    imported += recent_imported;
+    sync_errors.extend(recent_errors);
+    let (tariff_prices, tariff_error) = sync_tariffs(settings, db.clone(), &streams, now).await;
+    if let Some(error) = &tariff_error {
+        sync_errors.push(format!("tariff sync: {error}"));
+    }
+    // Energy Tariffs that follow Octopus are brought up to date from the
+    // rates just downloaded. A part that can't be read as fixed windows
+    // is left as it was, and nothing changes after a sync that reported a
+    // tariff error; only a failure to write is reported.
+    if let Err(error) = crate::octopus_tariff_follow::follow_after_clean_sync(
+        db.clone(),
+        now,
+        tariff_error.as_deref(),
+    )
+    .await
+    {
+        sync_errors.push(format!("following Octopus tariffs: {error}"));
+    }
+    let mut all_complete = true;
+    for stream in &streams {
+        match backfill_stream(settings, db.clone(), stream).await {
+            Ok((count, complete)) => {
+                imported += count;
+                all_complete &= complete;
+            }
+            Err(error) => {
+                all_complete = false;
+                sync_errors.push(format!("{} backfill: {error}", stream.key()));
             }
         }
-        Ok::<SyncSummary, String>(SyncSummary {
-            streams: streams.len(),
-            imported,
-            complete: all_complete,
-            tariff_prices,
-            tariff_error,
-            sync_error: summarize_sync_errors(sync_errors),
-            every_stream_failed,
-        })
     }
-    .await;
-
-    finish_sync(
-        &mut *state.octopus.lock().await,
-        result,
-        Utc::now(),
-        std::time::Instant::now(),
-        credentials_key(&settings),
-    )
+    Ok(SyncSummary {
+        streams: streams.len(),
+        imported,
+        complete: all_complete,
+        tariff_prices,
+        tariff_error,
+        sync_error: summarize_sync_errors(sync_errors),
+        every_stream_failed,
+    })
 }
 
 pub async fn run_octopus_loop(state: Arc<AppState>) {
@@ -1048,12 +1064,7 @@ pub async fn start_sync(State(state): State<Arc<AppState>>) -> (StatusCode, Json
             Json(json!({"ok": false, "error": "Octopus integration is not fully configured"})),
         );
     }
-    if state.octopus.lock().await.syncing {
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({"ok": false, "error": "Octopus sync is already running"})),
-        );
-    }
+    // Never refused while a sync runs: `run_sync` queues another pass.
     tokio::spawn(async move {
         if let Err(error) = run_sync(state).await {
             tracing::warn!("Manual Octopus sync failed: {error}");

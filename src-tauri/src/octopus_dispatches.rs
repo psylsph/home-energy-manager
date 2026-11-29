@@ -133,8 +133,10 @@ pub struct DispatchesState {
     pub dispatches: Vec<Dispatch>,
     /// Reused between checks, with when it was obtained.
     token: Option<(Token, DateTime<Utc>)>,
-    /// Bumped when the hold is switched, so a check that was already asking
-    /// Octopus cannot bring back a list the user has just turned off.
+    /// Bumped when the hold is switched or the Octopus credentials change
+    /// (issue #518), so a check that was already asking Octopus cannot
+    /// bring back a list the user has just turned off, or keep a token or
+    /// cars fetched with the old credentials.
     generation: u64,
     /// After a restart mid-hold: keep holding until this time or until the
     /// first check finishes, whichever is first.
@@ -260,6 +262,19 @@ impl DispatchesState {
             hold_applies: !calibrating,
             revision: self.revision,
         }
+    }
+
+    /// Forget what the old Octopus credentials fetched (issue #518): the
+    /// token, the cars (they belong to the account, so a failed read can't
+    /// fall back to the old account's), and any answer still coming back
+    /// with them. The dispatch list stays, trusted until it goes stale as
+    /// after any failed check, so a running hold isn't dropped by a key
+    /// change.
+    fn forget_credentials(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.token = None;
+        self.devices.clear();
+        self.devices_checked_at = None;
     }
 
     /// Forget everything, as when the hold is turned off.
@@ -630,6 +645,15 @@ pub(crate) fn display_wanted(settings: &Settings) -> bool {
 /// and wake the loop to fetch or stop.
 pub async fn display_switched(state: &AppState) {
     state.octopus_dispatches_display.lock().await.reset();
+    state.octopus_dispatches_wake.notify_one();
+}
+
+/// The saved Octopus key or account number changed (issue #518): drop what
+/// the old ones fetched from both lists and check again now.
+pub async fn credentials_changed(state: &AppState) {
+    for target in [Target::Hold, Target::Display] {
+        target.slot(state).lock().await.forget_credentials();
+    }
     state.octopus_dispatches_wake.notify_one();
 }
 
@@ -2895,6 +2919,7 @@ mod tests {
         assert!(serde_json::from_value::<HoldRequest>(json!({ "enabled": true })).is_ok());
         assert!(serde_json::from_value::<HoldRequest>(json!({ "enable": true })).is_err());
     }
+
     /// Issue #518: a new key saved in Settings takes effect at once. Both
     /// checks wake, the token and device list from the old key are dropped,
     /// and an answer still coming back with them is ignored. The running
