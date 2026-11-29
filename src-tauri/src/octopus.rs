@@ -66,6 +66,9 @@ pub struct OctopusState {
     /// runs.
     #[serde(skip)]
     pub failed_with: Option<u64>,
+    /// A sync was asked for while this one ran (issue #518). Not yet used.
+    #[serde(skip)]
+    rerun_requested: bool,
 }
 
 /// A fingerprint of the saved Octopus credentials.
@@ -2701,5 +2704,93 @@ mod tests {
             .unwrap(),
             Some("https://api.oegb-kraken.energy/v1/page2".to_string())
         );
+    }
+
+    // ================================================================
+    // A key saved while a sync is running (issue #518)
+    // ================================================================
+
+    /// Issue #518: a sync that started with the old key was still running
+    /// when the new key was saved. The save's own sync request was refused
+    /// as "already running", and the old key's error then stayed up until
+    /// the next sync six hours later. The request is queued instead, and the
+    /// queued sync reads the new key.
+    #[tokio::test]
+    async fn a_sync_requested_mid_sync_runs_again_with_the_newly_saved_key() {
+        crate::test_util::with_isolated_config_dir_async(|| async {
+            let arrived = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let app = {
+                let (arrived, release, keys) = (arrived.clone(), release.clone(), keys.clone());
+                Router::new().fallback(move |req: Request| {
+                    let (arrived, release, keys) = (arrived.clone(), release.clone(), keys.clone());
+                    async move {
+                        let auth = req
+                            .headers()
+                            .get("Authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default()
+                            .to_string();
+                        if auth == auth_header("sk_old") {
+                            keys.lock().unwrap().push("sk_old".into());
+                            // Hold the old key's sync in flight until the
+                            // new key has been saved.
+                            arrived.notify_one();
+                            release.notified().await;
+                            return (StatusCode::UNAUTHORIZED, "{}".to_string());
+                        }
+                        if auth == auth_header("sk_new") {
+                            keys.lock().unwrap().push("sk_new".into());
+                            return (StatusCode::OK, r#"{"properties":[]}"#.to_string());
+                        }
+                        (StatusCode::UNAUTHORIZED, "{}".to_string())
+                    }
+                })
+            };
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            Settings::update(|s| {
+                s.octopus_api_key = "sk_old".into();
+                s.octopus_account_number = "A-TEST1".into();
+                s.octopus_api_base_url = base.clone();
+            })
+            .unwrap();
+            let state = Arc::new(AppState::new());
+            *state.history.lock().await = Some(open_temp_history());
+
+            let first = tokio::spawn(run_sync(state.clone()));
+            tokio::time::timeout(std::time::Duration::from_secs(5), arrived.notified())
+                .await
+                .expect("the old key's sync reaches Octopus");
+
+            Settings::update(|s| s.octopus_api_key = "sk_new".into()).unwrap();
+            let (status, _) = start_sync(State(state.clone())).await;
+            assert_eq!(status, StatusCode::ACCEPTED, "queued, not refused");
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !state.octopus.lock().await.rerun_requested {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("queued behind the running sync");
+            release.notify_one();
+
+            // The running sync makes the queued pass itself, with the new key.
+            let _ = first.await;
+            assert!(!state.octopus.lock().await.syncing);
+            let status = state.octopus.lock().await.clone();
+            let error = status.last_error.unwrap_or_default();
+            assert!(
+                error.contains("no active electricity or gas meters"),
+                "the new key's answer is shown, not the old key's refusal: {error}"
+            );
+            assert_eq!(*keys.lock().unwrap(), vec!["sk_old", "sk_new"]);
+        })
+        .await;
     }
 }

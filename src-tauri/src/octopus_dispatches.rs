@@ -1706,6 +1706,38 @@ mod tests {
         })
     }
 
+    /// Issue #518 review: the cars belong to the account. After the account
+    /// number changes, a failed device read is an error, never a fall-back
+    /// to the old account's cars.
+    #[tokio::test]
+    async fn a_new_account_never_falls_back_to_the_old_accounts_cars() {
+        with_isolated_config_dir_async(|| async {
+            let mock = MockOctopus::spawn(one_dispatch()).await;
+            let state = configure(&mock, true).await;
+            check_once(&state, utc(NOW)).await;
+            assert_eq!(mock.count("flexPlannedDispatches"), 1);
+
+            let (status, _) = crate::server::api::update_settings(
+                State(state.clone()),
+                Json(json!({ "octopus_account_number": "A-OTHER2" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            *mock.devices_body.lock().unwrap() = device_status_error().to_string();
+            check_once(&state, utc("2026-10-17T12:03:00+00:00")).await;
+
+            assert_eq!(
+                mock.count("flexPlannedDispatches"),
+                1,
+                "the old account's car isn't asked about"
+            );
+            let current = state.octopus_dispatches.lock().await.clone();
+            assert!(current.error.as_deref().unwrap().contains("KT-CT-4360"));
+            assert!(current.devices.is_empty());
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn a_failed_device_refresh_keeps_reading_dispatches_for_the_known_devices() {
         with_isolated_config_dir_async(|| async {
@@ -2862,6 +2894,78 @@ mod tests {
     fn the_hold_request_refuses_unknown_fields() {
         assert!(serde_json::from_value::<HoldRequest>(json!({ "enabled": true })).is_ok());
         assert!(serde_json::from_value::<HoldRequest>(json!({ "enable": true })).is_err());
+    }
+    /// Issue #518: a new key saved in Settings takes effect at once. Both
+    /// checks wake, the token and device list from the old key are dropped,
+    /// and an answer still coming back with them is ignored. The running
+    /// hold isn't dropped: its list stands until the next check replaces it.
+    #[tokio::test]
+    async fn saving_a_new_key_drops_what_the_old_one_fetched_and_checks_again() {
+        with_isolated_config_dir_async(|| async {
+            let mock = MockOctopus::spawn(one_dispatch()).await;
+            let state = configure(&mock, true).await;
+            check_once(&state, utc(NOW)).await;
+            assert_eq!(mock.count("obtainKrakenToken"), 1);
+            // A check that starts once the token has expired, still on the
+            // old key, and is answering when the new key is saved.
+            let late = utc("2026-10-17T12:55:00+00:00");
+            let in_flight = known(&*state.octopus_dispatches.lock().await, late);
+            let old_settings = Settings::load();
+
+            let (status, _) = crate::server::api::update_settings(
+                State(state.clone()),
+                Json(json!({ "octopus_api_key": "sk_live_NEWKEY" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            for (name, wake) in [
+                ("dispatch", &state.octopus_dispatches_wake),
+                ("Saving Sessions", &state.octopus_sessions_wake),
+            ] {
+                tokio::time::timeout(std::time::Duration::from_millis(100), wake.notified())
+                    .await
+                    .unwrap_or_else(|_| panic!("the {name} check is woken"));
+            }
+            let during = utc("2026-10-17T12:10:00+00:00");
+            assert!(
+                state.octopus_dispatches.lock().await.hold_now(during),
+                "the running hold carries on until the next check"
+            );
+
+            // It lands after the save with a token got from the old key:
+            // dropped, so the next check doesn't reuse that token.
+            check_into(&state, Target::Hold, in_flight, old_settings, late).await;
+            assert_eq!(mock.count("obtainKrakenToken"), 2);
+            let at = utc("2026-10-17T12:58:00+00:00");
+            check_once(&state, at).await;
+            let tokens: Vec<_> = mock
+                .seen()
+                .into_iter()
+                .filter(|seen| seen.body.contains("obtainKrakenToken"))
+                .collect();
+            assert_eq!(tokens.len(), 3, "a new token for the new key");
+            assert!(tokens[1].body.contains(KEY));
+            assert!(tokens[2].body.contains("sk_live_NEWKEY"));
+            assert_eq!(mock.count("devices("), 2, "the device list is read again");
+            assert_eq!(state.octopus_dispatches.lock().await.checked_at, Some(at));
+
+            // Saving the same key again changes nothing.
+            let (status, _) = crate::server::api::update_settings(
+                State(state.clone()),
+                Json(json!({ "octopus_api_key": "sk_live_NEWKEY", "octopus_account_number": "A-TEST1" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert!(tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                state.octopus_dispatches_wake.notified(),
+            )
+            .await
+            .is_err());
+            check_once(&state, utc("2026-10-17T13:01:00+00:00")).await;
+            assert_eq!(mock.count("obtainKrakenToken"), 3, "the new token is reused");
+        })
+        .await;
     }
 }
 
