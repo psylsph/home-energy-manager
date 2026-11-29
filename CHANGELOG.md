@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.28.0] - 2026-11-29
+
 ### Changed
 
 - **The Power chart fills big screens.** On a landscape laptop or monitor the Power Flow chart now grows to fill the window and the page uses more of the width, so it works as an at-a-glance display. Phones and the standard desktop window look the same as before.
