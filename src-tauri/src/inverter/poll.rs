@@ -58,7 +58,7 @@ use crate::server::ws::ConnectedClients;
 use tokio::sync::{broadcast, oneshot, Mutex, Notify};
 
 use crate::history::HistoryDb;
-use crate::inverter::decoder::decode_snapshot_with_solar_position;
+use crate::inverter::decoder::decode_snapshot_for_settled_model;
 use crate::inverter::encoder::{RegisterWrite, WriteOutcome};
 use crate::inverter::model::{
     BatteryMode, DeviceType, InverterSnapshot, ScheduleSlot, SolarArraySource, SolarArraySummary,
@@ -1302,8 +1302,9 @@ fn lock_snapshot_device_identity(
     snapshot.device_type = known_device_type;
     snapshot.device_type_display = known_device_type.display_name().to_string();
     snapshot.device_type_code = known_device_type_code.to_string();
-    snapshot.max_charge_slots = known_device_type.max_charge_slots();
-    snapshot.max_discharge_slots = known_device_type.max_discharge_slots();
+    // The slots published follow the settled model, not this frame's HR 0
+    // and HR 21 (issue #519).
+    snapshot.publish_used_slots();
 
     if known_device_type == DeviceType::HybridHvGen3 {
         let raw_dtc = u16::from_str_radix(known_device_type_code, 16).unwrap_or(0);
@@ -1696,6 +1697,9 @@ fn carry_forward_absent_blocks(
         present.three_phase_high_config,
     );
     let _ = carry_forward_three_phase_fault_block_values(snapshot, prev, present.three_phase_fault);
+    // Whatever came back from the previous poll answers to this poll's
+    // layout (a Gateway's AIO count can change between them), issue #519.
+    snapshot.publish_used_slots();
     if snapshot.device_type == DeviceType::Gateway {
         if let Some(p) = prev {
             if !present.gateway_discharge_detail {
@@ -4387,9 +4391,10 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             longitude,
                                         )
                                     });
-                                let mut snapshot = decode_snapshot_with_solar_position(
+                                let mut snapshot = decode_snapshot_for_settled_model(
                                     &blocks,
                                     solar_position,
+                                    identity.confirmed().map(|(device_type, _)| device_type),
                                 );
 
                                 // Targeted pause-register probe. Some models

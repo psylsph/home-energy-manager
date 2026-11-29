@@ -309,7 +309,10 @@ fn control_capabilities(snapshot: Option<&InverterSnapshot>, available: bool) ->
     }
 
     let arm_fw = snapshot.firmware_version.parse::<u16>().ok();
-    let pause_modes = if matches!(snapshot.device_type, DeviceType::Gen3Hybrid) && arm_fw.is_none()
+    let pause_modes = if matches!(
+        snapshot.device_type,
+        DeviceType::Gen3Hybrid | DeviceType::Gen3HybridLegacyFw
+    ) && arm_fw.is_none()
     {
         Value::Null
     } else {

@@ -68,6 +68,11 @@ impl CurrentSchedule {
         discharge_limit_kw: f64,
     ) -> Self {
         let mut schedule = Self::default();
+        // A Gateway's schedule is its own copy and never reaches the AIO
+        // (issue #428): it is shown, never forecast from (issue #519).
+        if !snapshot.device_type.battery_controls_reach_battery() {
+            return schedule;
+        }
         let usable = |kw: f64| kw.is_finite() && kw > 0.0;
         if snapshot.enable_charge && usable(charge_limit_kw) {
             for slot in snapshot.charge_slots.iter().filter(|s| s.enabled) {

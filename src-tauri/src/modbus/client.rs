@@ -61,9 +61,10 @@ pub enum ClientError {
     #[error("Invalid response: {0}")]
     InvalidResponse(String),
 
-    /// The connected device doesn't pass this register to the battery, so the
-    /// write was not sent (issue #428: a Gateway keeps its own copy).
-    #[error("Write to HR {0} refused: this device doesn't pass it to the battery")]
+    /// The connected model doesn't take this register, so the write was not
+    /// sent: a Gateway keeps its own copy and passes nothing to the battery
+    /// (issue #428), and HR 31-32 isn't a slot on the one-slot models (#519).
+    #[error("Write to HR {0} refused: this model doesn't take it")]
     WriteRefused(u16),
 }
 
@@ -187,6 +188,11 @@ fn model_specific_blocks_in_poll_order(
     if device_type.needs_gateway_input_blocks() && matches!(gateway_scope, GatewayPollScope::Detail)
     {
         blocks.push(&super::registers::AC_CONFIG_BLOCK);
+        // Its own copy of the 10-slot schedule (HR 240-299), shown while
+        // AIOs run in parallel as GivTCP does, never acted on (issue #519).
+        // Changes only on user action, so detail polls alone; the sanitizer
+        // carries it forward between them.
+        blocks.push(&super::registers::EXTENDED_SLOTS_BLOCK);
     }
 
     blocks.extend(device_type.extra_poll_blocks().iter());
@@ -1402,7 +1408,8 @@ impl ModbusClient {
             tracing::warn!(
                 register,
                 value,
-                "Write refused: this device doesn't pass it to the battery"
+                "Write refused: this model doesn't take this register (a Gateway passes \
+                 nothing to the battery; HR 31-32 isn't a slot on one-slot models)"
             );
             return Err(ClientError::WriteRefused(register));
         }

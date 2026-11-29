@@ -44,6 +44,7 @@ import ChargeCapSection from '../components/ChargeCapSection';
 import Toggle from '../components/Toggle';
 import HelpTip, { HeadingWithHelp } from '../components/HelpTip';
 import SlotScheduleWarnings from '../components/SlotScheduleWarnings';
+import GatewaySchedule from '../components/GatewaySchedule';
 import {
   LOGARITHMIC_RANGE_MAX,
   logarithmicPositionToValue,
@@ -2955,11 +2956,6 @@ export default function ControlPage() {
   // back — see lib/deviceCapabilities.ts (issue #346).
   const supportsHr50ActivePowerRate = deviceUsesHr50ActivePowerRate(snapshot?.device_type_code);
 
-  // ARM firmware version as integer (e.g. 318, 352, 449). Used for firmware-gating
-  // the extended schedule block on Gen3 hybrids.
-  const armFwNum = snapshot?.firmware_version != null && snapshot.firmware_version !== ''
-    ? parseInt(snapshot.firmware_version, 10)
-    : NaN;
   const isHybrid = snapshot?.device_type_code != null && snapshot.device_type_code.startsWith('20');
 
   // Slot ordering mismatch warning — see issue #41.
@@ -2973,13 +2969,6 @@ export default function ControlPage() {
   const maxSlotsForWarning = snapshot?.max_charge_slots ?? 0;
   const showSlotOrderingWarning = isHybrid && maxSlotsForWarning >= 2;
 
-  // Gen3 hybrid firmware gating — see givenergy-modbus reference library:
-  // the extended schedule block (HR 240-299, used for per-slot target SOCs
-  // and slots 3-10) is only supported on ARM firmware > 302. On older firmware
-  // the dongle returns stale or garbage values, which can show up as phantom
-  // schedules or wrong target SOCs. See issue #41.
-  const isLegacyGen3Fw = isHybrid && !Number.isNaN(armFwNum) && armFwNum > 0 && armFwNum <= 302;
-  const legacyGen3Firmware = isLegacyGen3Fw ? (snapshot?.firmware_version ?? null) : null;
   const isThreePhaseLimitModelDevice = isThreePhaseLimitModel(snapshot?.device_type_code);
   // Three-phase-bank models use HR1113-1121 for charge/discharge schedules;
   // the backend now selects that register map automatically.
@@ -3623,6 +3612,7 @@ export default function ControlPage() {
             <ActionButton label="Sync Clock" icon="🕐" path="/api/control/sync-clock" />
           </div>
         </section>
+        <GatewaySchedule snapshot={snapshot} />
         {developerMode && (
           <section className="space-y-4 border-t border-bg-elevated pt-4 mt-4">
             <div className="flex items-center gap-2">
@@ -4002,7 +3992,7 @@ export default function ControlPage() {
                 </div>
               )}
               {i === 1 && (
-                <SlotScheduleWarnings slotOrdering={showSlotOrderingWarning} legacyFirmware={legacyGen3Firmware} />
+                <SlotScheduleWarnings slotOrdering={showSlotOrderingWarning} />
               )}
               <ScheduleSlotEditor
                 slotIndex={i}
@@ -4090,7 +4080,7 @@ export default function ControlPage() {
             {dischargeSlots.map((slot, i) => (
               <Fragment key={`discharge-${i}`}>
                 {i === 1 && (
-                  <SlotScheduleWarnings slotOrdering={showSlotOrderingWarning} legacyFirmware={legacyGen3Firmware} />
+                  <SlotScheduleWarnings slotOrdering={showSlotOrderingWarning} />
                 )}
                 <ScheduleSlotEditor
                   slotIndex={i}

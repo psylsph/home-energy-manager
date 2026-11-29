@@ -286,7 +286,12 @@ pub(crate) fn charge_slot_command_for_device(
         (false, 2) if device_type.supports_gen3_extended() => {
             Ok(ControlCommand::SetGen3ChargeSlot2 { start, end })
         }
-        (false, 2) => Ok(ControlCommand::SetChargeSlot2 { start, end }),
+        // HR 31-32 only where it is charge slot 2: the one-slot models keep
+        // other values there, which a write (even a clear) could change
+        // (issue #519).
+        (false, 2) if device_type.uses_hr31_charge_slot_2() => {
+            Ok(ControlCommand::SetChargeSlot2 { start, end })
+        }
         (false, 3..=10) => Ok(ControlCommand::SetChargeSlotN { slot, start, end }),
         (_, _) => Err(format!("Unsupported charge slot {}", slot)),
     }

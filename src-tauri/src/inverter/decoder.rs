@@ -274,6 +274,18 @@ pub(crate) fn decode_snapshot_with_solar_position(
     blocks: &[BlockRead],
     solar_position: Option<SolarPosition>,
 ) -> InverterSnapshot {
+    decode_snapshot_for_settled_model(blocks, solar_position, None)
+}
+
+/// Decode for a model the poll has already identified: the slots published
+/// follow `settled` rather than this frame's HR 0 and HR 21, so one corrupt
+/// read can't clear a known model's slots for a poll (issue #519). `None`
+/// before identification, when the frame's own type is all there is.
+pub(crate) fn decode_snapshot_for_settled_model(
+    blocks: &[BlockRead],
+    solar_position: Option<SolarPosition>,
+    settled: Option<DeviceType>,
+) -> InverterSnapshot {
     let mut snap = InverterSnapshot {
         timestamp: chrono::Utc::now().timestamp(),
         grid_online: true,
@@ -406,9 +418,10 @@ pub(crate) fn decode_snapshot_with_solar_position(
         raw.battery_soc_reserve,
     );
 
-    // Expose max slot counts so the frontend adapts to the device model.
-    snap.max_charge_slots = snap.device_type.max_charge_slots();
-    snap.max_discharge_slots = snap.device_type.max_discharge_slots();
+    // Publish only the slots this model uses (issue #519), with the counts
+    // the frontend adapts to. Runs last: a Gateway's count depends on its
+    // parallel AIOs, decoded from its own input bank.
+    snap.publish_used_slots_for(settled.unwrap_or(snap.device_type));
 
     // Note: we intentionally do NOT override TimedDemand/TimedExport to
     // Eco/ExportPaused when discharge slots are empty. Doing so prevents the
@@ -929,8 +942,14 @@ fn decode_holding_0_59(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawC
         snap.export_limit_w = get_reg(data, 26) as u32;
     }
 
-    // Charge slot 2: HR(31-32)
-    snap.charge_slots[1] = decode_timeslot(data, 31, 32);
+    // Charge slot 2: HR(31-32), on the two-slot map only. The one-slot
+    // models keep other values there (1/4 on the AC and Gen 2 captures, 0/4
+    // on Gen 1), and the 10-slot map moved slot 2 to HR 243-244: reading HR
+    // 31-32 there put a phantom slot in front of the forecast whenever the
+    // HR 240-299 block was missed (1/0 on the AIO, 00:01-00:00), issue #519.
+    if snap.device_type.uses_hr31_charge_slot_2() {
+        snap.charge_slots[1] = decode_timeslot(data, 31, 32);
+    }
 
     // Discharge slot 1: HR(56-57)
     snap.discharge_slots[0] = decode_timeslot(data, 56, 57);
@@ -1020,14 +1039,19 @@ fn decode_holding_60_119(data: &[u16], snap: &mut InverterSnapshot, raw: &mut Ra
 /// where `RegisterMap.CHARGE_SLOT_2_START` resolves to 243 (the later
 /// class attribute assignment shadows the original 31).
 fn decode_holding_240_299(data: &[u16], snap: &mut InverterSnapshot) {
+    // HR 240-299 is a schedule only on the 10-slot map (and the Gateway's
+    // copy of it). The poll reads this block only for a model the settled
+    // identity says has it, so its presence decides, not this frame's HR 0
+    // or HR 21: a corrupt firmware read must not drop a known model's slots
+    // for a poll. Anything a model doesn't schedule from is cleared when the
+    // snapshot is published (`publish_used_slots`, issue #519).
+    //
     // Charge slot 2 from extended block (HR 243-244).
-    // This is the authoritative copy on Gen3/AIO/HV-Gen3 firmware that
-    // does NOT use the three-phase schedule map.  Three-phase models read
-    // slot 2 from HR 1115-1116 instead, so we must not overwrite their
-    // slot 2 with stale HR 243-244 data.
-    if snap.device_type.supports_gen3_extended()
-        && !snap.device_type.uses_three_phase_schedule_slots()
-    {
+    // This is the authoritative copy on Gen3/AIO/HV-Gen3 firmware (and the
+    // Gateway's) that does NOT use the three-phase schedule map. Three-phase
+    // models read slot 2 from HR 1115-1116 instead, so we must not overwrite
+    // their slot 2 with stale HR 243-244 data.
+    if !snap.device_type.uses_three_phase_schedule_slots() {
         let cs2_start = get_reg(data, 243 - 240);
         let cs2_end = get_reg(data, 244 - 240);
         if cs2_start != cs2_end {

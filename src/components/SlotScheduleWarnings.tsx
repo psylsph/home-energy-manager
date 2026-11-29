@@ -8,18 +8,13 @@ const BANNER = 'rounded-xl border border-yellow-500/30 bg-yellow-500/10 p-3 text
  *
  * - `slotOrdering`: this app labels slots as the givenergy-modbus reference
  *   library does, the reverse of the GivEnergy cloud UI.
- * - `legacyFirmware`: the ARM firmware version when it is 302 or older, where
- *   the extended schedule registers (slots 2+ and per-slot target SOCs) may
- *   read back stale; null otherwise.
+ *
+ * A Gen 3 on ARM firmware 302 or earlier no longer needs a warning: HEM
+ * treats it as the two-slot model it is and doesn't read the extended
+ * schedule registers there (issue #519).
  */
-export default function SlotScheduleWarnings({
-  slotOrdering,
-  legacyFirmware,
-}: {
-  slotOrdering: boolean;
-  legacyFirmware: string | null;
-}) {
-  if (!slotOrdering && legacyFirmware === null) return null;
+export default function SlotScheduleWarnings({ slotOrdering }: { slotOrdering: boolean }) {
+  if (!slotOrdering) return null;
   return (
     <div className="space-y-2">
       {slotOrdering && (
@@ -35,13 +30,6 @@ export default function SlotScheduleWarnings({
             </HelpTip>
           </div>
           Our Slot 1 is the cloud&apos;s Slot 2, and vice versa.
-        </div>
-      )}
-      {legacyFirmware !== null && (
-        <div className={BANNER}>
-          <div className="font-semibold mb-1">Older Gen3 Firmware Detected (ARM FW {legacyFirmware})</div>
-          Slot 2 onwards and per-slot target SOCs may show stale or wrong values on this firmware.
-          Firmware 303 or later fixes this.
         </div>
       )}
     </div>

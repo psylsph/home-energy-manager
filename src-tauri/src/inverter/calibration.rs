@@ -173,6 +173,7 @@ pub fn supports(device_type: DeviceType) -> bool {
         DeviceType::Gen1Hybrid
             | DeviceType::Gen2Hybrid
             | DeviceType::Gen3Hybrid
+            | DeviceType::Gen3HybridLegacyFw
             | DeviceType::Gen3PlusHybrid
             | DeviceType::PolarHybrid
             | DeviceType::ACCoupled

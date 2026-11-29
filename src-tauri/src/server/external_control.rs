@@ -181,13 +181,15 @@ async fn require_operation_capability_inner(
     }
 
     let arm_fw = firmware_version.parse::<u16>().ok();
-    let pause_requires_firmware = matches!(device_type, DeviceType::Gen3Hybrid)
-        && matches!(
-            operation,
-            ExternalControlOperation::PauseCharge
-                | ExternalControlOperation::PauseDischarge
-                | ExternalControlOperation::PauseBoth
-        );
+    let pause_requires_firmware = matches!(
+        device_type,
+        DeviceType::Gen3Hybrid | DeviceType::Gen3HybridLegacyFw
+    ) && matches!(
+        operation,
+        ExternalControlOperation::PauseCharge
+            | ExternalControlOperation::PauseDischarge
+            | ExternalControlOperation::PauseBoth
+    );
     if require_supported && pause_requires_firmware && arm_fw.is_none() {
         return Err(Box::new(capability_error(
             StatusCode::SERVICE_UNAVAILABLE,

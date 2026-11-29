@@ -10,9 +10,10 @@ change there shows up before a release rather than as a user's bug report:
     npm run check:givtcp -- --ref <sha>   # a given GivTCP commit
     npm run check:givtcp -- --dir <path>  # files already on disk (see --help)
 
-It reads GivTCP/modbus_patches.py and requirements.txt from GivTCP, and
-givenergy_modbus/model/manifest.py from the givenergy-modbus fork commit
-GivTCP pins. The files are parsed with `ast`, never imported or run.
+It reads GivTCP/modbus_patches.py, GivTCP/read.py and requirements.txt
+from GivTCP, and givenergy_modbus/model/manifest.py from the givenergy-modbus
+fork commit GivTCP pins. read.py says which schedule slots GivTCP publishes
+per model (getTimeslots, issue #519). The files are parsed with `ast`, never imported or run.
 GivTCP's pause_registers() is fingerprinted, so a change to its logic, not
 just its constants, fails the check until the contract has been re-derived
 (--fingerprint prints the new value).
@@ -123,6 +124,99 @@ def parse_manifest(text: str) -> set[str]:
     raise SourceError("manifest.py no longer has an is_three_phase capability")
 
 
+_SLOT_KEY = re.compile(r"(Charge|Discharge)_start_time_slot_(\d+)$")
+
+
+def _slot_numbers(nodes) -> dict[str, int]:
+    """The highest charge and discharge slot assigned as timeslots['<kind>_start_time_slot_<n>']."""
+    found = {"Charge": 0, "Discharge": 0}
+    for node in nodes:
+        if not (isinstance(node, ast.Assign) and len(node.targets) == 1):
+            continue
+        target = node.targets[0]
+        if not (isinstance(target, ast.Subscript) and isinstance(target.value, ast.Name)
+                and target.value.id == "timeslots" and isinstance(target.slice, ast.Constant)):
+            continue
+        match = _SLOT_KEY.match(str(target.slice.value))
+        if match:
+            found[match.group(1)] = max(found[match.group(1)], int(match.group(2)))
+    return found
+
+
+def _ten_slot_condition(test: ast.AST) -> tuple[set[str], int] | None:
+    """`model in [Model.A, ...] or (model == Model.HYBRID_GEN3 and int(...) > N)` -> ({A, ...}, N)."""
+    if not (isinstance(test, ast.BoolOp) and isinstance(test.op, ast.Or) and len(test.values) == 2):
+        return None
+    listed, gated = test.values
+    if not (isinstance(listed, ast.Compare) and isinstance(listed.ops[0], ast.In)
+            and isinstance(listed.comparators[0], (ast.List, ast.Set, ast.Tuple))):
+        return None
+    models = _model_names(ast.Set(elts=listed.comparators[0].elts))
+    if not (isinstance(gated, ast.BoolOp) and isinstance(gated.op, ast.And) and len(gated.values) == 2):
+        return None
+    is_gen3, above = gated.values
+    if not (isinstance(is_gen3, ast.Compare) and isinstance(is_gen3.ops[0], ast.Eq)
+            and ast.unparse(is_gen3.comparators[0]) == "Model.HYBRID_GEN3"):
+        return None
+    if not (isinstance(above, ast.Compare) and isinstance(above.ops[0], ast.Gt)
+            and "arm_firmware_version" in ast.unparse(above.left)
+            and isinstance(above.comparators[0], ast.Constant)):
+        return None
+    return models, int(above.comparators[0].value)
+
+
+def parse_timeslots(text: str) -> dict:
+    """Which charge and discharge slots GivTCP/read.py publishes, per model.
+
+    getTimeslots() publishes some slots on every model and the rest only
+    under its 10-slot condition (a model list, or Gen 3 above an ARM
+    firmware). The Gateway calls it only while more than one AIO is online.
+    """
+    tree = ast.parse(text)
+    funcs = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "getTimeslots"]
+    if not funcs:
+        raise SourceError("read.py no longer defines getTimeslots()")
+    func = funcs[0]
+    base = _slot_numbers(func.body)
+    condition = None
+    for node in ast.walk(func):
+        if isinstance(node, ast.If) and (parsed := _ten_slot_condition(node.test)):
+            condition = (parsed, _slot_numbers(ast.walk(node)))
+            break
+    if condition is None or not base["Charge"] or not base["Discharge"]:
+        raise SourceError("getTimeslots() in read.py no longer has the shape this check understands")
+    (models, gen3_above), extended = condition
+    gateway_parallel_only = any(
+        isinstance(node, ast.If)
+        and "parallel_aio_online_num" in ast.unparse(node.test)
+        and any(isinstance(c, ast.Call) and ast.unparse(c.func) == "getTimeslots"
+                for stmt in node.body for c in ast.walk(stmt))
+        for node in ast.walk(tree)
+    )
+    return {
+        "base": (base["Charge"], base["Discharge"]),
+        "extended": (max(base["Charge"], extended["Charge"]), max(base["Discharge"], extended["Discharge"])),
+        "ten_slot_models": models,
+        "gen3_above_arm_fw": gen3_above,
+        "gateway_parallel_only": gateway_parallel_only,
+    }
+
+
+def givtcp_slots(model: str, arm_fw: int, timeslots: dict) -> dict | None:
+    """What getTimeslots() publishes for one model, as the contract names it. EMS has its own path."""
+    if model == "EMS":
+        return None
+    ten = model in timeslots["ten_slot_models"] or (
+        model == "HYBRID_GEN3" and arm_fw > timeslots["gen3_above_arm_fw"]
+    )
+    charge, discharge = timeslots["extended"] if ten else timeslots["base"]
+    return {
+        "charge": charge,
+        "discharge": discharge,
+        "parallel_only": model == "GATEWAY" and timeslots["gateway_parallel_only"],
+    }
+
+
 def pinned_fork(requirements: str) -> tuple[str, str]:
     """The givenergy-modbus fork repo and commit GivTCP's requirements pin."""
     match = re.search(r"github\.com/([\w.-]+/givenergy-modbus)/archive/([0-9a-f]{40})\.zip", requirements)
@@ -149,7 +243,9 @@ def givtcp_pause(model: str, arm_fw: int, rules: dict) -> str:
     return "none"
 
 
-def check(contract: dict, patches: dict, fork_three_phase: set[str], fork: tuple[str, str]) -> list[str]:
+def check(
+    contract: dict, patches: dict, fork_three_phase: set[str], fork: tuple[str, str], timeslots: dict
+) -> list[str]:
     """Every way the contract disagrees with GivTCP, as readable lines."""
     problems = []
     three_phase = fork_three_phase - patches["three_phase_removed"]
@@ -177,12 +273,25 @@ def check(contract: dict, patches: dict, fork_three_phase: set[str], fork: tuple
         problems.append(
             f"GivTCP treats {sorted(three_phase)} as three-phase, the contract {sorted(constants['is_three_phase'])}"
         )
+    if set(constants["TIMESLOT_10_SLOT_MODELS"]) != timeslots["ten_slot_models"]:
+        problems.append(
+            f"GivTCP publishes 10 slots on {sorted(timeslots['ten_slot_models'])}, "
+            f"the contract {sorted(constants['TIMESLOT_10_SLOT_MODELS'])}"
+        )
+    if constants["TIMESLOT_GEN3_ABOVE_ARM_FW"] != timeslots["gen3_above_arm_fw"]:
+        problems.append(
+            f"GivTCP gives Gen 3 10 slots above ARM {timeslots['gen3_above_arm_fw']}, "
+            f"the contract {constants['TIMESLOT_GEN3_ABOVE_ARM_FW']}"
+        )
     rules = patches
     for row in contract["rows"]:
         label = f"0x{row['code']} ARM {row['arm_fw']} ({row['givtcp_model']})"
         pause = givtcp_pause(row["givtcp_model"], row["arm_fw"], rules)
         if row["givtcp"]["pause"] != pause:
             problems.append(f"{label}: GivTCP's pause is {pause}, the contract says {row['givtcp']['pause']}")
+        slots = givtcp_slots(row["givtcp_model"], row["arm_fw"], timeslots)
+        if row.get("givtcp_slots") != slots:
+            problems.append(f"{label}: GivTCP publishes slots {slots}, the contract says {row.get('givtcp_slots')}")
         is_3ph = row["givtcp_model"] in three_phase
         if row["givtcp"]["three_phase"] != is_3ph:
             problems.append(
@@ -205,19 +314,23 @@ def fetch(repo: str, ref: str, path: str) -> str:
         raise SourceError(f"couldn't fetch {url}: {err}") from None
 
 
-def read_sources(args: argparse.Namespace) -> tuple[str, str, str]:
-    """modbus_patches.py, requirements.txt and the pinned fork's manifest.py."""
+def read_sources(args: argparse.Namespace) -> tuple[str, str, str, str]:
+    """modbus_patches.py, requirements.txt, the pinned fork's manifest.py and read.py."""
     if args.dir:
         base = Path(args.dir)
         try:
-            return tuple((base / name).read_text() for name in ("modbus_patches.py", "requirements.txt", "manifest.py"))
+            return tuple(
+                (base / name).read_text()
+                for name in ("modbus_patches.py", "requirements.txt", "manifest.py", "read.py")
+            )
         except OSError as err:
             raise SourceError(str(err)) from None
     patches = fetch(GIVTCP_REPO, args.ref, "GivTCP/modbus_patches.py")
     requirements = fetch(GIVTCP_REPO, args.ref, "requirements.txt")
     fork_repo, fork_commit = pinned_fork(requirements)
     manifest = fetch(fork_repo, fork_commit, "givenergy_modbus/model/manifest.py")
-    return patches, requirements, manifest
+    read = fetch(GIVTCP_REPO, args.ref, "GivTCP/read.py")
+    return patches, requirements, manifest, read
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -225,14 +338,14 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ref", default="master", help="GivTCP branch, tag or commit (default: master)")
     parser.add_argument(
         "--dir",
-        help="read modbus_patches.py, requirements.txt and manifest.py from this directory instead",
+        help="read modbus_patches.py, requirements.txt, manifest.py and read.py from this directory instead",
     )
     parser.add_argument("--contract", default=str(CONTRACT), help=argparse.SUPPRESS)
     parser.add_argument("--fingerprint", action="store_true", help="print pause_registers()'s fingerprint and stop")
     args = parser.parse_args(argv)
 
     try:
-        patches_text, requirements, manifest_text = read_sources(args)
+        patches_text, requirements, manifest_text, read_text = read_sources(args)
         patches = parse_patches(patches_text)
         if args.fingerprint:
             print(patches["pause_registers_fingerprint"])
@@ -242,6 +355,7 @@ def main(argv: list[str] | None = None) -> int:
             patches,
             parse_manifest(manifest_text),
             pinned_fork(requirements),
+            parse_timeslots(read_text),
         )
     except SourceError as err:
         print(f"check-givtcp-contract: {err}", file=sys.stderr)

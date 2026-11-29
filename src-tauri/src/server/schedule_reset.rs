@@ -38,6 +38,9 @@ pub(crate) fn restore_writes(
     if !supports_watch(device_type) {
         return Err("This inverter's schedule can't be restored from HEM.".to_string());
     }
+    // Only the slots this model has (issue #519): a schedule saved under an
+    // older slot count may hold registers that aren't a schedule here.
+    let schedule = &schedule.fitted_to(device_type);
     let mut writes: Vec<RegisterWrite> = Vec::new();
     let mut charge_slots = 0;
     for (index, slot) in schedule.charge_slots.iter().enumerate() {

@@ -192,6 +192,12 @@ pub enum DeviceType {
     Gen1Hybrid,
     Gen2Hybrid,
     Gen3Hybrid,
+    /// A Gen 3 hybrid on ARM firmware 302 or earlier. Everything a Gen 3 does
+    /// except the schedule: GivTCP (and the fork's `has_extended_slots`) give
+    /// Gen 3 the 10-slot map only above firmware 302, so this one has charge
+    /// slot 1 and discharge slots 1-2, and HR 240-299 isn't a schedule
+    /// (issue #519).
+    Gen3HybridLegacyFw,
     PolarHybrid,
     Gen3PlusHybrid,
     PvInverter,
@@ -272,12 +278,15 @@ impl DeviceType {
 
     /// Refine the device type using the ARM firmware version.
     /// Reference behaviour for 0x20xx hybrids:
-    /// ARM FW century 3 -> Gen3, 8/9 -> Gen2, anything else -> Gen1.
+    /// ARM FW century 3 -> Gen3, 8/9 -> Gen2, anything else -> Gen1. A Gen 3
+    /// on firmware 302 or earlier keeps the two-slot schedule
+    /// ([`GEN3_EXTENDED_SLOTS_MIN_ARM_FW`]).
     pub fn refine_with_arm_fw(self, raw_dtc: u16, arm_fw: u16) -> Self {
         if raw_dtc >> 8 != 0x20 {
             return self;
         }
         match arm_fw / 100 {
+            3 if arm_fw < GEN3_EXTENDED_SLOTS_MIN_ARM_FW => Self::Gen3HybridLegacyFw,
             3 => Self::Gen3Hybrid,
             8 | 9 => Self::Gen2Hybrid,
             _ => Self::Gen1Hybrid,
@@ -324,7 +333,7 @@ impl DeviceType {
         match self {
             Self::Gen1Hybrid => "Gen 1 Hybrid",
             Self::Gen2Hybrid => "Gen 2 Hybrid",
-            Self::Gen3Hybrid => "Gen 3 Hybrid",
+            Self::Gen3Hybrid | Self::Gen3HybridLegacyFw => "Gen 3 Hybrid",
             Self::PolarHybrid => "Polar Hybrid",
             Self::Gen3PlusHybrid => "Gen 3 Plus Hybrid",
             Self::PvInverter => "PV Inverter",
@@ -351,7 +360,7 @@ impl DeviceType {
     pub fn max_battery_power_w(&self) -> u32 {
         match self {
             Self::Gen1Hybrid | Self::PolarHybrid | Self::Gen3PlusHybrid | Self::PvInverter => 2600,
-            Self::Gen2Hybrid | Self::Gen3Hybrid => 3600,
+            Self::Gen2Hybrid | Self::Gen3Hybrid | Self::Gen3HybridLegacyFw => 3600,
             Self::ACCoupled | Self::ACCoupledMk2 => 3000,
             Self::ThreePhase | Self::ACThreePhase => 6000,
             Self::AllInOne6kW => 6000,
@@ -365,7 +374,9 @@ impl DeviceType {
     /// Maximum AC output power in watts (coarse fallback by model family).
     pub fn max_ac_power_w(&self) -> u32 {
         match self {
-            Self::Gen1Hybrid | Self::Gen2Hybrid | Self::Gen3Hybrid => 5000,
+            Self::Gen1Hybrid | Self::Gen2Hybrid | Self::Gen3Hybrid | Self::Gen3HybridLegacyFw => {
+                5000
+            }
             Self::PolarHybrid | Self::Gen3PlusHybrid | Self::PvInverter => 5000,
             Self::ACCoupled => 3000,
             Self::ACCoupledMk2 => 3600,
@@ -491,20 +502,58 @@ impl DeviceType {
         self.supports_gen3_extended() || self.uses_three_phase_schedule_slots()
     }
 
-    /// Maximum number of charge schedule slots this device supports.
+    /// Maximum number of charge schedule slots this device supports, as GivTCP
+    /// publishes them (`read.py::getTimeslots`, issue #519).
     ///
-    /// - AC Coupled, Gen1 Hybrid, and Gen2 Hybrid: **1** charge slot (HR 94-95)
-    /// - Gen3/AIO/HV/Gen4 and three-phase families: up to **10** slots
-    /// - Other single-phase inverters: **2** slots
-    ///
-    /// Gen2 hybrids physically have the HR 31-32 register pair but the firmware
-    /// does not honour a second charge slot — the official GivEnergy app and
-    /// GivTCP both expose only one charge slot for Gen2.
+    /// - The 10-slot map (Gen 3 above ARM 302, Gen 4, the All-in-Ones, HV
+    ///   Gen 3, AIO Hybrid, three-phase): **10**
+    /// - AC Coupled, Gen 1, Gen 2, Polar and Gen 3 on ARM 302 or earlier:
+    ///   **1** (HR 94-95). These still have registers at HR 31-32, but they
+    ///   aren't a slot: real captures hold constants there (1/4 on AC and
+    ///   Gen 2, 0/4 on Gen 1), and GivTCP publishes only charge slot 1.
+    /// - Gen 3 Plus (not a GivTCP model) and the rest: **2**
+    /// - The Gateway: its own copy of the 10-slot map, shown only in parallel
+    ///   and never written (see [`Self::shown_slots`]).
     pub fn max_charge_slots(&self) -> u8 {
         match self {
-            Self::ACCoupled | Self::ACCoupledMk2 | Self::Gen1Hybrid | Self::Gen2Hybrid => 1,
+            Self::ACCoupled
+            | Self::ACCoupledMk2
+            | Self::Gen1Hybrid
+            | Self::Gen2Hybrid
+            | Self::PolarHybrid
+            | Self::Gen3HybridLegacyFw => 1,
+            Self::Gateway => 10,
             dt if dt.uses_extended_schedule_slots() => 10,
             _ => 2,
+        }
+    }
+
+    /// Whether HR 31-32 is charge slot 2 on this device: only on the two-slot
+    /// single-phase map. The one-slot models keep other values there, the
+    /// 10-slot single-phase map (and the Gateway's copy of it) moves slot 2 to
+    /// HR 243-244, and three-phase uses HR 1115-1116 (issue #519).
+    pub fn uses_hr31_charge_slot_2(&self) -> bool {
+        self.max_charge_slots() == 2 && !self.uses_three_phase_schedule_slots()
+    }
+
+    /// Whether this device's schedule is read from the 10-slot HR 240-299 map:
+    /// every model that uses it, and the Gateway, which keeps its own copy of
+    /// it (GivTCP and the fork read it there, britkat1980/giv_tcp#577).
+    pub fn reads_extended_slot_block(&self) -> bool {
+        self.uses_extended_schedule_slots() || matches!(self, Self::Gateway)
+    }
+
+    /// The (charge, discharge) slots the snapshot shows, given how many AIOs
+    /// a Gateway reports online (`parallel_aio_online`, ignored elsewhere).
+    ///
+    /// GivTCP publishes a Gateway's schedule only while more than one AIO is
+    /// online in parallel (`read.py`, `parallel_aio_online_num > 1`); with
+    /// one there is none. HEM shows it then, read-only, and never acts on it
+    /// (issue #428). Every other model shows what it has.
+    pub fn shown_slots(&self, parallel_aio_online: u8) -> (u8, u8) {
+        match self {
+            Self::Gateway if parallel_aio_online <= 1 => (0, 0),
+            _ => (self.max_charge_slots(), self.max_discharge_slots()),
         }
     }
 
@@ -524,6 +573,7 @@ impl DeviceType {
             Self::Gen1Hybrid
                 | Self::Gen2Hybrid
                 | Self::Gen3Hybrid
+                | Self::Gen3HybridLegacyFw
                 | Self::Gen3PlusHybrid
                 | Self::PolarHybrid
                 | Self::ACCoupled
@@ -531,13 +581,13 @@ impl DeviceType {
         )
     }
 
-    /// Maximum number of discharge schedule slots this device supports.
-    ///
-    /// Gen2 hybrids support 2 discharge slots (HR 56-57 and HR 44-45) unlike
-    /// charge slots where only 1 is functional.
+    /// Maximum number of discharge schedule slots this device supports, as
+    /// GivTCP publishes them: discharge slots 1-2 (HR 56-57, HR 44-45) on every
+    /// single-phase model, AC Coupled and Gen 1 included, and 10 on the
+    /// 10-slot map (issue #519).
     pub fn max_discharge_slots(&self) -> u8 {
         match self {
-            Self::ACCoupled | Self::ACCoupledMk2 | Self::Gen1Hybrid => 1,
+            Self::Gateway => 10,
             dt if dt.uses_extended_schedule_slots() => 10,
             _ => 2,
         }
@@ -668,14 +718,21 @@ impl DeviceType {
     ///
     /// On a Gateway only the clock (HR 35-40, HR 166), reboot (HR 163) and
     /// plant export limit (HR 2071) are allowed: every other write would land
-    /// on the Gateway's own copy and never reach the AIO (issue #428). Every
-    /// other device accepts any register (the encoder's whitelist still
-    /// applies).
+    /// on the Gateway's own copy and never reach the AIO (issue #428). HR
+    /// 31-32 is refused wherever it isn't charge slot 2: there it holds
+    /// something else, and a write could change a setting HEM can't name
+    /// (issue #519). Every other register is accepted (the encoder's
+    /// whitelist still applies).
     pub fn accepts_write(&self, register: u16) -> bool {
         use crate::modbus::registers::{
-            HR_EMS_EXPORT_POWER_LIMIT, HR_ENABLE_RTC, HR_INVERTER_REBOOT, HR_SYSTEM_TIME_SECOND,
-            HR_SYSTEM_TIME_YEAR,
+            HR_CHARGE_SLOT_2_END, HR_CHARGE_SLOT_2_START, HR_EMS_EXPORT_POWER_LIMIT, HR_ENABLE_RTC,
+            HR_INVERTER_REBOOT, HR_SYSTEM_TIME_SECOND, HR_SYSTEM_TIME_YEAR,
         };
+        if matches!(register, HR_CHARGE_SLOT_2_START | HR_CHARGE_SLOT_2_END)
+            && !self.uses_hr31_charge_slot_2()
+        {
+            return false;
+        }
         self.battery_controls_reach_battery()
             || (HR_SYSTEM_TIME_YEAR..=HR_SYSTEM_TIME_SECOND).contains(&register)
             || matches!(
@@ -810,7 +867,8 @@ impl DeviceType {
             | Self::HybridHvGen3
             | Self::AllInOneHybrid
             | Self::Gen2Hybrid
-            | Self::Gen3Hybrid => PauseRegisterSupport::ModeAndWindow,
+            | Self::Gen3Hybrid
+            | Self::Gen3HybridLegacyFw => PauseRegisterSupport::ModeAndWindow,
             Self::Gen1Hybrid if arm_fw >= GEN1_PAUSE_MIN_ARM_FW => PauseRegisterSupport::ModeOnly,
             Self::ACCoupled | Self::ACCoupledMk2 if arm_fw >= AC_PAUSE_MIN_ARM_FW => {
                 PauseRegisterSupport::ModeOnly
@@ -887,6 +945,10 @@ impl DeviceType {
         self.supports_pause_registers(arm_fw)
     }
 }
+
+/// Lowest Gen 3 ARM firmware with the 10-slot schedule: GivTCP reads it when
+/// `arm_firmware_version > 302`, as the fork's `has_extended_slots` does.
+pub const GEN3_EXTENDED_SLOTS_MIN_ARM_FW: u16 = 303;
 
 /// Lowest AC-coupled ARM firmware GivTCP's users have confirmed takes the
 /// pause mode (`AC_PAUSE_MIN_ARM_FW` in GivTCP's `modbus_patches.py`).
@@ -1016,6 +1078,34 @@ pub struct BatteryModule {
     /// Lifetime energy discharged from this battery in kWh (IR 105, deci-kWh).
     #[serde(default)]
     pub discharge_energy_total_kwh: f32,
+}
+
+impl InverterSnapshot {
+    /// Keep only the slots this model uses (issue #519): every slot past
+    /// [`DeviceType::shown_slots`] is cleared and the counts the frontend
+    /// adapts to are set. HEM still reads every slot register; nothing that
+    /// reads the snapshot (forecast, runtime, labels, automations, the
+    /// Control page) sees a register the inverter doesn't schedule from.
+    /// Runs after decoding and again once the poll has settled the model's
+    /// identity, so it follows the model HEM settled on.
+    pub fn publish_used_slots(&mut self) {
+        self.publish_used_slots_for(self.device_type);
+    }
+
+    /// [`Self::publish_used_slots`] on `device_type`'s layout: the decoder
+    /// publishes on the model the poll settled on, which this frame's HR 0
+    /// and HR 21 may misread.
+    pub fn publish_used_slots_for(&mut self, device_type: DeviceType) {
+        let (charge, discharge) = device_type.shown_slots(self.parallel_aio_online);
+        self.max_charge_slots = charge;
+        self.max_discharge_slots = discharge;
+        for slot in self.charge_slots.iter_mut().skip(charge as usize) {
+            *slot = ScheduleSlot::default();
+        }
+        for slot in self.discharge_slots.iter_mut().skip(discharge as usize) {
+            *slot = ScheduleSlot::default();
+        }
+    }
 }
 
 /// A single charge or discharge schedule slot.

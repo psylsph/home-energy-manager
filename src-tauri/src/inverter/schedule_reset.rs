@@ -101,6 +101,25 @@ impl KnownSchedule {
         }
     }
 
+    /// This schedule on `device_type`'s slot layout: slots past the model's
+    /// count dropped, missing ones empty. A schedule saved before slot counts
+    /// followed GivTCP (issue #519) can be longer (a Gen 3 on ARM 302 saved
+    /// with ten "slots" from registers that aren't a schedule there) or
+    /// shorter (an AC's one discharge slot, now two) than the model reads.
+    pub fn fitted_to(&self, device_type: DeviceType) -> Self {
+        let fit = |slots: &[DischargeSlotBackup], max: u8| {
+            let mut out: Vec<DischargeSlotBackup> =
+                slots.iter().take(usize::from(max)).cloned().collect();
+            out.resize(usize::from(max), record(&ScheduleSlot::default()));
+            out
+        };
+        Self {
+            charge_slots: fit(&self.charge_slots, device_type.max_charge_slots()),
+            discharge_slots: fit(&self.discharge_slots, device_type.max_discharge_slots()),
+            ..self.clone()
+        }
+    }
+
     /// Whether two schedules are the same, ignoring when they were taken.
     pub fn same_schedule(&self, other: &Self) -> bool {
         self.device_type_code == other.device_type_code
@@ -319,6 +338,13 @@ impl ScheduleWatch {
 
         let current = KnownSchedule::from_snapshot(snap, now);
         let reset_now = looks_factory_reset(snap);
+        // Compare like with like: the saved schedule on this model's layout
+        // (issue #519). Saved again only when a new schedule is adopted.
+        if let Some(stored) = self.stored.as_mut() {
+            if stored.device_type_code == current.device_type_code {
+                *stored = stored.fitted_to(snap.device_type);
+            }
+        }
 
         if self.notice.is_some() {
             return self.observe_flagged(current);

@@ -369,15 +369,23 @@ pub(crate) fn carry_forward_optional_block_values(
         changed = true;
     }
 
-    // Gen3/AIO/HV/three-phase extended schedules are read from optional HR(240-299).
-    // If the block is missed, preserve values that only exist there: per-slot
-    // targets for slots 1/2 and extended slots 3-10. Slot times for slots 1/2
-    // are decoded from either the standard single-phase map or the three-phase
-    // HR(1113-1121) config block, so avoid replacing them here.
+    // Gen3/AIO/HV/three-phase extended schedules (and the Gateway's copy) are
+    // read from optional HR(240-299). If the block is missed, preserve values
+    // that only exist there: per-slot targets for slots 1/2, charge slot 2 on
+    // the single-phase map (HR 243-244: HR 31-32 isn't slot 2 there, issue
+    // #519) and extended slots 3-10. Slot 1, discharge slot 2 and three-phase
+    // slot 2 are decoded fresh from other blocks, so avoid replacing them.
     if !has_extended_slots_block
-        && snap.device_type.uses_extended_schedule_slots()
+        && snap.device_type.reads_extended_slot_block()
         && snap.device_type == prev.device_type
     {
+        if !snap.device_type.uses_three_phase_schedule_slots()
+            && !snap.charge_slots[1].enabled
+            && prev.charge_slots[1].enabled
+        {
+            snap.charge_slots[1] = prev.charge_slots[1].clone();
+            changed = true;
+        }
         for idx in 0..2 {
             if snap.charge_slots[idx].target_soc == 4 && prev.charge_slots[idx].target_soc > 4 {
                 snap.charge_slots[idx].target_soc = prev.charge_slots[idx].target_soc;
