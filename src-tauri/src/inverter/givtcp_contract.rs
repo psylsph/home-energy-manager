@@ -24,8 +24,27 @@ struct Row {
     arm_fw: u16,
     hem: String,
     givtcp: Facts,
+    /// The slots GivTCP publishes (issue #519); none for EMS, whose plant
+    /// slots GivTCP publishes on another path.
+    givtcp_slots: Option<Slots>,
     #[serde(default)]
     hem_deviations: BTreeMap<String, Deviation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct Slots {
+    charge: u8,
+    discharge: u8,
+    /// Published only while more than one AIO is online (the Gateway).
+    parallel_only: bool,
+}
+
+/// The slots HEM's snapshot shows for a model, as the contract names them:
+/// in parallel, and whether a single AIO shows none.
+fn hem_slots(dt: DeviceType) -> serde_json::Value {
+    let (charge, discharge) = dt.shown_slots(2);
+    let parallel_only = dt.shown_slots(1) == (0, 0) && (charge, discharge) != (0, 0);
+    serde_json::json!({ "charge": charge, "discharge": discharge, "parallel_only": parallel_only })
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,23 +96,48 @@ fn hem_facts(row: &Row) -> BTreeMap<&'static str, serde_json::Value> {
             "charge_cap",
             serde_json::json!(charge_cap::supports(dt, row.arm_fw)),
         ),
+        ("slots", hem_slots(dt)),
     ])
 }
 
 /// What GivTCP's facts say HEM should do. The charge cap pauses charging,
 /// so it belongs wherever GivTCP pauses.
 fn expected_facts(row: &Row) -> BTreeMap<&'static str, serde_json::Value> {
-    BTreeMap::from([
+    let mut facts = BTreeMap::from([
         ("pause", serde_json::json!(row.givtcp.pause)),
         ("three_phase", serde_json::json!(row.givtcp.three_phase)),
         ("charge_cap", serde_json::json!(row.givtcp.pause != "none")),
-    ])
+    ]);
+    if let Some(slots) = &row.givtcp_slots {
+        facts.insert(
+            "slots",
+            serde_json::json!({
+                "charge": slots.charge,
+                "discharge": slots.discharge,
+                "parallel_only": slots.parallel_only,
+            }),
+        );
+    }
+    facts
+}
+
+#[test]
+fn every_row_but_ems_says_which_slots_givtcp_publishes() {
+    for row in contract().rows {
+        assert_eq!(
+            row.givtcp_slots.is_some(),
+            device(&row) != DeviceType::Ems,
+            "0x{} on ARM {}",
+            row.code,
+            row.arm_fw
+        );
+    }
 }
 
 #[test]
 fn every_row_names_the_model_hem_detects() {
     let contract = contract();
-    assert!(contract.rows.len() >= 19, "the contract lost rows");
+    assert!(contract.rows.len() >= 20, "the contract lost rows");
     for row in &contract.rows {
         assert_eq!(
             format!("{:?}", device(row)),

@@ -11101,21 +11101,32 @@ pub(crate) mod tests {
                 end: 400
             }
         ));
-        // Gen1/Gen2 should still use the classic register (HR 31-32)
+        // Only the two-slot map has charge slot 2 at HR 31-32 (issue #519).
         assert!(matches!(
-            charge_slot_command_for_device(DeviceType::Gen1Hybrid, 2, true, 500, 600).unwrap(),
+            charge_slot_command_for_device(DeviceType::Gen3PlusHybrid, 2, true, 500, 600).unwrap(),
             ControlCommand::SetChargeSlot2 {
                 start: 500,
                 end: 600
             }
         ));
-        assert!(matches!(
-            charge_slot_command_for_device(DeviceType::Gen2Hybrid, 2, true, 700, 800).unwrap(),
-            ControlCommand::SetChargeSlot2 {
-                start: 700,
-                end: 800
+        // The one-slot models keep other values at HR 31-32 (1/4 on the AC
+        // and Gen 2 captures, 0/4 on Gen 1), so no slot 2 is ever routed
+        // there, enabled or cleared.
+        for dt in [
+            DeviceType::Gen1Hybrid,
+            DeviceType::Gen2Hybrid,
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::PolarHybrid,
+            DeviceType::Gen3HybridLegacyFw,
+        ] {
+            for enabled in [true, false] {
+                assert!(
+                    charge_slot_command_for_device(dt, 2, enabled, 700, 800).is_err(),
+                    "{dt:?} enabled={enabled}"
+                );
             }
-        ));
+        }
     }
 
     /// `clear_discharge_slot_writes` must produce ONLY whitelist-validated
@@ -19207,36 +19218,38 @@ pub(crate) mod tests {
     }
 
     /// The clear loop's slot range comes from
-    /// `DeviceType::max_discharge_slots()`, which returns 1 for
-    /// AC-coupled and Gen1 (matching the givenergy-modbus reference —
-    /// those devices expose a single discharge slot). The clear must
-    /// therefore write ONLY slot 1's pair (HR 56-57) — exactly two
-    /// writes, with slot 2's registers (HR 44-45) absent. Pinning this
-    /// matters in both directions: a future change to the model's slot
-    /// count must not silently grow or shrink the clear set for
-    /// single-slot devices.
+    /// `DeviceType::max_discharge_slots()`. AC-coupled and Gen 1 have two
+    /// discharge slots (HR 56-57 and HR 44-45): the fork's single-phase slot
+    /// map has both and GivTCP publishes both (issue #519). Clearing must
+    /// empty every one, so a window left in HR 44-45 can't sit under a
+    /// schedule HEM shows as empty. Pinned in both directions: a change to the
+    /// model's slot count must not silently grow or shrink the clear set.
     #[test]
-    fn clear_discharge_slots_on_single_slot_devices_writes_only_slot_1() {
+    fn clear_discharge_slots_on_two_slot_single_phase_devices_writes_both() {
         use crate::modbus::registers::{
-            HR_DISCHARGE_SLOT_1_END, HR_DISCHARGE_SLOT_1_START, HR_DISCHARGE_SLOT_2_START,
-            SAFE_WRITE_REGS,
+            HR_DISCHARGE_SLOT_1_END, HR_DISCHARGE_SLOT_1_START, HR_DISCHARGE_SLOT_2_END,
+            HR_DISCHARGE_SLOT_2_START, SAFE_WRITE_REGS,
         };
 
         for dt in [
             DeviceType::ACCoupled,
             DeviceType::ACCoupledMk2,
             DeviceType::Gen1Hybrid,
+            DeviceType::Gen2Hybrid,
+            DeviceType::PolarHybrid,
+            DeviceType::Gen3HybridLegacyFw,
         ] {
             let writes = clear_discharge_slot_writes(dt);
-            assert_eq!(
-                writes.len(),
-                2,
-                "{dt:?} has one discharge slot: clear is 1 slot x start/end"
-            );
             let addrs: Vec<u16> = writes.iter().map(|w| w.address).collect();
             assert_eq!(
                 addrs,
-                vec![HR_DISCHARGE_SLOT_1_START, HR_DISCHARGE_SLOT_1_END]
+                vec![
+                    HR_DISCHARGE_SLOT_1_START,
+                    HR_DISCHARGE_SLOT_1_END,
+                    HR_DISCHARGE_SLOT_2_START,
+                    HR_DISCHARGE_SLOT_2_END
+                ],
+                "{dt:?} clears both discharge slots"
             );
             for w in &writes {
                 assert_eq!(w.value, 0);
@@ -19246,13 +19259,6 @@ pub(crate) mod tests {
                     w.address
                 );
             }
-            // Slot 2 must NOT be touched on single-slot devices.
-            assert!(
-                !writes
-                    .iter()
-                    .any(|w| w.address == HR_DISCHARGE_SLOT_2_START),
-                "{dt:?} clear must not write slot 2 registers"
-            );
         }
     }
 

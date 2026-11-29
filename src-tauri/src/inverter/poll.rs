@@ -10754,6 +10754,164 @@ mod tests {
         }
     }
 
+    /// Issue #519: the slots published follow the identity HEM settled on,
+    /// so one frame whose HR 0 or HR 21 decodes as a 10-slot model can't put
+    /// HR 31-32 or HR 240-299 values in front of everything that reads the
+    /// snapshot.
+    #[test]
+    fn the_locked_identity_decides_the_published_slots() {
+        let slot = |h: u8| ScheduleSlot {
+            enabled: true,
+            start_hour: h,
+            start_minute: 0,
+            end_hour: h + 1,
+            end_minute: 0,
+            target_soc: 100,
+        };
+        let decoded_as_ten_slot = || {
+            let mut snapshot = InverterSnapshot {
+                device_type: DeviceType::Gen3Hybrid,
+                device_type_code: "2001".to_string(),
+                max_charge_slots: 10,
+                max_discharge_slots: 10,
+                ..Default::default()
+            };
+            for i in 0..10 {
+                snapshot.charge_slots[i] = slot(i as u8);
+                snapshot.discharge_slots[i] = slot(i as u8 + 10);
+            }
+            snapshot
+        };
+
+        for known in [DeviceType::ACCoupled, DeviceType::Gen3HybridLegacyFw] {
+            let mut snapshot = decoded_as_ten_slot();
+            lock_snapshot_device_identity(&mut snapshot, known, "3001");
+            assert_eq!(
+                (snapshot.max_charge_slots, snapshot.max_discharge_slots),
+                (1, 2),
+                "{known:?}"
+            );
+            assert!(snapshot.charge_slots[0].enabled, "{known:?}");
+            assert!(
+                snapshot.charge_slots[1..].iter().all(|s| !s.enabled),
+                "{known:?}"
+            );
+            assert!(
+                snapshot.discharge_slots[..2].iter().all(|s| s.enabled),
+                "{known:?}"
+            );
+            assert!(
+                snapshot.discharge_slots[2..].iter().all(|s| !s.enabled),
+                "{known:?}"
+            );
+        }
+
+        // Locked to what it decoded as: nothing is dropped.
+        let mut snapshot = decoded_as_ten_slot();
+        lock_snapshot_device_identity(&mut snapshot, DeviceType::Gen3Hybrid, "2001");
+        assert!(snapshot.charge_slots.iter().all(|s| s.enabled));
+        assert!(snapshot.discharge_slots.iter().all(|s| s.enabled));
+    }
+
+    /// Issue #519: HR 240-299 is polled only for a model the settled identity
+    /// says reads it, so a frame whose HR 21 reads as ARM 302 or earlier on a
+    /// known Gen 3 (318) still keeps the slots that block holds once locked.
+    #[test]
+    fn a_corrupt_firmware_read_does_not_drop_a_known_gen3s_extended_slots() {
+        use crate::modbus::client::BlockRead;
+        use crate::modbus::registers::{RegisterBlock, RegisterType};
+        fn block(t: RegisterType, start: u16, name: &'static str, data: Vec<u16>) -> BlockRead {
+            let block = Box::leak(Box::new(RegisterBlock {
+                start,
+                count: data.len() as u16,
+                register_type: t,
+                name,
+            }));
+            BlockRead { block, data }
+        }
+        let mut h0 = vec![0u16; 60];
+        h0[0] = 0x2001;
+        h0[21] = 300; // corrupt: the inverter is on 318
+        let mut h60 = vec![0u16; 60];
+        h60[94 - 60] = 2330;
+        h60[95 - 60] = 530;
+        h60[96 - 60] = 1;
+        let mut h240 = vec![0u16; 60];
+        h240[243 - 240] = 1300;
+        h240[244 - 240] = 1400;
+        h240[246 - 240] = 200;
+        h240[247 - 240] = 300;
+        let mut snapshot = decode_snapshot_for_settled_model(
+            &[
+                block(RegisterType::Input, 0, "input_0_59", vec![0; 60]),
+                block(RegisterType::Holding, 0, "holding_0_59", h0),
+                block(RegisterType::Holding, 60, "holding_60_119", h60),
+                block(RegisterType::Holding, 240, "holding_240_299", h240),
+            ],
+            None,
+            Some(DeviceType::Gen3Hybrid),
+        );
+        assert_eq!(snapshot.device_type, DeviceType::Gen3HybridLegacyFw);
+        lock_snapshot_device_identity(&mut snapshot, DeviceType::Gen3Hybrid, "2001");
+        assert_eq!(
+            (snapshot.max_charge_slots, snapshot.max_discharge_slots),
+            (10, 10)
+        );
+        assert!(snapshot.charge_slots[1].enabled && snapshot.charge_slots[1].start_hour == 13);
+        assert!(snapshot.charge_slots[2].enabled && snapshot.charge_slots[2].start_hour == 2);
+    }
+
+    /// Issue #519: what the carry-forward brings back from the previous poll
+    /// still answers to this poll's layout. A Gateway that drops from two
+    /// AIOs online to one stops showing its schedule even on a poll that
+    /// missed the HR 240-299 block.
+    #[test]
+    fn carried_forward_slots_still_answer_to_this_polls_layout() {
+        let slot = ScheduleSlot {
+            enabled: true,
+            start_hour: 2,
+            start_minute: 0,
+            end_hour: 3,
+            end_minute: 0,
+            target_soc: 80,
+        };
+        let mut prev = InverterSnapshot {
+            device_type: DeviceType::Gateway,
+            parallel_aio_online: 2,
+            ..Default::default()
+        };
+        for i in 0..10 {
+            prev.charge_slots[i] = slot.clone();
+        }
+        prev.publish_used_slots();
+        let mut snapshot = InverterSnapshot {
+            device_type: DeviceType::Gateway,
+            parallel_aio_online: 1,
+            ..Default::default()
+        };
+        snapshot.publish_used_slots();
+        let present = OptionalBlocksPresent {
+            ac_config: true,
+            extended_slots: false,
+            three_phase_high_config: true,
+            three_phase_config: true,
+            three_phase_fault: true,
+            ems_plant: true,
+            gateway_discharge_detail: true,
+            gateway_serial: true,
+        };
+        carry_forward_absent_blocks(&mut snapshot, Some(&prev), &present);
+        assert!(
+            snapshot.charge_slots.iter().all(|s| !s.enabled),
+            "{:?}",
+            snapshot.charge_slots
+        );
+        assert_eq!(
+            (snapshot.max_charge_slots, snapshot.max_discharge_slots),
+            (0, 0)
+        );
+    }
+
     #[test]
     fn external_meter_probe_runs_for_single_phase_hybrid_hv_gen3() {
         // Every 0x81xx variant is physically single-phase (issue #432), so it

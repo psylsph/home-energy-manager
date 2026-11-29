@@ -941,6 +941,42 @@ mod tests {
         w
     }
 
+    /// Issue #519: a schedule saved before slot counts followed GivTCP can be
+    /// shorter (an AC's one discharge slot, now two) or longer (a Gen 3 on ARM
+    /// 302 saved with ten slots, now one charge and two discharge) than what
+    /// the model reads now. It's compared on the model's layout, so a restore
+    /// that lands still clears the flag.
+    #[test]
+    fn a_schedule_saved_under_older_slot_counts_still_clears_once_restored() {
+        for (device_type, saved_charge, saved_discharge) in [
+            (DeviceType::ACCoupled, 1usize, 1usize),
+            (DeviceType::Gen3HybridLegacyFw, 10, 10),
+        ] {
+            let mut now = scheduled();
+            now.device_type = device_type;
+            let mut saved = KnownSchedule::from_snapshot(&now, 1_000);
+            saved
+                .charge_slots
+                .resize(saved_charge, record(&ScheduleSlot::default()));
+            saved
+                .discharge_slots
+                .resize(saved_discharge, record(&ScheduleSlot::default()));
+            let mut w = ScheduleWatch::default();
+            w.ensure_loaded(
+                Some(&saved),
+                Some(ScheduleResetNotice { detected_at: 1_500 }),
+            );
+            assert!(w.notice().is_some());
+            let actions = feed(&mut w, &now, 3_000, CONFIRM_READS as i64);
+            assert!(
+                actions
+                    .iter()
+                    .any(|a| matches!(a, WatchAction::ClearNotice)),
+                "{device_type:?}: {actions:?}"
+            );
+        }
+    }
+
     #[test]
     fn the_stored_schedule_is_kept_while_the_reset_is_flagged() {
         let mut w = flagged();

@@ -219,6 +219,31 @@ mod tests {
         writes.iter().position(|w| w.address == register)
     }
 
+    /// Issue #519: a schedule saved before a Gen 3 on ARM 302 became a
+    /// two-slot model may hold "slots" 2-10 decoded from registers that aren't
+    /// a schedule there. A restore writes only the slots the model has.
+    #[test]
+    fn a_restore_writes_only_the_slots_the_model_has() {
+        use crate::modbus::registers::HR_CHARGE_SLOT_1_START;
+        let mut saved_as_ten_slot = snapshot(DeviceType::Gen3Hybrid);
+        for i in 1..10 {
+            saved_as_ten_slot.charge_slots[i] = slot((i as u8, 0), (i as u8, 30), 80);
+            saved_as_ten_slot.discharge_slots[i] = slot((i as u8 + 10, 0), (i as u8 + 10, 30), 20);
+        }
+        let schedule = KnownSchedule::from_snapshot(&saved_as_ten_slot, 1);
+        assert_eq!(schedule.charge_slots.len(), 10);
+        let writes = restore_writes(DeviceType::Gen3HybridLegacyFw, &schedule).unwrap();
+        let regs = registers(&writes);
+        assert!(regs.contains(&HR_CHARGE_SLOT_1_START), "{regs:?}");
+        assert!(
+            regs.iter()
+                .all(|r| !(240..=299).contains(r) && *r != 31 && *r != 32),
+            "no slot past the model's count: {regs:?}"
+        );
+        // Discharge slot 2 is real on this model.
+        assert!(regs.contains(&44) && regs.contains(&45), "{regs:?}");
+    }
+
     #[test]
     fn a_charge_schedule_restores_its_slot_and_target() {
         let schedule = KnownSchedule::from_snapshot(&snapshot(DeviceType::Gen3Hybrid), 1);

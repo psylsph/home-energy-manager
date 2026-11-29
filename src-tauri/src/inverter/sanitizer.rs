@@ -5700,6 +5700,68 @@ mod tests {
         assert_eq!(snap.discharge_slots[2].start_hour, 17);
     }
 
+    /// Issue #519: on the 10-slot single-phase map (and the Gateway's copy)
+    /// charge slot 2 is HR 243-244, in the optional block. HR 31-32 no longer
+    /// stands in when that block is missed, so its slot 2 is kept from the
+    /// previous poll like slots 3-10.
+    #[test]
+    fn a_missed_extended_block_keeps_charge_slot_2_where_it_lives_there() {
+        let slot_2 = crate::inverter::model::ScheduleSlot {
+            enabled: true,
+            start_hour: 13,
+            start_minute: 0,
+            end_hour: 14,
+            end_minute: 0,
+            target_soc: 80,
+        };
+        for (device_type, parallel) in [
+            (DeviceType::AllInOne6kW, 0),
+            (DeviceType::Gen3Hybrid, 0),
+            (DeviceType::HybridHvGen3, 0),
+            (DeviceType::Gateway, 2),
+        ] {
+            let mut prev = InverterSnapshot {
+                device_type,
+                parallel_aio_online: parallel,
+                ..Default::default()
+            };
+            prev.charge_slots[1] = slot_2.clone();
+            prev.charge_slots[2] = slot_2.clone();
+            let mut snap = InverterSnapshot {
+                device_type,
+                parallel_aio_online: parallel,
+                ..Default::default()
+            };
+            assert!(
+                carry_forward_optional_block_values(
+                    &mut snap,
+                    Some(&prev),
+                    true,
+                    false,
+                    true,
+                    true
+                ),
+                "{device_type:?}"
+            );
+            assert!(snap.charge_slots[1].enabled, "{device_type:?} keeps slot 2");
+            assert_eq!(snap.charge_slots[1].start_hour, 13, "{device_type:?}");
+            assert!(snap.charge_slots[2].enabled, "{device_type:?} keeps slot 3");
+        }
+
+        // Three-phase slot 2 comes from HR 1115-1116, read fresh: never kept.
+        let mut prev = InverterSnapshot {
+            device_type: DeviceType::ThreePhase,
+            ..Default::default()
+        };
+        prev.charge_slots[1] = slot_2.clone();
+        let mut snap = InverterSnapshot {
+            device_type: DeviceType::ThreePhase,
+            ..Default::default()
+        };
+        carry_forward_optional_block_values(&mut snap, Some(&prev), true, false, true, true);
+        assert!(!snap.charge_slots[1].enabled);
+    }
+
     #[test]
     fn optional_extended_slots_do_not_carry_forward_when_block_present() {
         let mut prev = InverterSnapshot {

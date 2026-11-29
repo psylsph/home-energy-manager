@@ -2178,16 +2178,15 @@ pub(crate) mod tests {
             "input_1780_1830",
             "input_1831_1859",
         ]));
-        // The Gateway is a single-phase-class control device (issue #149): it
-        // forwards standard HR 94/95/56/57/96/116 slot + SOC writes to its
-        // child AIO(s) and has no registers in the three-phase control bank
-        // (HR 1080-1124) or the Gen3 extended-slot block (HR 240-299). Those
-        // live in the always-polled standard HR 0-119 block, so must NOT be
-        // requested as extra blocks — polling them would only raise Modbus
-        // exceptions on real hardware.
+        // The Gateway keeps the single-phase schedule map (issue #149) and has
+        // no registers in the three-phase control bank (HR 1080-1124). It
+        // does answer HR 240-299, its own copy of the 10-slot schedule: the
+        // fork's gateway_gaaa0014 captures read it 35 times without an
+        // exception (charge targets 100, discharge targets 4), and GivTCP
+        // shows it in parallel (issue #519). Detail polls read it.
         assert!(
-            !names.contains(&"holding_240_299"),
-            "Gateway must NOT poll the Gen3 extended-slot block (HR 240-299)"
+            names.contains(&"holding_240_299"),
+            "Gateway detail polls read its 10-slot schedule copy (HR 240-299)"
         );
         assert!(
             !names.contains(&"holding_1080_1124"),
@@ -2364,9 +2363,15 @@ pub(crate) mod tests {
             names.contains(&"holding_300_359"),
             "Gateway detail polls must read the HR 313/314 limits; got {names:?}"
         );
-        // No three-phase or Gen3 extras for a Gateway.
+        // The Gateway keeps its own copy of the 10-slot schedule at HR
+        // 240-299, which GivTCP reads (issue #519). It changes only on user
+        // action, so it is read on detail polls alone.
+        assert!(
+            names.contains(&"holding_240_299"),
+            "Gateway detail polls must read its 10-slot schedule; got {names:?}"
+        );
+        // No three-phase extras for a Gateway.
         assert!(!names.contains(&"holding_1080_1124"));
-        assert!(!names.contains(&"holding_240_299"));
 
         // Belt-and-braces: every block should be a register type the runtime
         // can actually request.
@@ -2400,6 +2405,10 @@ pub(crate) mod tests {
         assert!(names.contains(&"input_1660_1719"));
         assert!(names.contains(&"input_1780_1830"));
         // Slow detail blocks are NOT in the fast set.
+        assert!(
+            !names.contains(&"holding_240_299"),
+            "fast scope must skip the Gateway's schedule copy"
+        );
         assert!(
             !names.contains(&"input_1720_1779"),
             "fast scope must skip per-AIO discharge detail"

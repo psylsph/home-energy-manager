@@ -256,7 +256,10 @@ describe('<ControlPage/> — Charge Schedule armed vs not-active (issue #135)', 
     return section;
   }
 
-  it('shows the same slot-label and old-firmware warnings above slot 2 in both schedules', async () => {
+  // Issue #519: a Gen 3 on ARM 302 or earlier is a two-slot model to the
+  // backend, which no longer reads the 10-slot registers there, so there is
+  // nothing stale left to warn about.
+  it('shows the same slot-label warning above slot 2 in both schedules, and no firmware warning', async () => {
     useInverterStore.setState({
       snapshot: makeSnapshot({
         firmware_version: '302',
@@ -272,9 +275,9 @@ describe('<ControlPage/> — Charge Schedule armed vs not-active (issue #135)', 
 
     for (const section of [await chargeScheduleSection(), await timedExportSection()]) {
       expect(within(section).getAllByText('Slot Labels Differ from the GivEnergy Cloud')).toHaveLength(1);
-      expect(within(section).getAllByText('Older Gen3 Firmware Detected (ARM FW 302)')).toHaveLength(1);
-      expect(within(section).getByText(/per-slot target SOCs may show stale or wrong values/)).toBeDefined();
     }
+    expect(screen.queryByText(/Older Gen3 Firmware/)).toBeNull();
+    expect(screen.queryByText(/may show stale or wrong values/)).toBeNull();
   });
 
   it('leaves out the firmware warning on firmware 303 or later', async () => {

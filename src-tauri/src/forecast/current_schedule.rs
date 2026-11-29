@@ -941,4 +941,72 @@ mod tests {
             "expected {expected}, got {got}"
         );
     }
+
+    /// Issue #519: an AC-coupled inverter decoded from real registers, with
+    /// HR 31-32 holding a window that isn't a charge slot on this model.
+    fn decoded_ac_snapshot(hr31: u16, hr32: u16) -> InverterSnapshot {
+        use crate::modbus::client::BlockRead;
+        use crate::modbus::registers::{RegisterBlock, RegisterType};
+        fn block(
+            register_type: RegisterType,
+            start: u16,
+            name: &'static str,
+            data: Vec<u16>,
+        ) -> BlockRead {
+            let block = Box::leak(Box::new(RegisterBlock {
+                start,
+                count: data.len() as u16,
+                register_type,
+                name,
+            }));
+            BlockRead { block, data }
+        }
+        let mut h0 = vec![0u16; 60];
+        h0[0] = 0x3001;
+        h0[21] = 282;
+        h0[31] = hr31;
+        h0[32] = hr32;
+        let mut h60 = vec![0u16; 60];
+        h60[94 - 60] = 2330;
+        h60[95 - 60] = 530;
+        h60[96 - 60] = 1;
+        h60[110 - 60] = 4;
+        crate::inverter::decoder::decode_snapshot(&[
+            block(RegisterType::Input, 0, "input_0_59", vec![0; 60]),
+            block(RegisterType::Holding, 0, "holding_0_59", h0),
+            block(RegisterType::Holding, 60, "holding_60_119", h60),
+        ])
+    }
+
+    #[test]
+    fn a_one_slot_inverter_forecasts_only_its_one_charge_slot() {
+        // 19:00-20:00 in HR 31-32 (Brian's evening) and the capture's 1/4.
+        for (hr31, hr32) in [(1900, 2000), (1, 4)] {
+            let snap = decoded_ac_snapshot(hr31, hr32);
+            let schedule = CurrentSchedule::from_snapshot(&snap, 3.0, 3.0);
+            assert_eq!(
+                schedule.charge_windows.len(),
+                1,
+                "HR 31-32 = {hr31}/{hr32}: {:?}",
+                schedule.charge_windows
+            );
+            assert_eq!(schedule.charge_windows[0].start_min, 23 * 60 + 30);
+        }
+    }
+
+    /// The Gateway's schedule is its own copy and never reaches the AIO
+    /// (issue #428): shown, never forecast from.
+    #[test]
+    fn a_gateway_schedule_is_never_forecast_from() {
+        let mut charge: [ScheduleSlot; 10] = std::array::from_fn(|_| disabled_slot());
+        charge[0] = slot(23, 30, 5, 30, 100);
+        let mut discharge: [ScheduleSlot; 10] = std::array::from_fn(|_| disabled_slot());
+        discharge[0] = slot(16, 0, 19, 0, 4);
+        let mut snap = schedule_snapshot(true, true, charge, discharge);
+        snap.device_type = crate::inverter::model::DeviceType::Gateway;
+        assert!(CurrentSchedule::from_snapshot(&snap, 3.0, 3.0).is_empty());
+        let mut export = CurrentSchedule::default();
+        export.add_timed_export(&[slot(16, 0, 19, 0, 4)], 3.0);
+        assert!(!export.is_empty(), "the helper itself still works");
+    }
 }

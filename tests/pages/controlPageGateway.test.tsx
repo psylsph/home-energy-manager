@@ -71,6 +71,43 @@ describe('<ControlPage/> on a Gateway', () => {
     expect(screen.getByText(/connect HEM to the AIO/i)).toBeDefined();
   });
 
+  // Issue #519: the Gateway's own schedule copy, read-only, below the
+  // Gateway section, only while its AIOs run in parallel (as GivTCP).
+  it('shows the Gateway Schedule below the Gateway section only in parallel', () => {
+    const slot = { enabled: true, start_hour: 23, start_minute: 30, end_hour: 5, end_minute: 30, target_soc: 100 };
+    const off = { enabled: false, start_hour: 0, start_minute: 0, end_hour: 0, end_minute: 0, target_soc: 4 };
+    for (const parallel of [false, true]) {
+      useInverterStore.setState({
+        snapshot: makeSnapshot({
+          device_type_code: '7001',
+          device_type_display: 'Gateway',
+          max_charge_slots: parallel ? 10 : 0,
+          max_discharge_slots: parallel ? 10 : 0,
+          charge_slots: [slot, ...Array.from({ length: 9 }, () => off)],
+          discharge_slots: Array.from({ length: 10 }, () => off),
+        }),
+        connectionState: 'connected',
+        developerMode: false,
+      });
+      render(<ControlPage />);
+      const schedule = screen.queryByRole('heading', { name: 'Gateway Schedule' });
+      if (!parallel) {
+        expect(schedule).toBeNull();
+      } else {
+        expect(schedule).not.toBeNull();
+        const gatewayHeading = screen.getByRole('heading', { name: 'Gateway' });
+        expect(
+          gatewayHeading.compareDocumentPosition(schedule!) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        expect(screen.getByText('23:30–05:30')).toBeTruthy();
+        for (const heading of BATTERY_HEADINGS) {
+          expect(screen.queryByRole('heading', { name: heading }), heading).toBeNull();
+        }
+      }
+      cleanup();
+    }
+  });
+
   it('says automations wait for the AIO, behind the ⓘ', () => {
     renderOn('7001');
     fireEvent.click(screen.getByRole('button', { name: 'More about Gateway battery controls' }));

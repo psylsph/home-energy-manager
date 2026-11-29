@@ -3435,4 +3435,180 @@ mod tests {
         assert!(!snapshot.cosy_slot_at_risk);
         assert!(snapshot.agile_blocked_by.is_empty());
     }
+
+    // -----------------------------------------------------------------------
+    // Issue #519: schedule slots follow GivTCP's published set per model.
+    // -----------------------------------------------------------------------
+
+    /// (charge, discharge) slots per model, as GivTCP publishes them
+    /// (`read.py::getTimeslots`): charge 1 and discharge 1-2 everywhere,
+    /// 10/10 on the 10-slot models and Gen 3 above ARM firmware 302.
+    #[test]
+    fn slot_counts_follow_givtcp_per_model() {
+        let one_charge_two_discharge = [
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::Gen1Hybrid,
+            DeviceType::Gen2Hybrid,
+            DeviceType::PolarHybrid,
+            DeviceType::Gen3HybridLegacyFw,
+        ];
+        for dt in one_charge_two_discharge {
+            assert_eq!(
+                (dt.max_charge_slots(), dt.max_discharge_slots()),
+                (1, 2),
+                "{dt:?}"
+            );
+        }
+        for dt in [
+            DeviceType::Gen3Hybrid,
+            DeviceType::Gen4Hybrid,
+            DeviceType::AllInOne6kW,
+            DeviceType::AllInOne3_6kW,
+            DeviceType::AllInOne5kW,
+            DeviceType::HybridHvGen3,
+            DeviceType::AllInOneHybrid,
+            DeviceType::ThreePhase,
+            DeviceType::ACThreePhase,
+        ] {
+            assert_eq!(
+                (dt.max_charge_slots(), dt.max_discharge_slots()),
+                (10, 10),
+                "{dt:?}"
+            );
+        }
+        // Not a GivTCP model: HEM's own 2/2 stays.
+        assert_eq!(
+            (
+                DeviceType::Gen3PlusHybrid.max_charge_slots(),
+                DeviceType::Gen3PlusHybrid.max_discharge_slots()
+            ),
+            (2, 2)
+        );
+    }
+
+    /// GivTCP publishes a Gateway's schedule only while more than one AIO is
+    /// online in parallel (`read.py`, `parallel_aio_online_num > 1`); HEM
+    /// shows it then and never acts on it (issue #428).
+    #[test]
+    fn a_gateway_shows_its_schedule_only_in_parallel() {
+        assert_eq!(DeviceType::Gateway.shown_slots(0), (0, 0));
+        assert_eq!(DeviceType::Gateway.shown_slots(1), (0, 0));
+        assert_eq!(DeviceType::Gateway.shown_slots(2), (10, 10));
+        assert!(!DeviceType::Gateway.battery_controls_reach_battery());
+        // Every other model shows what it has, whatever the AIO count.
+        for dt in [
+            DeviceType::ACCoupled,
+            DeviceType::Gen3Hybrid,
+            DeviceType::AllInOne6kW,
+        ] {
+            assert_eq!(
+                dt.shown_slots(0),
+                (dt.max_charge_slots(), dt.max_discharge_slots()),
+                "{dt:?}"
+            );
+            assert_eq!(dt.shown_slots(3), dt.shown_slots(0), "{dt:?}");
+        }
+    }
+
+    /// GivTCP gives Gen 3 the 10-slot map only above ARM firmware 302; on
+    /// 300-302 it is a two-slot model (charge 1, discharge 1-2).
+    #[test]
+    fn gen3_on_firmware_302_or_earlier_is_its_own_type() {
+        for (fw, expected) in [
+            (300, DeviceType::Gen3HybridLegacyFw),
+            (302, DeviceType::Gen3HybridLegacyFw),
+            (303, DeviceType::Gen3Hybrid),
+            (318, DeviceType::Gen3Hybrid),
+            (399, DeviceType::Gen3Hybrid),
+        ] {
+            assert_eq!(
+                DeviceType::Gen1Hybrid.refine_with_arm_fw(0x2001, fw),
+                expected,
+                "ARM {fw}"
+            );
+        }
+        // Gen 1 / Gen 2 refinement is unchanged.
+        assert_eq!(
+            DeviceType::Gen1Hybrid.refine_with_arm_fw(0x2001, 252),
+            DeviceType::Gen1Hybrid
+        );
+        assert_eq!(
+            DeviceType::Gen1Hybrid.refine_with_arm_fw(0x2001, 852),
+            DeviceType::Gen2Hybrid
+        );
+    }
+
+    /// Only the schedule layout differs: everything else a Gen 3 has, the
+    /// early-firmware Gen 3 keeps.
+    #[test]
+    fn gen3_legacy_firmware_keeps_every_other_gen3_capability() {
+        use crate::modbus::registers::EXTENDED_SLOTS_BLOCK;
+        let (old, new) = (DeviceType::Gen3HybridLegacyFw, DeviceType::Gen3Hybrid);
+        assert_eq!(old.display_name(), new.display_name());
+        assert_eq!(old.max_ac_power_w(), new.max_ac_power_w());
+        assert_eq!(old.max_battery_power_w(), new.max_battery_power_w());
+        assert_eq!(
+            old.supports_manual_battery_calibration(),
+            new.supports_manual_battery_calibration()
+        );
+        for fw in [300, 302] {
+            assert_eq!(
+                old.pause_register_support(fw),
+                new.pause_register_support(fw),
+                "ARM {fw}"
+            );
+        }
+        assert_eq!(old.polls_ac_config_block(), new.polls_ac_config_block());
+        assert_eq!(old.is_batteryless(), new.is_batteryless());
+        assert_eq!(old.uses_ac_limit_registers(), new.uses_ac_limit_registers());
+        assert_eq!(
+            old.uses_three_phase_schedule_slots(),
+            new.uses_three_phase_schedule_slots()
+        );
+        // The schedule is the difference.
+        assert!(new.uses_extended_schedule_slots());
+        assert!(!old.uses_extended_schedule_slots());
+        assert!(!old.supports_gen3_extended());
+        assert!(
+            !old.extra_poll_blocks()
+                .iter()
+                .any(|b| b.start == EXTENDED_SLOTS_BLOCK.start),
+            "HR 240-299 isn't a schedule on firmware 302 or earlier"
+        );
+    }
+
+    /// HR 31-32 is charge slot 2 only on the two-slot single-phase map. On
+    /// the one-slot models real captures hold constants there (1/4 on AC and
+    /// Gen 2, 0/4 on Gen 1), and on the 10-slot models slot 2 lives at HR
+    /// 243-244, so a write there could change an unknown setting.
+    #[test]
+    fn hr_31_32_is_written_only_where_it_is_charge_slot_2() {
+        use crate::modbus::registers::{HR_CHARGE_SLOT_2_END, HR_CHARGE_SLOT_2_START};
+        for dt in [
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::Gen1Hybrid,
+            DeviceType::Gen2Hybrid,
+            DeviceType::PolarHybrid,
+            DeviceType::Gen3HybridLegacyFw,
+            DeviceType::Gen3Hybrid,
+            DeviceType::AllInOne6kW,
+            DeviceType::HybridHvGen3,
+            DeviceType::ThreePhase,
+            DeviceType::Gateway,
+        ] {
+            for reg in [HR_CHARGE_SLOT_2_START, HR_CHARGE_SLOT_2_END] {
+                assert!(!dt.accepts_write(reg), "{dt:?} must not take HR {reg}");
+            }
+            // Slot 1 is untouched by the rule.
+            assert_eq!(
+                dt.accepts_write(94),
+                dt.battery_controls_reach_battery(),
+                "{dt:?}"
+            );
+        }
+        assert!(DeviceType::Gen3PlusHybrid.accepts_write(HR_CHARGE_SLOT_2_START));
+        assert!(DeviceType::Gen3PlusHybrid.accepts_write(HR_CHARGE_SLOT_2_END));
+    }
 }

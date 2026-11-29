@@ -1811,7 +1811,8 @@ async fn sessions_payload_reports_the_level_an_export_stops_at() {
 
     let (status, body) = get_json(&router, "/api/octopus/sessions").await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["max_discharge_slots"], 1);
+    // AC-coupled has two discharge slots, as GivTCP publishes (issue #519).
+    assert_eq!(body["max_discharge_slots"], 2);
     assert_eq!(body["export_floor_soc"], 20);
     assert_eq!(body["effective_floor_soc"], 20, "{body}");
 

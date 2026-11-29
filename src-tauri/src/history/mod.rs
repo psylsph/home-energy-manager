@@ -6248,8 +6248,13 @@ mod tests {
     #[test]
     fn gen3_dawn_decode_sanitize_and_history_agree_on_pv_generation() {
         assert_dawn_decode_sanitize_and_history_agree(
-            300,
+            318,
             crate::inverter::model::DeviceType::Gen3Hybrid,
+        );
+        // A Gen 3 on ARM 302 or earlier differs only in its schedule (#519).
+        assert_dawn_decode_sanitize_and_history_agree(
+            300,
+            crate::inverter::model::DeviceType::Gen3HybridLegacyFw,
         );
     }
 

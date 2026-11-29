@@ -66,6 +66,34 @@ CAPABILITIES = {
 }
 '''
 
+def _slot_lines(kind, numbers, indent):
+    return "".join(f"{indent}timeslots['{kind}_start_time_slot_{n}'] = slot\n" for n in numbers)
+
+
+# GivTCP/read.py's shape: charge 1 and discharge 1-2 on every model, the rest
+# under the 10-slot condition, and the Gateway calling it only in parallel.
+READ = (
+    "def getTimeslots(plant, multi_output_old=None):\n"
+    "    timeslots = {}\n"
+    + _slot_lines("Discharge", [1, 2], "    ")
+    + _slot_lines("Charge", [1], "    ")
+    + "    try:\n"
+    "        model = resolvedModel(plant, GEInv)\n"
+    "        if model in [Model.ALL_IN_ONE, Model.ALL_IN_ONE_HYBRID, Model.AC_3PH, Model.HYBRID_3PH, "
+    "Model.GATEWAY, Model.HYBRID_GEN4, Model.HYBRID_HV_GEN3] or "
+    "(model == Model.HYBRID_GEN3 and int(GEInv.arm_firmware_version)>302):\n"
+    + _slot_lines("Charge", range(2, 11), "            ")
+    + _slot_lines("Discharge", range(3, 11), "            ")
+    + "    except:\n"
+    "        pass\n"
+    "    return timeslots, {}\n"
+    "\n"
+    "def processGateway(plant):\n"
+    "    timeslots = {}\n"
+    "    if GEInv.parallel_aio_online_num>1:\n"
+    "        res = getTimeslots(plant, multi_output_old)\n"
+)
+
 FORK = "a556333bb7ac1589d7c266ed9cdf5cdfafba44e8"
 REQUIREMENTS = (
     "givenergy-modbus @ https://github.com/britkat1980/givenergy-modbus/archive/"
@@ -82,12 +110,13 @@ def contract_for(patches_text):
     return contract
 
 
-def run(contract, patches=PATCHES, manifest=MANIFEST, requirements=REQUIREMENTS):
+def run(contract, patches=PATCHES, manifest=MANIFEST, requirements=REQUIREMENTS, read=READ):
     return checker.check(
         contract,
         checker.parse_patches(patches),
         checker.parse_manifest(manifest),
         checker.pinned_fork(requirements),
+        checker.parse_timeslots(read),
     )
 
 
@@ -135,6 +164,41 @@ class ContractCheck(unittest.TestCase):
         problems = run(contract)
         self.assertTrue(any("0x8001" in p for p in problems), problems)
 
+    # -- schedule slots (issue #519) --
+
+    def test_a_model_joining_the_10_slot_list_is_caught(self):
+        read = READ.replace("Model.HYBRID_GEN4,", "Model.HYBRID_GEN4, Model.AC,")
+        problems = run(contract_for(PATCHES), read=read)
+        self.assertTrue(any("publishes 10 slots on" in p for p in problems), problems)
+        self.assertTrue(any("0x3001 ARM 200" in p and "'charge': 10" in p for p in problems), problems)
+
+    def test_a_new_gen3_firmware_gate_is_caught(self):
+        read = READ.replace(">302", ">311")
+        problems = run(contract_for(PATCHES), read=read)
+        self.assertTrue(any("above ARM 311" in p for p in problems), problems)
+        self.assertTrue(any("0x2001 ARM 311" in p and "'charge': 1" in p for p in problems), problems)
+        self.assertFalse(any("ARM 318" in p for p in problems), problems)
+
+    def test_a_slot_every_model_gains_is_caught(self):
+        read = READ.replace(
+            "    try:\n", "    timeslots['Charge_start_time_slot_2'] = slot\n    try:\n", 1
+        )
+        problems = run(contract_for(PATCHES), read=read)
+        self.assertTrue(any("0x3001 ARM 200" in p and "'charge': 2" in p for p in problems), problems)
+
+    def test_the_gateway_publishing_with_one_aio_is_caught(self):
+        read = READ.replace("    if GEInv.parallel_aio_online_num>1:\n        res", "    if True:\n        res")
+        problems = run(contract_for(PATCHES), read=read)
+        self.assertTrue(any("0x7001" in p and "'parallel_only': False" in p for p in problems), problems)
+        self.assertFalse(any("0x8001" in p for p in problems), problems)
+
+    def test_ems_publishes_no_inverter_slots(self):
+        contract = contract_for(PATCHES)
+        row = next(r for r in contract["rows"] if r["code"] == "5001")
+        row["givtcp_slots"] = {"charge": 1, "discharge": 2, "parallel_only": False}
+        problems = run(contract)
+        self.assertTrue(any("0x5001" in p for p in problems), problems)
+
     def test_a_reshaped_source_is_a_read_error_not_a_pass(self):
         with self.assertRaises(checker.SourceError):
             checker.parse_patches("AC_PAUSE_MIN_ARM_FW = 200\n")
@@ -142,6 +206,10 @@ class ContractCheck(unittest.TestCase):
             checker.parse_manifest("CAPABILITIES = {}\n")
         with self.assertRaises(checker.SourceError):
             checker.pinned_fork("givenergy-modbus==2.13.0\n")
+        with self.assertRaises(checker.SourceError):
+            checker.parse_timeslots("def getSlots():\n    pass\n")
+        with self.assertRaises(checker.SourceError):
+            checker.parse_timeslots(READ.replace("or (model == Model.HYBRID_GEN3", "and (model == Model.HYBRID_GEN3"))
 
     def test_main_reads_a_directory_and_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -149,6 +217,7 @@ class ContractCheck(unittest.TestCase):
             (base / "modbus_patches.py").write_text(PATCHES)
             (base / "requirements.txt").write_text(REQUIREMENTS)
             (base / "manifest.py").write_text(MANIFEST)
+            (base / "read.py").write_text(READ)
             contract = base / "contract.json"
             contract.write_text(json.dumps(contract_for(PATCHES)))
             self.assertEqual(checker.main(["--dir", tmp, "--contract", str(contract)]), 0)
@@ -157,6 +226,9 @@ class ContractCheck(unittest.TestCase):
             contract.write_text(json.dumps(broken))
             self.assertEqual(checker.main(["--dir", tmp, "--contract", str(contract)]), 1)
             (base / "manifest.py").unlink()
+            self.assertEqual(checker.main(["--dir", tmp, "--contract", str(contract)]), 2)
+            (base / "manifest.py").write_text(MANIFEST)
+            (base / "read.py").unlink()
             self.assertEqual(checker.main(["--dir", tmp, "--contract", str(contract)]), 2)
 
 

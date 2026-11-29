@@ -2835,7 +2835,7 @@ mod tests {
 
         // Holding registers 0-59
         let mut holding_data = vec![0u16; 60];
-        holding_data[0] = 0x2001; // HR(0):  device_type = Gen3Hybrid
+        holding_data[0] = 0x2001; // HR(0):  DTC family 0x20 (ARM 1234 below makes it a Gen 1)
         holding_data[6] = 5120; // HR(6):  system_voltage = 51.20 V (/100)
                                 // Serial number at HR(13-17): "SA12345678"
         holding_data[13] = 0x5341; // 'S'(0x53), 'A'(0x41)
@@ -2847,8 +2847,8 @@ mod tests {
         holding_data[21] = 1234; // HR(21): ARM firmware version
         holding_data[27] = 1; // HR(27): eco mode
         holding_data[50] = 80; // HR(50): active_power_rate = 80%
-        holding_data[31] = 600; // HR(31): charge_slot_2 start = 06:00
-        holding_data[32] = 1000; // HR(32): charge_slot_2 end = 10:00
+        holding_data[31] = 600; // HR(31): not a slot on a Gen 1 (issue #519)
+        holding_data[32] = 1000; // HR(32): not a slot on a Gen 1
         holding_data[44] = 1700; // HR(44): discharge_slot_2 start = 17:00
         holding_data[45] = 2000; // HR(45): discharge_slot_2 end = 20:00
         holding_data[55] = 100; // HR(55): battery_capacity_ah = 100 Ah
@@ -3025,7 +3025,7 @@ mod tests {
 
         let mut holding_data = vec![0u16; 60];
         holding_data[0] = 0x2001; // DTC family 0x20
-        holding_data[21] = 300; // ARM FW century 3 → Gen3Hybrid
+        holding_data[21] = 318; // ARM FW century 3, above 302 → Gen3Hybrid
         holding_data[27] = 1;
         let holding_block = make_block(RegisterType::Holding, 0, 60, "holding_0_59", holding_data);
 
@@ -3216,12 +3216,12 @@ mod tests {
         assert_eq!(snap.charge_slots[0].end_minute, 0);
         assert_eq!(snap.charge_slots[0].target_soc, 100);
 
-        // Charge slot 2: 06:00–10:00
-        assert!(snap.charge_slots[1].enabled);
-        assert_eq!(snap.charge_slots[1].start_hour, 6);
-        assert_eq!(snap.charge_slots[1].start_minute, 0);
-        assert_eq!(snap.charge_slots[1].end_hour, 10);
-        assert_eq!(snap.charge_slots[1].end_minute, 0);
+        // 0x2001 on ARM 1234 is a Gen 1 (century 12): one charge slot. HR
+        // 31-32 isn't charge slot 2 on it (the Gen 1 capture holds 0/4
+        // there), so the 06:00-10:00 there is never published (issue #519).
+        assert_eq!(snap.device_type, DeviceType::Gen1Hybrid);
+        assert_eq!(snap.max_charge_slots, 1);
+        assert!(!snap.charge_slots[1].enabled);
 
         // Charge slot 3: not configured → disabled
         assert!(!snap.charge_slots[2].enabled);
@@ -4834,7 +4834,7 @@ mod tests {
         // drop and the History period summary double-counted the first ramp.
         let mut holding = vec![0u16; 60];
         holding[0] = 0x2001;
-        holding[21] = 300; // ARM firmware identifies a Gen3 hybrid.
+        holding[21] = 318; // ARM firmware identifies a Gen3 hybrid.
 
         let decode = |pv1: u16, pv2: u16, aggregate: u16| {
             let mut input = vec![0u16; 60];
@@ -4877,10 +4877,13 @@ mod tests {
         // while PV1/PV2 stayed at zero, then dropped to 0 at the first PV1
         // tick. GivTCP reports PV today as PV1+PV2 on every single-phase
         // model; so must HEM, with or without a solar position.
-        let models: [(u16, u16, DeviceType); 11] = [
+        let models: [(u16, u16, DeviceType); 12] = [
             (0x2001, 0, DeviceType::Gen1Hybrid),
             (0x2001, 800, DeviceType::Gen2Hybrid),
-            (0x2001, 300, DeviceType::Gen3Hybrid),
+            (0x2001, 318, DeviceType::Gen3Hybrid),
+            // A Gen 3 on ARM 302 or earlier differs only in its schedule
+            // (issue #519): the same PV rules apply.
+            (0x2001, 300, DeviceType::Gen3HybridLegacyFw),
             (0x2101, 0, DeviceType::PolarHybrid),
             (0x2201, 0, DeviceType::Gen3PlusHybrid),
             (0x2301, 0, DeviceType::PvInverter),
@@ -5081,7 +5084,7 @@ mod tests {
                     input[44] = ir44;
                     let mut holding = vec![0u16; 60];
                     holding[0] = 0x2001;
-                    holding[21] = 300;
+                    holding[21] = 318;
                     let input = make_block(RegisterType::Input, 0, 60, "input_0_59", input);
                     let holding = make_block(RegisterType::Holding, 0, 60, "holding_0_59", holding);
                     let blocks = if holding_first {
@@ -8540,5 +8543,173 @@ mod tests {
         )];
         let snap = decode_snapshot(&blocks);
         assert_eq!(snap.operating_hours, 876_000);
+    }
+
+    // -----------------------------------------------------------------------
+    // Issue #519: only the slots a model uses reach the snapshot.
+    // -----------------------------------------------------------------------
+
+    /// HR 0-59 and 60-119 for a single-phase inverter: `code` at HR 0, ARM
+    /// firmware at HR 21, charge slot 1 23:30-05:30 armed, and `hr31_32`
+    /// (charge slot 2 on the two-slot map) and `hr44_45` (discharge slot 2).
+    fn single_phase_blocks(
+        code: u16,
+        arm_fw: u16,
+        hr31_32: (u16, u16),
+        hr44_45: (u16, u16),
+    ) -> Vec<BlockRead> {
+        let mut h0 = vec![0u16; 60];
+        h0[0] = code;
+        h0[21] = arm_fw;
+        h0[31] = hr31_32.0;
+        h0[32] = hr31_32.1;
+        h0[44] = hr44_45.0;
+        h0[45] = hr44_45.1;
+        let mut h60 = vec![0u16; 60];
+        h60[94 - 60] = 2330;
+        h60[95 - 60] = 530;
+        h60[96 - 60] = 1; // enable_charge
+        h60[110 - 60] = 4;
+        h60[116 - 60] = 100;
+        vec![
+            make_block(RegisterType::Input, 0, 60, "input_0_59", vec![0; 60]),
+            make_block(RegisterType::Holding, 0, 60, "holding_0_59", h0),
+            make_block(RegisterType::Holding, 60, 60, "holding_60_119", h60),
+        ]
+    }
+
+    /// HR 240-299 with charge slot 2 (HR 243-244) 13:00-14:00 and charge
+    /// slot 3 (HR 246-247) 02:00-03:00, both to 80%.
+    fn extended_block_with_slots_2_and_3() -> BlockRead {
+        let mut d = vec![0u16; 60];
+        d[243 - 240] = 1300;
+        d[244 - 240] = 1400;
+        d[245 - 240] = 80;
+        d[246 - 240] = 200;
+        d[247 - 240] = 300;
+        d[248 - 240] = 80;
+        make_block(RegisterType::Holding, 240, 60, "holding_240_299", d)
+    }
+
+    /// The one-slot models: the capture values (1/4 on AC and Gen 2, 0/4 on
+    /// Gen 1) and a window a controller might have left there are never
+    /// published as charge slot 2, while discharge slot 2 is.
+    #[test]
+    fn one_slot_models_never_publish_hr_31_32_as_charge_slot_2() {
+        let models = [
+            (0x3001, 282, DeviceType::ACCoupled),
+            (0x3002, 200, DeviceType::ACCoupledMk2),
+            (0x2001, 449, DeviceType::Gen1Hybrid),
+            (0x2001, 920, DeviceType::Gen2Hybrid),
+            (0x2101, 318, DeviceType::PolarHybrid),
+            (0x2001, 302, DeviceType::Gen3HybridLegacyFw),
+        ];
+        for (code, fw, expected) in models {
+            for hr31_32 in [(1, 4), (0, 4), (1900, 2000)] {
+                let snap = decode_snapshot(&single_phase_blocks(code, fw, hr31_32, (1600, 1900)));
+                assert_eq!(snap.device_type, expected, "0x{code:04x} ARM {fw}");
+                assert!(snap.charge_slots[0].enabled, "{expected:?} keeps slot 1");
+                assert!(
+                    snap.charge_slots.iter().skip(1).all(|s| !s.enabled),
+                    "{expected:?} with HR 31-32 = {hr31_32:?}: {:?}",
+                    snap.charge_slots[1]
+                );
+                assert!(
+                    snap.discharge_slots[1].enabled,
+                    "{expected:?} publishes discharge slot 2 (HR 44-45), as GivTCP does"
+                );
+                assert_eq!(
+                    (snap.max_charge_slots, snap.max_discharge_slots),
+                    (1, 2),
+                    "{expected:?}"
+                );
+            }
+        }
+    }
+
+    /// The two-slot map keeps HR 31-32 as charge slot 2.
+    #[test]
+    fn gen3_plus_keeps_hr_31_32_as_charge_slot_2() {
+        let snap = decode_snapshot(&single_phase_blocks(0x2201, 318, (1900, 2000), (0, 0)));
+        assert_eq!(snap.device_type, DeviceType::Gen3PlusHybrid);
+        assert!(snap.charge_slots[1].enabled);
+        assert_eq!(snap.charge_slots[1].start_hour, 19);
+        assert_eq!(snap.max_charge_slots, 2);
+    }
+
+    /// GivTCP reads the 10-slot block on Gen 3 only above ARM 302.
+    #[test]
+    fn gen3_reads_the_extended_slots_only_above_firmware_302() {
+        let mut legacy = single_phase_blocks(0x2001, 302, (0, 0), (0, 0));
+        legacy.push(extended_block_with_slots_2_and_3());
+        let snap = decode_snapshot(&legacy);
+        assert_eq!(snap.device_type, DeviceType::Gen3HybridLegacyFw);
+        assert!(
+            snap.charge_slots.iter().skip(1).all(|s| !s.enabled),
+            "HR 240-299 isn't a schedule on ARM 302"
+        );
+
+        let mut current = single_phase_blocks(0x2001, 303, (0, 0), (0, 0));
+        current.push(extended_block_with_slots_2_and_3());
+        let snap = decode_snapshot(&current);
+        assert_eq!(snap.device_type, DeviceType::Gen3Hybrid);
+        assert!(snap.charge_slots[1].enabled && snap.charge_slots[1].start_hour == 13);
+        assert!(snap.charge_slots[2].enabled && snap.charge_slots[2].start_hour == 2);
+        assert_eq!((snap.max_charge_slots, snap.max_discharge_slots), (10, 10));
+    }
+
+    /// On the 10-slot single-phase map charge slot 2 is HR 243-244. When
+    /// that block is missing from a poll, HR 31-32 (1/0 on the AIO captures,
+    /// a 00:01-00:00 "slot" covering nearly the whole day) must not stand in.
+    #[test]
+    fn ten_slot_models_never_take_charge_slot_2_from_hr_31_32() {
+        for (code, fw) in [(0x8001, 612), (0x2001, 318), (0x8101, 612)] {
+            let snap = decode_snapshot(&single_phase_blocks(code, fw, (1, 0), (0, 0)));
+            assert!(
+                !snap.charge_slots[1].enabled,
+                "0x{code:04x}: HR 31-32 isn't charge slot 2 here: {:?}",
+                snap.charge_slots[1]
+            );
+        }
+    }
+
+    /// The Gateway's own schedule copy: shown only while more than one AIO
+    /// is online in parallel (as GivTCP), from the 10-slot map.
+    #[test]
+    fn a_gateway_publishes_its_schedule_only_in_parallel() {
+        fn gateway(parallel_online: u16) -> InverterSnapshot {
+            let mut h0 = vec![0u16; 60];
+            h0[0] = 0x7001;
+            let mut h60 = vec![0u16; 60];
+            h60[94 - 60] = 2330;
+            h60[95 - 60] = 530;
+            h60[96 - 60] = 1;
+            let mut b2 = [0u16; 60];
+            b2[40] = parallel_online;
+            b2[41] = parallel_online;
+            decode_snapshot(&[
+                make_block(RegisterType::Holding, 0, 60, "holding_0_59", h0),
+                make_block(RegisterType::Holding, 60, 60, "holding_60_119", h60),
+                extended_block_with_slots_2_and_3(),
+                gateway_block2(b2),
+            ])
+        }
+        let single = gateway(1);
+        assert_eq!(single.device_type, DeviceType::Gateway);
+        assert_eq!(
+            (single.max_charge_slots, single.max_discharge_slots),
+            (0, 0)
+        );
+        assert!(single.charge_slots.iter().all(|s| !s.enabled));
+
+        let parallel = gateway(2);
+        assert_eq!(
+            (parallel.max_charge_slots, parallel.max_discharge_slots),
+            (10, 10)
+        );
+        assert!(parallel.charge_slots[0].enabled && parallel.charge_slots[0].start_hour == 23);
+        assert!(parallel.charge_slots[1].enabled && parallel.charge_slots[1].start_hour == 13);
+        assert!(parallel.charge_slots[2].enabled && parallel.charge_slots[2].start_hour == 2);
+        assert_eq!(parallel.charge_slots[2].target_soc, 80);
     }
 }
