@@ -52,6 +52,7 @@ interface Row {
   hem: string;
   sim: string | null;
   givtcp: { pause: string; three_phase: boolean };
+  givtcp_slots?: { charge: number; discharge: number; parallel_only: boolean };
   hem_deviations?: Record<string, Deviation>;
 }
 
@@ -60,6 +61,9 @@ interface Snapshot {
   device_type_code: string;
   firmware_version: string;
   battery_pause_mode_raw: number | null;
+  max_charge_slots: number;
+  max_discharge_slots: number;
+  parallel_aio_online: number;
 }
 
 const rows = (contract as { rows: Row[] }).rows;
@@ -163,6 +167,17 @@ test.describe('GivTCP model contract against the simulator', () => {
 
         const cap = await getJson<{ supported: boolean }>(`${base}/api/charge-cap`);
         expect(cap.supported, `${label}: charge cap offered`).toBe(hem(row, 'charge_cap'));
+
+        // Issue #519: the snapshot shows the slots GivTCP publishes for the
+        // model; a Gateway's only while more than one AIO is online.
+        if (row.givtcp_slots) {
+          const { charge, discharge, parallel_only } = row.givtcp_slots;
+          const shown = parallel_only && snapshot!.parallel_aio_online <= 1 ? [0, 0] : [charge, discharge];
+          expect(
+            [snapshot!.max_charge_slots, snapshot!.max_discharge_slots],
+            `${label}: charge / discharge slots`,
+          ).toEqual(shown);
+        }
 
         if (hem(row, 'pause') !== 'none') {
           expect(snapshot!.battery_pause_mode_raw, `${label}: HEM reads the pause mode it uses`).not.toBeNull();

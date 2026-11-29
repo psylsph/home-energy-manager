@@ -10866,6 +10866,48 @@ mod tests {
         assert!(snapshot.charge_slots[2].enabled && snapshot.charge_slots[2].start_hour == 2);
     }
 
+    /// Review of #519: HR 31-32 is decoded as charge slot 2 on the model the
+    /// poll settled on, so a frame whose HR 0 / HR 21 misread a known Gen 3
+    /// Plus as a one-slot model keeps its slot 2.
+    #[test]
+    fn a_misread_frame_keeps_a_known_two_slot_models_charge_slot_2() {
+        use crate::modbus::client::BlockRead;
+        use crate::modbus::registers::{RegisterBlock, RegisterType};
+        fn block(t: RegisterType, start: u16, name: &'static str, data: Vec<u16>) -> BlockRead {
+            let block = Box::leak(Box::new(RegisterBlock {
+                start,
+                count: data.len() as u16,
+                register_type: t,
+                name,
+            }));
+            BlockRead { block, data }
+        }
+        let mut h0 = vec![0u16; 60];
+        h0[0] = 0x2001; // misread: the inverter is 0x2201
+        h0[21] = 852;
+        h0[31] = 1900;
+        h0[32] = 2000;
+        let mut h60 = vec![0u16; 60];
+        h60[94 - 60] = 2330;
+        h60[95 - 60] = 530;
+        h60[96 - 60] = 1;
+        h60[116 - 60] = 100;
+        let mut snapshot = decode_snapshot_for_settled_model(
+            &[
+                block(RegisterType::Input, 0, "input_0_59", vec![0; 60]),
+                block(RegisterType::Holding, 0, "holding_0_59", h0),
+                block(RegisterType::Holding, 60, "holding_60_119", h60),
+            ],
+            None,
+            Some(DeviceType::Gen3PlusHybrid),
+        );
+        assert_eq!(snapshot.device_type, DeviceType::Gen2Hybrid);
+        lock_snapshot_device_identity(&mut snapshot, DeviceType::Gen3PlusHybrid, "2201");
+        assert_eq!(snapshot.max_charge_slots, 2);
+        assert!(snapshot.charge_slots[1].enabled, "{:?}", snapshot.charge_slots[1]);
+        assert_eq!(snapshot.charge_slots[1].start_hour, 19);
+    }
+
     /// Issue #519: what the carry-forward brings back from the previous poll
     /// still answers to this poll's layout. A Gateway that drops from two
     /// AIOs online to one stops showing its schedule even on a poll that

@@ -19222,6 +19222,39 @@ pub(crate) mod tests {
         );
     }
 
+    /// Review of #519: a Gen 3 on ARM 302 saves a charge target as every Gen
+    /// 3 does (HR 116 with HR 20 cleared, no per-slot HR 242), and a planner
+    /// reset raises HR 116 rather than clearing the flag.
+    #[test]
+    fn gen3_legacy_firmware_saves_and_resets_its_target_like_a_gen3() {
+        use crate::modbus::registers::{
+            HR_CHARGE_TARGET_SOC, HR_CHARGE_TARGET_SOC_1, HR_ENABLE_CHARGE_TARGET,
+        };
+        let writes = build_charge_slot_writes(
+            DeviceType::Gen3HybridLegacyFw,
+            1,
+            true,
+            2330,
+            530,
+            80,
+            None,
+        )
+        .unwrap();
+        let value = |reg: u16| writes.iter().find(|w| w.address == reg).map(|w| w.value);
+        assert_eq!(value(HR_CHARGE_TARGET_SOC), Some(80), "{writes:?}");
+        assert_eq!(value(HR_ENABLE_CHARGE_TARGET), Some(0), "{writes:?}");
+        assert_eq!(value(HR_CHARGE_TARGET_SOC_1), None, "no per-slot target: {writes:?}");
+
+        let reset = planner_target_reset(DeviceType::Gen3HybridLegacyFw, 80, Some(80));
+        assert_eq!(
+            reset.iter().map(|w| (w.address, w.value)).collect::<Vec<_>>(),
+            planner_target_reset(DeviceType::Gen3Hybrid, 80, Some(80))
+                .iter()
+                .map(|w| (w.address, w.value))
+                .collect::<Vec<_>>()
+        );
+    }
+
     /// The clear loop's slot range comes from
     /// `DeviceType::max_discharge_slots()`. AC-coupled and Gen 1 have two
     /// discharge slots (HR 56-57 and HR 44-45): the fork's single-phase slot

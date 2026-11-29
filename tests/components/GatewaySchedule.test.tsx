@@ -61,6 +61,31 @@ describe('<GatewaySchedule/>', () => {
     expect(screen.getByRole('tooltip').textContent).toMatch(/connect HEM to each AIO/i);
   });
 
+  // A snapshot from a backend older than #519 carries no slot counts for the
+  // Gateway, or none of its slots: nothing to show, nothing to crash on.
+  it('shows nothing when the snapshot has no slot counts or slots', () => {
+    const bare = { ...gateway(true, {}, {}) } as Partial<ReturnType<typeof gateway>>;
+    delete bare.max_charge_slots;
+    delete bare.max_discharge_slots;
+    const { container } = render(<GatewaySchedule snapshot={bare as ReturnType<typeof gateway>} />);
+    expect(container.innerHTML).toBe('');
+    cleanup();
+    const noSlots = { ...gateway(true, {}, {}) } as Partial<ReturnType<typeof gateway>>;
+    delete noSlots.charge_slots;
+    delete noSlots.discharge_slots;
+    render(<GatewaySchedule snapshot={noSlots as ReturnType<typeof gateway>} />);
+    expect(screen.getByText('No slots set.')).toBeTruthy();
+  });
+
+  it('shows a discharge-only copy', () => {
+    const snap = { ...gateway(true, {}, { 0: slot(16, 0, 19, 0, 4) }), max_charge_slots: 0 };
+    render(<GatewaySchedule snapshot={snap} />);
+    expect(screen.getAllByRole('row').map((r) => r.textContent)).toEqual([
+      'ScheduleSlotTimesTarget',
+      'DischargeSlot 116:00–19:004%',
+    ]);
+  });
+
   it('says so when no slot is set', () => {
     render(<GatewaySchedule snapshot={gateway(true, {}, {})} />);
     expect(screen.getByText('No slots set.')).toBeTruthy();

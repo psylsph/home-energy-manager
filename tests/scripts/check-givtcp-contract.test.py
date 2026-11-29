@@ -199,6 +199,32 @@ class ContractCheck(unittest.TestCase):
         problems = run(contract)
         self.assertTrue(any("0x5001" in p for p in problems), problems)
 
+    def test_every_reshape_of_the_10_slot_condition_is_a_read_error(self):
+        # A rewritten condition must fail loudly, never be read as some other rule.
+        condition = (
+            "model in [Model.ALL_IN_ONE, Model.ALL_IN_ONE_HYBRID, Model.AC_3PH, Model.HYBRID_3PH, "
+            "Model.GATEWAY, Model.HYBRID_GEN4, Model.HYBRID_HV_GEN3] or "
+            "(model == Model.HYBRID_GEN3 and int(GEInv.arm_firmware_version)>302)"
+        )
+        self.assertIn(condition, READ)
+        reshapes = {
+            "models from a variable": condition.replace(
+                "[Model.ALL_IN_ONE, Model.ALL_IN_ONE_HYBRID, Model.AC_3PH, Model.HYBRID_3PH, "
+                "Model.GATEWAY, Model.HYBRID_GEN4, Model.HYBRID_HV_GEN3]",
+                "TEN_SLOT_MODELS",
+            ),
+            "the firmware gate alone": condition.replace(
+                "(model == Model.HYBRID_GEN3 and int(GEInv.arm_firmware_version)>302)",
+                "(int(GEInv.arm_firmware_version)>302)",
+            ),
+            "another model gated": condition.replace("Model.HYBRID_GEN3 and", "Model.HYBRID_GEN4 and"),
+            "an inclusive gate": condition.replace(">302", ">=303"),
+            "the gate in a constant": condition.replace(">302", ">GEN3_GATE"),
+        }
+        for name, reshaped in reshapes.items():
+            with self.subTest(name), self.assertRaises(checker.SourceError):
+                checker.parse_timeslots(READ.replace(condition, reshaped))
+
     def test_a_reshaped_source_is_a_read_error_not_a_pass(self):
         with self.assertRaises(checker.SourceError):
             checker.parse_patches("AC_PAUSE_MIN_ARM_FW = 200\n")

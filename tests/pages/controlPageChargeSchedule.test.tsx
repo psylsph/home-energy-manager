@@ -280,6 +280,26 @@ describe('<ControlPage/> — Charge Schedule armed vs not-active (issue #135)', 
     expect(screen.queryByText(/may show stale or wrong values/)).toBeNull();
   });
 
+  // Review of #519: each schedule's slot-label banner follows its own slot
+  // count. A Gen 1/2 (or Gen 3 on ARM 302) hybrid has one charge slot and two
+  // discharge slots, so only Timed Export shows it.
+  it('shows the slot-label banner only on a schedule with two slots', async () => {
+    useInverterStore.setState({
+      snapshot: makeSnapshot({
+        max_charge_slots: 1,
+        max_discharge_slots: 2,
+        charge_slots: twoSlots(),
+        discharge_slots: twoSlots(),
+      }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    render(<ControlPage />);
+
+    expect(within(await chargeScheduleSection()).queryByText('Slot Labels Differ from the GivEnergy Cloud')).toBeNull();
+    expect(within(await timedExportSection()).getAllByText('Slot Labels Differ from the GivEnergy Cloud')).toHaveLength(1);
+  });
+
   it('leaves out the firmware warning on firmware 303 or later', async () => {
     useInverterStore.setState({
       snapshot: makeSnapshot({

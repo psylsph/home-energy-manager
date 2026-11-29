@@ -3701,4 +3701,28 @@ mod tests {
         assert!(DeviceType::Gen3PlusHybrid.accepts_write(HR_CHARGE_SLOT_2_START));
         assert!(DeviceType::Gen3PlusHybrid.accepts_write(HR_CHARGE_SLOT_2_END));
     }
+
+    /// Review of #519: the early-firmware Gen 3 takes the two-slot map's
+    /// per-slot rules (no HR 242+, as GivTCP), but nothing says it treats the
+    /// HR 116 target differently, so it keeps Gen 3's: honoured without the
+    /// HR 20 flag. Only AC-coupled and Gen 1/2 (and the rest of the old
+    /// non-10-slot set) gate the target on the flag.
+    #[test]
+    fn gen3_legacy_firmware_keeps_gen3_charge_target_handling() {
+        assert!(DeviceType::Gen3HybridLegacyFw.honours_charge_target_without_flag());
+        assert!(DeviceType::Gen3Hybrid.honours_charge_target_without_flag());
+        for dt in [
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::Gen1Hybrid,
+            DeviceType::Gen2Hybrid,
+            DeviceType::PolarHybrid,
+            DeviceType::Gen3PlusHybrid,
+        ] {
+            assert!(!dt.honours_charge_target_without_flag(), "{dt:?}");
+        }
+        for dt in [DeviceType::AllInOne6kW, DeviceType::HybridHvGen3, DeviceType::ThreePhase] {
+            assert!(dt.honours_charge_target_without_flag(), "{dt:?}");
+        }
+    }
 }

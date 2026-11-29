@@ -1463,6 +1463,20 @@ describe('batteryFillFraction', () => {
 // ---------------------------------------------------------------------------
 
 describe('batteryModeDisplayLabel', () => {
+  // Issue #519: the backend publishes a slot the model doesn't schedule from
+  // (HR 31-32 on an AC) as disabled. Brian's orbit read "Eco (Charging)" at
+  // 19:27 while discharging, from such a slot covering 19:00-20:00.
+  it('reads Eco, not Charging, when the only slot over now is disabled', () => {
+    const now = new Date(2026, 10, 29, 19, 27);
+    const phantom: ScheduleSlot = { ...slot(19, 0, 20, 0), enabled: false };
+    const night = slot(23, 30, 5, 30);
+    expect(batteryModeDisplayLabel('eco', false, false, true, false, [night, phantom], [], now)).toBe('Eco');
+    // The same window enabled is a running charge.
+    expect(batteryModeDisplayLabel('eco', false, false, true, false, [night, slot(19, 0, 20, 0)], [], now)).toBe(
+      'Eco (Charging)',
+    );
+  });
+
   it('returns the raw mode label by default', () => {
     expect(batteryModeDisplayLabel('eco', false, false, false, false, [], [])).toBe('Eco');
     expect(batteryModeDisplayLabel('timed_demand', false, false, false, false, [], [])).toBe('Timed Demand');

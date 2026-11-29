@@ -5770,6 +5770,59 @@ mod tests {
         assert!(!snap.charge_slots[1].enabled);
     }
 
+    /// Review of #519: a Gateway reads its schedule copy on detail polls only,
+    /// so a fast poll without it is normal and carried forward quietly. Any
+    /// other model missing the block still warns.
+    #[test]
+    fn a_gateways_fast_poll_carries_its_schedule_without_a_warning() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let ring = std::sync::Arc::new(crate::server::logs::LogRing::new(50));
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(crate::server::logs::LogCaptureLayer::new(ring.clone()));
+        let _guard =
+            tracing::dispatcher::set_default(&tracing::dispatcher::Dispatch::new(subscriber));
+        let warned = |ring: &crate::server::logs::LogRing| {
+            ring.read_all()
+                .iter()
+                .filter(|l| l.contains("Extended schedule block missing"))
+                .count()
+        };
+        let slot = crate::inverter::model::ScheduleSlot {
+            enabled: true,
+            start_hour: 2,
+            start_minute: 0,
+            end_hour: 3,
+            end_minute: 0,
+            target_soc: 80,
+        };
+        for (device_type, parallel, expected_warnings) in
+            [(DeviceType::Gateway, 2, 0), (DeviceType::Gen3Hybrid, 0, 1)]
+        {
+            let mut prev = InverterSnapshot {
+                device_type,
+                parallel_aio_online: parallel,
+                ..Default::default()
+            };
+            prev.charge_slots[2] = slot.clone();
+            let mut snap = InverterSnapshot {
+                device_type,
+                parallel_aio_online: parallel,
+                ..Default::default()
+            };
+            let before = warned(&ring);
+            assert!(carry_forward_optional_block_values(
+                &mut snap,
+                Some(&prev),
+                true,
+                false,
+                true,
+                true
+            ));
+            assert!(snap.charge_slots[2].enabled, "{device_type:?} keeps slot 3");
+            assert_eq!(warned(&ring) - before, expected_warnings, "{device_type:?}");
+        }
+    }
+
     #[test]
     fn optional_extended_slots_do_not_carry_forward_when_block_present() {
         let mut prev = InverterSnapshot {

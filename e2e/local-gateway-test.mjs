@@ -164,7 +164,10 @@ async function main() {
     assert('Home power >= 0', snap.home_power >= 0, `Got ${snap.home_power}`);
     assert('Grid frequency is unavailable', snap.grid_frequency === null, `Got ${snap.grid_frequency}`);
     assert('No faults', Array.isArray(snap.gateway_fault_codes) && snap.gateway_fault_codes.length === 0);
-    assert('Max charge slots >= 2', snap.max_charge_slots >= 2, `Got ${snap.max_charge_slots}`);
+    // Issue #519: GivTCP shows a Gateway's own schedule copy only while more
+    // than one AIO is online in parallel, so with one there are no slots.
+    assert('No schedule slots with one AIO', snap.max_charge_slots === 0 && snap.max_discharge_slots === 0,
+      `Got ${snap.max_charge_slots}/${snap.max_discharge_slots}`);
 
     // Issue #428: a Gateway keeps its own copy of the battery settings and
     // doesn't pass writes to the AIO, so battery controls are refused.

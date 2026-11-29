@@ -8736,4 +8736,22 @@ mod tests {
         assert!(parallel.charge_slots[2].enabled && parallel.charge_slots[2].start_hour == 2);
         assert_eq!(parallel.charge_slots[2].target_soc, 80);
     }
+
+    /// Review of #519: a Gen 3 on ARM 302 honours HR 116 without the HR 20
+    /// flag, as every Gen 3 always has in HEM, so a target saved before the
+    /// update (HR 116 = 80, HR 20 cleared) still reads as 80, not 100.
+    #[test]
+    fn gen3_legacy_firmware_reads_the_target_without_the_flag() {
+        let mut blocks = single_phase_blocks(0x2001, 302, (0, 0), (0, 0));
+        blocks[2].data[116 - 60] = 80;
+        blocks[1].data[20] = 0; // enable_charge_target off
+        let snap = decode_snapshot(&blocks);
+        assert_eq!(snap.device_type, DeviceType::Gen3HybridLegacyFw);
+        assert_eq!(snap.target_soc, 80);
+        assert_eq!(snap.charge_slots[0].target_soc, 80);
+        // A Gen 2 still reads flag-off as no limit.
+        let mut blocks = single_phase_blocks(0x2001, 920, (0, 0), (0, 0));
+        blocks[2].data[116 - 60] = 80;
+        assert_eq!(decode_snapshot(&blocks).target_soc, 100);
+    }
 }
