@@ -10904,7 +10904,11 @@ mod tests {
         assert_eq!(snapshot.device_type, DeviceType::Gen2Hybrid);
         lock_snapshot_device_identity(&mut snapshot, DeviceType::Gen3PlusHybrid, "2201");
         assert_eq!(snapshot.max_charge_slots, 2);
-        assert!(snapshot.charge_slots[1].enabled, "{:?}", snapshot.charge_slots[1]);
+        assert!(
+            snapshot.charge_slots[1].enabled,
+            "{:?}",
+            snapshot.charge_slots[1]
+        );
         assert_eq!(snapshot.charge_slots[1].start_hour, 19);
     }
 

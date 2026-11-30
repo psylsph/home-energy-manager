@@ -306,7 +306,7 @@ pub(crate) fn decode_snapshot_for_settled_model(
 
         match key {
             "input_0_59" => decode_input_0_59(data, &mut snap),
-            "holding_0_59" => decode_holding_0_59(data, &mut snap, &mut raw),
+            "holding_0_59" => decode_holding_0_59(data, &mut snap, &mut raw, settled),
             "holding_60_119" => decode_holding_60_119(data, &mut snap, &mut raw),
             "holding_240_299" => decode_holding_240_299(data, &mut snap),
             "holding_300_359" => decode_holding_300_359(data, &mut snap),
@@ -843,7 +843,14 @@ fn decode_input_180_183(data: &[u16], snap: &mut InverterSnapshot) {
 }
 
 /// Decode holding registers 0-59 (configuration part 1).
-fn decode_holding_0_59(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawConfig) {
+/// `settled` is the model the poll identified, when it has: the slot layout
+/// follows it rather than this frame's HR 0 / HR 21 (issue #519).
+fn decode_holding_0_59(
+    data: &[u16],
+    snap: &mut InverterSnapshot,
+    raw: &mut RawConfig,
+    settled: Option<DeviceType>,
+) {
     // Device type: HR(0)
     let dtc_raw = get_reg(data, 0);
     snap.device_type = DeviceType::from_register(dtc_raw);
@@ -947,7 +954,12 @@ fn decode_holding_0_59(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawC
     // on Gen 1), and the 10-slot map moved slot 2 to HR 243-244: reading HR
     // 31-32 there put a phantom slot in front of the forecast whenever the
     // HR 240-299 block was missed (1/0 on the AIO, 00:01-00:00), issue #519.
-    if snap.device_type.uses_hr31_charge_slot_2() {
+    // Decided on the settled model, so one misread HR 0 can't drop (or
+    // invent) a known model's slot 2 for a poll.
+    if settled
+        .unwrap_or(snap.device_type)
+        .uses_hr31_charge_slot_2()
+    {
         snap.charge_slots[1] = decode_timeslot(data, 31, 32);
     }
 
@@ -992,11 +1004,12 @@ fn decode_holding_60_119(data: &[u16], snap: &mut InverterSnapshot, raw: &mut Ra
     // reporting the inert register value made the GUI show e.g. "99%" right
     // after the user set 100, and re-saving the slot resurrected the stale
     // value as an explicit target. Report the effective target instead.
-    // Extended-slot models (Gen3+/AIO/three-phase) are excluded: their
-    // handler arms HR 116 WITHOUT the flag (the AIO honours the global
-    // register directly), so the flag is not part of their target semantics.
+    // Extended-slot models (Gen3+/AIO/three-phase) and every Gen 3 are
+    // excluded: their handler arms HR 116 WITHOUT the flag (the AIO honours
+    // the global register directly), so the flag is not part of their target
+    // semantics.
     if !snap.enable_charge_target
-        && !snap.device_type.uses_extended_schedule_slots()
+        && !snap.device_type.honours_charge_target_without_flag()
         && snap.target_soc != 100
     {
         snap.target_soc = 100;

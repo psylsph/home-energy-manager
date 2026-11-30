@@ -2964,10 +2964,10 @@ export default function ControlPage() {
   // Slot 2 = HR 31-32 (charge) / HR 44-45 (discharge). GE Cloud's UI appears
   // to label them the other way around (Cloud Slot 1 = HR 31-32 / 44-45).
   // Pure labelling difference — underlying schedule data is identical.
-  // Only relevant for devices with 2+ slots: Gen1 hybrids and AC-coupled only
-  // have one slot, so there's no Slot 1 vs Slot 2 ambiguity to warn about.
-  const maxSlotsForWarning = snapshot?.max_charge_slots ?? 0;
-  const showSlotOrderingWarning = isHybrid && maxSlotsForWarning >= 2;
+  // Each schedule shows it above its own slot 2 only, so a schedule with one
+  // slot never does (issue #519: a Gen 1/2 hybrid has one charge slot but two
+  // discharge slots).
+  const showSlotOrderingWarning = isHybrid;
 
   const isThreePhaseLimitModelDevice = isThreePhaseLimitModel(snapshot?.device_type_code);
   // Three-phase-bank models use HR1113-1121 for charge/discharge schedules;

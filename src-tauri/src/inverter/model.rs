@@ -528,6 +528,17 @@ impl DeviceType {
         }
     }
 
+    /// Whether the global charge target (HR 116) is honoured as it stands,
+    /// without the HR 20 enable flag. True on the 10-slot models and every
+    /// Gen 3, early firmware included: GivTCP writes HR 116 alone on every
+    /// model, and nothing says a Gen 3 on ARM 302 or earlier treats it the way
+    /// AC-coupled and Gen 1/2 do, where the flag off means "no limit". This is
+    /// separate from the slot map: an early-firmware Gen 3 has no per-slot
+    /// targets (HR 242+) but keeps Gen 3's target handling (review of #519).
+    pub fn honours_charge_target_without_flag(&self) -> bool {
+        self.uses_extended_schedule_slots() || matches!(self, Self::Gen3HybridLegacyFw)
+    }
+
     /// Whether HR 31-32 is charge slot 2 on this device: only on the two-slot
     /// single-phase map. The one-slot models keep other values there, the
     /// 10-slot single-phase map (and the Gateway's copy of it) moves slot 2 to
@@ -3721,7 +3732,11 @@ mod tests {
         ] {
             assert!(!dt.honours_charge_target_without_flag(), "{dt:?}");
         }
-        for dt in [DeviceType::AllInOne6kW, DeviceType::HybridHvGen3, DeviceType::ThreePhase] {
+        for dt in [
+            DeviceType::AllInOne6kW,
+            DeviceType::HybridHvGen3,
+            DeviceType::ThreePhase,
+        ] {
             assert!(dt.honours_charge_target_without_flag(), "{dt:?}");
         }
     }

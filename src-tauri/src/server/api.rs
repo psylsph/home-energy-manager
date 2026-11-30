@@ -1405,7 +1405,9 @@ pub(crate) fn build_force_charge_stop_writes(
         });
         writes.push(RegisterWrite {
             address: HR_CHARGE_TARGET_SOC,
-            value: if !revert.enable_charge_target && !device_type.uses_extended_schedule_slots() {
+            value: if !revert.enable_charge_target
+                && !device_type.honours_charge_target_without_flag()
+            {
                 // Flag-off decodes as effective 100 ("no limit") on these
                 // models regardless of the raw HR 116 value: restoring the
                 // captured inert raw value would be meaningless AND
@@ -4774,7 +4776,7 @@ pub(crate) fn planner_target_reset(
     {
         return Vec::new();
     }
-    let command = if device_type.uses_extended_schedule_slots() {
+    let command = if device_type.honours_charge_target_without_flag() {
         ControlCommand::SetChargeTargetSocOnly { soc: 100 }
     } else {
         ControlCommand::ClearChargeTargetFlag
@@ -4828,8 +4830,9 @@ pub(crate) fn build_charge_slot_writes(
                 if let Ok(flag_writes) = (ControlCommand::ClearChargeTargetFlag).encode() {
                     writes.extend(flag_writes);
                 }
-            } else if device_type.uses_extended_schedule_slots() {
-                // Extended-slot models (Gen3+ hybrid, AIO, HV Gen3):
+            } else if device_type.honours_charge_target_without_flag() {
+                // Extended-slot models (Gen3+ hybrid, AIO, HV Gen3) and
+                // every Gen 3:
                 // write the GLOBAL charge target SOC (HR 116) so models
                 // that key off the global register — notably the
                 // All-in-One, confirmed by GivTCP's setChargeSlot →
@@ -19230,24 +19233,24 @@ pub(crate) mod tests {
         use crate::modbus::registers::{
             HR_CHARGE_TARGET_SOC, HR_CHARGE_TARGET_SOC_1, HR_ENABLE_CHARGE_TARGET,
         };
-        let writes = build_charge_slot_writes(
-            DeviceType::Gen3HybridLegacyFw,
-            1,
-            true,
-            2330,
-            530,
-            80,
-            None,
-        )
-        .unwrap();
+        let writes =
+            build_charge_slot_writes(DeviceType::Gen3HybridLegacyFw, 1, true, 2330, 530, 80, None)
+                .unwrap();
         let value = |reg: u16| writes.iter().find(|w| w.address == reg).map(|w| w.value);
         assert_eq!(value(HR_CHARGE_TARGET_SOC), Some(80), "{writes:?}");
         assert_eq!(value(HR_ENABLE_CHARGE_TARGET), Some(0), "{writes:?}");
-        assert_eq!(value(HR_CHARGE_TARGET_SOC_1), None, "no per-slot target: {writes:?}");
+        assert_eq!(
+            value(HR_CHARGE_TARGET_SOC_1),
+            None,
+            "no per-slot target: {writes:?}"
+        );
 
         let reset = planner_target_reset(DeviceType::Gen3HybridLegacyFw, 80, Some(80));
         assert_eq!(
-            reset.iter().map(|w| (w.address, w.value)).collect::<Vec<_>>(),
+            reset
+                .iter()
+                .map(|w| (w.address, w.value))
+                .collect::<Vec<_>>(),
             planner_target_reset(DeviceType::Gen3Hybrid, 80, Some(80))
                 .iter()
                 .map(|w| (w.address, w.value))

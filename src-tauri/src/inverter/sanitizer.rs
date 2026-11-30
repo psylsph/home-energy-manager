@@ -413,7 +413,9 @@ pub(crate) fn carry_forward_optional_block_values(
             snap.raw_charge_slot_1_target_soc = prev.raw_charge_slot_1_target_soc;
             changed = true;
         }
-        if changed {
+        // A Gateway reads its schedule copy on detail polls only (issue #519),
+        // so its fast polls leave the block out on purpose: nothing to warn of.
+        if changed && snap.device_type != DeviceType::Gateway {
             tracing::warn!(
                 "Extended schedule block missing - carrying forward previous extended slot data"
             );
