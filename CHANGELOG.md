@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.29.0] - 2026-11-30
+
+### Fixed
+
+- **The battery runtime no longer follows the clock on AC-coupled inverters.** On some AC-coupled, Gen 1 and Gen 2 inverters HEM mistook an unused register for a second charge slot, so the Status page said "Lasts until the 19:27 charge" at 19:27, every minute, and the mode read "Eco (Charging)" while the battery was discharging. HEM now uses only the charge and discharge slots your model really has, the same ones GivTCP shows, so the runtime, the mode and the forecasts all agree with what the inverter is doing. (#519)
+- **All-in-Ones and newer Gen 3s no longer show a phantom all-day charge.** When one read of the extended schedule failed, an unused register could stand in for charge slot 2 for a moment. HEM now keeps the slot it last read instead.
+
+### Changed
+
+- **AC-coupled and Gen 1 inverters get their second discharge slot.** The Control page, Timed Export and Saving Sessions now offer discharge slot 2 on these models, as GivTCP does, and clearing a schedule empties both slots.
+- **Gen 3 inverters on early firmware (ARM 302 or older) show the schedule they really have:** one charge slot and two discharge slots, and a charge target you saved before the update keeps applying. The "Older Gen3 Firmware" warning is gone, because HEM no longer reads the extended schedule that firmware doesn't have.
+- **Polar inverters show one charge slot,** as GivTCP does.
+
+### Added
+
+- **A Gateway's own schedule is shown on the Control page.** When more than one All-in-One runs in parallel behind a Gateway, a read-only Gateway Schedule section lists the charge and discharge slots the Gateway holds. They're the Gateway's own copy, so HEM doesn't offer to change them or use them in its forecasts.
+
 ## [1.28.1] - 2026-11-29
 
 ### Fixed
