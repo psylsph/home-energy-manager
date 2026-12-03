@@ -5715,7 +5715,8 @@ pub async fn set_active_power_rate(
 ///
 /// Routes the write to the correct register based on the active device type:
 ///   - EMS / Gateway → HR 2071 (`SetEmsExportLimit`, raw W)
-///   - Three-phase (0x40xx / 0x60xx) → HR 1063 (`SetThreePhaseExportLimit`, deci-W)
+///   - Three-phase (0x40xx / 0x60xx) → refused: the limit is read from HR 1102/1103
+///     but no write is validated on hardware, and HR 1063 is an export *rate* (#520)
 ///   - All other models                → 400 (single-phase models have no
 ///     user-writable export limit register in the givenergy-modbus reference;
 ///
@@ -5730,8 +5731,7 @@ pub async fn set_export_limit(
         Some(w) if w <= u16::MAX as u64 => w as u16,
         // Review H10 companion: an unvalidated cast here let e.g. 70 000
         // wrap to 4 464 W and silently take effect. The 22 000 W guard is
-        // the widest per-command ceiling (EMS); each command re-validates
-        // its own range (three-phase is 6 500 W).
+        // the widest per-command ceiling (EMS).
         Some(_) => {
             return error_response("'watts' out of range (0-22000)");
         }
@@ -5744,8 +5744,9 @@ pub async fn set_export_limit(
         // EMS / Gateway plant-level (HR 2071).
         ControlCommand::SetEmsExportLimit { watts }
     } else if device_type.needs_three_phase_input_blocks() {
-        // Three-phase / HV / AIO plant-level (HR 1063, deci-W).
-        ControlCommand::SetThreePhaseExportLimit { watts }
+        return error_response(
+            "Setting the export limit isn't supported on three-phase inverters yet: the register hasn't been confirmed on hardware",
+        );
     } else {
         return error_response(
             "Export limit control is not available on this inverter (single-phase / AC-coupled)",

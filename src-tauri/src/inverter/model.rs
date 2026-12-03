@@ -406,6 +406,14 @@ impl DeviceType {
             0x4002 => 8000,
             0x4003 => 10000,
             0x4004 => 11000,
+            // Larger and newer models, from the library's `_DTC_RATED_POWER`
+            // (GivEnergy app v4.0.7). 0x41xx (commercial) stays unlisted.
+            0x4005 | 0x6005 => 15000,
+            0x4006 | 0x6006 => 20000,
+            0x6001 => 6000,
+            0x6002 => 8000,
+            0x6003 => 10000,
+            0x6004 => 11000,
             0x7001 => 12000,
             0x8001 | 0x8101 | 0x8201 | 0x8304 => 6000,
             0x8002 => 3600,
@@ -413,6 +421,7 @@ impl DeviceType {
             0x8102 | 0x8202 => 8000,
             0x8103 | 0x8203 => 10000,
             0x8204 => 12000,
+            0x8205 => 11000,
             _ => fallback,
         }
     }
@@ -1419,8 +1428,8 @@ pub struct InverterSnapshot {
     /// Export power limit in watts (0 = unlimited / not configured).
     ///
     /// Single-phase / AC-coupled models: read from HR(26) `grid_port_max_power_output`
-    /// (raw uint16 W). Three-phase / HV models: read from HR(1063) `p_export_limit`
-    /// (deci-W, /10 → W). EMS/Gateway plant-level: HR(2071) (raw W). The field
+    /// (raw uint16 W). Three-phase models: HR(1102) in W, while HR(1103) enables it
+    /// (0 when it doesn't). EMS/Gateway plant-level: HR(2071) (raw W). The field
     /// stores whichever source was decoded for the current device type.
     #[serde(default)]
     pub export_limit_w: u32,
@@ -2271,6 +2280,23 @@ mod tests {
             (0x8203, 10000),
             (0x8204, 12000),
             (0x8304, 6000),
+            // The larger and newer models in the library's rated-power table
+            // (givenergy-modbus `_DTC_RATED_POWER`, GivEnergy app v4.0.7).
+            // Missing, they fell back to 6 kW and the sanitizer rejected real
+            // readings from a 20 kW three-phase or an 11 kW AIO-HY. The
+            // library's smaller entries (0x4007, 0x8301-3) are left out on
+            // purpose: that limit is a hard cap on output and EPS power, so a
+            // 3.6-5 kW entry would only start rejecting readings the 6 kW
+            // fallback already lets through.
+            (0x4005, 15000),
+            (0x4006, 20000),
+            (0x6001, 6000),
+            (0x6002, 8000),
+            (0x6003, 10000),
+            (0x6004, 11000),
+            (0x6005, 15000),
+            (0x6006, 20000),
+            (0x8205, 11000),
         ];
         for (code, expected) in cases {
             assert_eq!(

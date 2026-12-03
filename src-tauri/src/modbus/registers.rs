@@ -257,11 +257,6 @@ pub const HR_ENABLE_EPS: u16 = 317;
 /// GivTCP `baseinverter.py:55` defines `grid_port_max_power_output` as HR(26).
 pub const HR_EXPORT_LIMIT: u16 = 26;
 
-/// Three-phase export power limit (deci-W, /10 → W) — read/write on three-phase / HV models.
-/// givenergy-modbus `threephase.py:91` maps `p_export_limit` → HR(1063).
-/// Distinct from single-phase HR(26) which uses raw uint16 W.
-pub const HR_3PH_EXPORT_LIMIT: u16 = 1063;
-
 /// Export power limit for EMS/Gateway plant-level control (W).
 /// GivTCP `commands.py:215` — HR 2071 in the EMS plant-level block (2040-2071).
 /// Only present on EMS/Gateway hardware; writing on non-EMS models silently fails.
@@ -460,7 +455,7 @@ pub const BATTERY_1_POLL_BLOCK: RegisterBlock = RegisterBlock {
 //   IR(92-93):   discharge_energy_today (uint32 /10 kWh)
 //   IR(98):      battery_nominal_capacity_ah (/10 Ah — PER MODULE)
 //   IR(99):      remaining_battery_capacity_ah (/10 Ah — PER MODULE)
-//   IR(100):     number_of_cycles (/10)
+//   IR(100):     number_of_cycles (a whole count, not /10; HEM doesn't decode it)
 //   IR(102-105): voltage/current limits (/10)
 
 /// BMS aggregation device address — reports the number of BCUs at IR(61).
@@ -513,8 +508,9 @@ pub const SAFE_WRITE_REGS: &[u16] = &[
     // App-confirmed writable registers (givenergy-modbus #167)
     199, // ENABLE_INVERTER_PARALLEL_MODE
     331, // FORCE_OFF_GRID — non-damaging, but sustained islanding state
-    1063,
-    2071, // Export limit — three-phase plant-level (1063, deci-W) and EMS/Gateway plant (2071, W)
+    // HR 1063 is the three-phase export power *rate* (0.1%), not a limit in W, and
+    // no write to the three-phase limit (HR 1102/1103) is validated: neither is here.
+    2071, // Export limit — EMS/Gateway plant (W)
     554, 555, 556, 557, 558, 559, 560, 561, 562, 563, 564, 565, 566, 567, 568, 569, 570, 571, 572,
     573, // Smart Load slots 1-10 (app-confirmed, bounded HHMM values)
     // Other app-confirmed registers
@@ -720,11 +716,10 @@ pub const EXTENDED_AND_AC_CONFIG_BLOCKS: &[RegisterBlock] =
 /// `THREE_PHASE_HIGH_CONFIG_BLOCK` matters here even though the name suggests
 /// HV/DC models: givenergy-modbus classifies `AC_3PH` (0x60xx) as a
 /// three-phase model (`THREE_PHASE_MODELS` in `inverter_threephase.py`), so its
-/// `active_rate` lives at HR 1002 and `p_export_limit` at HR 1063 — the same
-/// registers the other three-phase-layout families use. Without the block the
-/// decoder fell back to single-phase HR 50 for `active_power_rate` and never
-/// read the HR 1063 export limit that `deviceSupportsExportLimit` already
-/// offers to write, so both readings diverged from the hardware (issue #346).
+/// `active_rate` lives at HR 1002 — the same register the other
+/// three-phase-layout families use. Without the block the decoder fell back to
+/// single-phase HR 50 for `active_power_rate`, so the reading diverged from the
+/// hardware (issue #346).
 pub const AC_EXTENDED_AND_THREE_PHASE_BLOCKS: &[RegisterBlock] = &[
     AC_CONFIG_BLOCK,
     EXTENDED_SLOTS_BLOCK,

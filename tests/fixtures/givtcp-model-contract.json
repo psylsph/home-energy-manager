@@ -2,13 +2,13 @@
   "_comment": "What GivTCP does per inverter model, and where HEM or the simulator knowingly differs. GivTCP has far more users testing it on real hardware, so it is the reference for model capability. Checked offline by src-tauri/src/inverter/givtcp_contract.rs, tests/lib/givtcpContract.test.ts, e2e/local-model-contract.spec.ts (every simulator model through the backend) and the simulator's crates/sim-registers/tests/givtcp_contract.rs, which reads an identical copy (tests/scripts/check-givtcp-contract.test.py, in npm test, compares the two when the simulator is checked out next to HEM). npm run check:givtcp (scripts/check-givtcp-contract.py) re-reads GivTCP itself before a release. pause: none, mode (HR 318 only) or mode_and_window (HR 318-320). three_phase: the HR 1000+ schedule and control bank. charge_cap: HEM's charge cap (issue #426) is offered, which GivTCP's pause implies. givtcp_slots: the charge and discharge slots GivTCP publishes (read.py getTimeslots; issue #519), parallel_only when it publishes them only while more than one AIO is online (the Gateway); HEM's snapshot shows exactly these. EMS rows have none: GivTCP publishes EMS plant slots on another path. A deviation is a known difference: its value is what HEM (or the simulator) does instead, with the issue that will remove it, or why it stays.",
   "givtcp": {
     "repo": "britkat1980/giv_tcp",
-    "commit": "2858cdcaf1c1d7e296e54737028b4c15dd75237f",
+    "commit": "b5e581e1c4d0a4cfc0c533edb90b13e7e069e93a",
     "files": ["GivTCP/modbus_patches.py", "GivTCP/read.py", "requirements.txt"],
     "pause_registers_fingerprint": "b26d14a3284c7edd6ad06c04df61b2ee73c0991d80a938eee0aa69382559ffe7"
   },
   "modbus_fork": {
     "repo": "britkat1980/givenergy-modbus",
-    "commit": "a556333bb7ac1589d7c266ed9cdf5cdfafba44e8",
+    "commit": "b0926a116a2443e9f7f663d25d1eb48adfdf2bc8",
     "files": ["givenergy_modbus/model/manifest.py"]
   },
   "constants": {

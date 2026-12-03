@@ -19,7 +19,6 @@ use crate::modbus::registers::{
     HR_3PH_DISCHARGE_SLOT_1_START,
     HR_3PH_DISCHARGE_SLOT_2_END,
     HR_3PH_DISCHARGE_SLOT_2_START,
-    HR_3PH_EXPORT_LIMIT,
     HR_3PH_FORCE_CHARGE_ENABLE,
     HR_3PH_FORCE_DISCHARGE_ENABLE,
     HR_ACTIVE_POWER_RATE,
@@ -307,10 +306,6 @@ pub enum ControlCommand {
     /// Set EMS/Gateway plant-level export power limit (HR 2071, W).
     /// Only present on EMS / Gateway hardware.
     SetEmsExportLimit { watts: u16 },
-    /// Set three-phase plant-level export power limit (HR 1063, deci-W).
-    /// Distinct from single-phase HR(26) (raw W) and EMS HR(2071).
-    /// Routes through the three-phase high config block.
-    SetThreePhaseExportLimit { watts: u16 },
 }
 
 impl ControlCommand {
@@ -711,20 +706,6 @@ impl ControlCommand {
                 // validation agree.
                 validate_range(*watts, 0, 22_000, "EMS export limit")?;
                 vec![rw(HR_EMS_EXPORT_POWER_LIMIT, *watts)]
-            }
-            ControlCommand::SetThreePhaseExportLimit { watts } => {
-                // HR 1063 — three-phase plant-level export power limit (deci-W).
-                // Ceiling is 6 500 W per the reference library
-                // (inverter_three-phase.py: `p_export_limit … HR(1063) …
-                // max=6500`) — NOT the 22 kW used for the EMS register,
-                // and not merely the u16 deci-W ceiling (65 535 =
-                // 6 553.5 W). Review H10: values above 6 553 W used to be
-                // "accepted" by the 22 kW validation and then saturated to
-                // 0xFFFF via `saturating_mul(10)` — the uninitialised-
-                // register fingerprint, so the limit read back as
-                // unconfigured while the API reported success.
-                validate_range(*watts, 0, 6_500, "three-phase export limit")?;
-                vec![rw(HR_3PH_EXPORT_LIMIT, (*watts).saturating_mul(10))]
             }
             ControlCommand::SyncClock => {
                 // The inverter RTC keeps LOCAL time. givTCP's syncDateTime
@@ -2039,45 +2020,6 @@ mod tests {
             .encode()
             .is_ok());
         assert!(ControlCommand::SetEmsExportLimit { watts: 22_001 }
-            .encode()
-            .is_err());
-    }
-
-    #[test]
-    fn set_three_phase_export_limit_converts_to_deci_w() {
-        // 5000 W → 50_000 deci-W register value (HR 1063 is /10 W).
-        let cmd = ControlCommand::SetThreePhaseExportLimit { watts: 5000 };
-        let writes = cmd.encode().unwrap();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].address, HR_3PH_EXPORT_LIMIT);
-        assert_eq!(writes[0].value, 50_000);
-    }
-
-    #[test]
-    fn set_three_phase_export_limit_validates_range() {
-        // 0 disables the limit. Max is 6 500 W per the reference library
-        // (inverter_threephase.py: `p_export_limit … HR(1063) … max=6500`)
-        // — and that is also what the u16 deci-W encoding supports (65 535
-        // = 6 553.5 W). Review H10: the old 22 kW ceiling let values above
-        // 6 553 W saturate to 0xFFFF, which reads back as the
-        // "uninitialised register" fingerprint (limit shows unconfigured).
-        assert!(ControlCommand::SetThreePhaseExportLimit { watts: 0 }
-            .encode()
-            .is_ok());
-        assert!(ControlCommand::SetThreePhaseExportLimit { watts: 6_500 }
-            .encode()
-            .is_ok());
-        assert!(ControlCommand::SetThreePhaseExportLimit { watts: 6_501 }
-            .encode()
-            .is_err());
-        // Just past the raw u16 deci-W ceiling: previously delivered
-        // 0xFFFF instead of erroring.
-        assert!(ControlCommand::SetThreePhaseExportLimit { watts: 6_553 }
-            .encode()
-            .is_err());
-        // The old test pinned the saturation: 22 000 W used to "encode"
-        // as 0xFFFF.
-        assert!(ControlCommand::SetThreePhaseExportLimit { watts: 22_000 }
             .encode()
             .is_err());
     }

@@ -1781,7 +1781,8 @@ test.describe('Inverter Types', () => {
   // (single-phase) after the first poll — changing HR 0 mid-session doesn't
   // re-detect the device type — so we can't test the device-specific register
   // routing via E2E. That routing is covered by the Rust unit tests
-  // (encoder.rs: set_ems_export_limit_encodes, set_three_phase_export_limit).
+  // (encoder.rs: set_ems_export_limit_encodes; server/mod.rs:
+  // three_phase_export_limit_write_is_refused_and_nothing_is_queued).
   // ---------------------------------------------------------------------------
 
   test('Gateway/EMS export limit: single-phase device is rejected', async ({

@@ -94,7 +94,9 @@ READ = (
     "        res = getTimeslots(plant, multi_output_old)\n"
 )
 
-FORK = "a556333bb7ac1589d7c266ed9cdf5cdfafba44e8"
+# The stand-in requirements.txt pins whatever fork commit the contract records, so
+# moving the contract to a new GivTCP pin doesn't mean editing this test too.
+FORK = json.loads(CONTRACT.read_text())["modbus_fork"]["commit"]
 REQUIREMENTS = (
     "givenergy-modbus @ https://github.com/britkat1980/givenergy-modbus/archive/"
     f"{FORK}.zip \\\n    --hash=sha256:abc\n"

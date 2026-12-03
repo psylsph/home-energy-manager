@@ -337,8 +337,8 @@ pub(crate) fn carry_forward_optional_block_values(
         }
     }
 
-    // Three-phase models get limit/reserve values from optional
-    // HR(1080-1124). If that optional block is skipped for one poll, keep the
+    // Three-phase models get limit/reserve values (and the HR 1102/1103 export
+    // limit) from optional HR(1080-1124). If that optional block is skipped for one poll, keep the
     // previous values rather than flashing defaults/zeros in the UI. The HV
     // Gen3 and the AIO Hybrid read those values from the single-phase bank
     // (issue #432), so they are not part of this carry-forward.
@@ -352,6 +352,7 @@ pub(crate) fn carry_forward_optional_block_values(
             || snap.discharge_rate != prev.discharge_rate
             || snap.battery_reserve != prev.battery_reserve
             || snap.target_soc != prev.target_soc
+            || snap.export_limit_w != prev.export_limit_w
             || snap.ac_eps_enabled != prev.ac_eps_enabled)
     {
         tracing::warn!(
@@ -359,12 +360,14 @@ pub(crate) fn carry_forward_optional_block_values(
             discharge_prev = prev.discharge_rate,
             reserve_prev = prev.battery_reserve,
             target_prev = prev.target_soc,
+            export_limit_prev = prev.export_limit_w,
             "Three-phase config block missing - carrying forward previous limits/reserve"
         );
         snap.charge_rate = prev.charge_rate;
         snap.discharge_rate = prev.discharge_rate;
         snap.battery_reserve = prev.battery_reserve;
         snap.target_soc = prev.target_soc;
+        snap.export_limit_w = prev.export_limit_w;
         snap.ac_eps_enabled = prev.ac_eps_enabled;
         changed = true;
     }
@@ -446,8 +449,9 @@ pub(crate) fn carry_forward_optional_block_values(
 ///
 /// The three-phase/HV high-config block can fail independently of the lower
 /// HR(1080-1124) block. Without an explicit presence flag, HR(50) and defaults
-/// from the standard bank can overwrite the previous active-rate, cutoff and
-/// export-limit values for one cycle.
+/// from the standard bank can overwrite the previous active-rate and cutoff
+/// values for one cycle. The export limit is not part of this block: it comes
+/// from HR 1102/1103 and is carried forward with the 1080-1124 values.
 pub(crate) fn carry_forward_three_phase_high_config_values(
     snap: &mut InverterSnapshot,
     prev: Option<&InverterSnapshot>,
@@ -462,18 +466,15 @@ pub(crate) fn carry_forward_three_phase_high_config_values(
     }
 
     let changed = snap.active_power_rate != prev.active_power_rate
-        || snap.battery_power_cutoff != prev.battery_power_cutoff
-        || snap.export_limit_w != prev.export_limit_w;
+        || snap.battery_power_cutoff != prev.battery_power_cutoff;
     if changed {
         tracing::warn!(
             active_rate_prev = prev.active_power_rate,
             cutoff_prev = prev.battery_power_cutoff,
-            export_limit_prev = prev.export_limit_w,
             "Three-phase high config block missing - carrying forward previous values"
         );
         snap.active_power_rate = prev.active_power_rate;
         snap.battery_power_cutoff = prev.battery_power_cutoff;
-        snap.export_limit_w = prev.export_limit_w;
     }
     changed
 }
@@ -6325,7 +6326,7 @@ mod tests {
         }
     }
 
-    /// AC three-phase (0x60xx) reads HR 1002/1063/1078 from the same optional
+    /// AC three-phase (0x60xx) reads HR 1002/1078 from the same optional
     /// block as the other 1000-range families: a missed block must keep the
     /// previous values rather than fall back to the single-phase HR 50, and a
     /// present block must leave the fresh values alone.
@@ -6337,7 +6338,6 @@ mod tests {
                 device_type_code: code.to_string(),
                 active_power_rate: 60,
                 battery_power_cutoff: 80,
-                export_limit_w: 3_600,
                 ..Default::default()
             };
             let fresh = || InverterSnapshot {
@@ -6355,7 +6355,6 @@ mod tests {
             ));
             assert_eq!(missed.active_power_rate, 60, "DTC {code}");
             assert_eq!(missed.battery_power_cutoff, 80, "DTC {code}");
-            assert_eq!(missed.export_limit_w, 3_600, "DTC {code}");
 
             let mut present = fresh();
             assert!(!carry_forward_three_phase_high_config_values(
@@ -6421,6 +6420,32 @@ mod tests {
         assert_eq!(snap.target_soc, 85);
     }
 
+    /// The export limit comes from HR 1102/1103, in the 1080-1124 block, so
+    /// a missed 1000-1079 block must neither replace a fresh limit with the
+    /// old one nor report a change for it.
+    #[test]
+    fn missed_three_phase_high_config_block_leaves_a_fresh_export_limit_alone() {
+        let prev = InverterSnapshot {
+            device_type: DeviceType::ThreePhase,
+            active_power_rate: 60,
+            export_limit_w: 5_000,
+            ..Default::default()
+        };
+        let mut snap = InverterSnapshot {
+            device_type: DeviceType::ThreePhase,
+            active_power_rate: 60,
+            export_limit_w: 17_000,
+            ..Default::default()
+        };
+
+        assert!(!carry_forward_three_phase_high_config_values(
+            &mut snap,
+            Some(&prev),
+            false,
+        ));
+        assert_eq!(snap.export_limit_w, 17_000);
+    }
+
     #[test]
     fn optional_three_phase_config_carries_forward_for_three_phase() {
         let prev = InverterSnapshot {
@@ -6429,6 +6454,7 @@ mod tests {
             discharge_rate: 60,
             battery_reserve: 10,
             target_soc: 95,
+            export_limit_w: 17_000,
             ..Default::default()
         };
         let mut snap = InverterSnapshot {
@@ -6439,6 +6465,7 @@ mod tests {
         let changed =
             carry_forward_optional_block_values(&mut snap, Some(&prev), true, true, false, true);
         assert!(changed);
+        assert_eq!(snap.export_limit_w, 17_000);
         assert_eq!(snap.charge_rate, 70);
         assert_eq!(snap.discharge_rate, 60);
         assert_eq!(snap.battery_reserve, 10);

@@ -64,8 +64,8 @@ export default function InverterPage() {
           <span className="text-text-secondary">Max AC Output</span>
           <span className="text-text-primary font-mono text-right">{formatPower(s.max_ac_power_w)}</span>
           {/* Grid Export Limit — only shown for device families that actually
-              implement a configurable export-limit register (three-phase /
-              HV / AIO hybrids use HR 1063; Gateway / EMS use HR 2071).
+              implement a configurable export-limit register (three-phase
+              models use HR 1102/1103; Gateway / EMS use HR 2071).
               Single-phase / AC-coupled hybrids only expose HR(26)
               `grid_port_max_power_output`, which is the read-only rated
               hardware max output, not an export-limit setting — so the row is

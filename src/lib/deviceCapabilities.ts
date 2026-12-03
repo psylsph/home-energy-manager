@@ -128,16 +128,20 @@ export function deviceSupportsEps(
 }
 
 /**
- * Whether the inverter exposes a configurable grid export limit register.
+ * Whether the inverter has a grid export limit worth showing (and, for
+ * Gateway/EMS, writing). Three-phase shows the limit read-only.
  *
  * Mirrors the register routing in the backend `set_export_limit` handler
  * (`server/api.rs`), which is the authoritative source for which device
- * families have a user-writable export limit:
+ * families have a user-writable export limit (three-phase shows the limit,
+ * read-only):
  *
  *   - 0x70xx — Gateway        → HR 2071 (plant-level export limit, raw W)
  *   - 0x50xx — EMS            → HR 2071
- *   - 0x40xx — three-phase    → HR 1063 (`p_export_limit`, deci-W)
- *   - 0x60xx — AC three-phase → HR 1063
+ *   - 0x40xx — three-phase    → read-only: HR 1102/1103 (W, enabled by 1103).
+ *                               The write is refused until a register is
+ *                               confirmed on hardware (#520)
+ *   - 0x60xx — AC three-phase → as 0x40xx
  *
  * The HV Gen3 (0x81xx) and the AIO Hybrid (0x82xx) are physically single-phase
  * and read the single-phase HR 26 rated-output register instead, so like every

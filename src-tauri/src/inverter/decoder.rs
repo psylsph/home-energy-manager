@@ -32,13 +32,13 @@
 //!   IR(35):   e_ac_charge_day — AC charge from grid today (/10 kWh)
 //!   IR(36):   e_battery_charge_day (/10 kWh)
 //!   IR(37):   e_battery_discharge_day (/10 kWh)
-//!   IR(41):   t_inverter_heatsink (/10 °C)
+//!   IR(41):   t_inverter_heatsink (int16 /10 °C)
 //!   IR(49):   system_mode
 //!   IR(50):   v_battery (/100 V)
 //!   IR(51):   i_battery (int16 /100 A)
 //!   IR(52):   p_battery (int16 W, signed, positive=discharging)
 //!   IR(55):   t_charger (/10 °C)
-//!   IR(56):   t_battery (/10 °C)
+//!   IR(56):   t_battery (int16 /10 °C)
 //!   IR(59):   battery_soc (%)
 //!
 //! HOLDING registers (blocks: start=0/count=60 and start=60/count=60):
@@ -605,7 +605,7 @@ fn decode_input_0_59(data: &[u16], snap: &mut InverterSnapshot) {
                                                             // IR(51): i_battery — keep raw sign (positive = discharging current)
     snap.battery_current = signed(get_reg(data, 51)) as f32 * 0.01;
     snap.battery_state = BatteryState::from_power(snap.battery_power);
-    snap.battery_temperature = get_reg(data, 56) as f32 * 0.1; // IR(56): t_battery (/10 °C)
+    snap.battery_temperature = signed(get_reg(data, 56)) as f32 * 0.1; // IR(56): t_battery (int16 /10 °C)
 
     // -- Grid --
     snap.grid_power = signed(get_reg(data, 30)); // IR(30): p_grid_out (int16 W, +exporting/-importing)
@@ -684,7 +684,7 @@ fn decode_input_0_59(data: &[u16], snap: &mut InverterSnapshot) {
     snap.battery_over_temp = get_reg(data, 57) == 1; // IR(57): charger warning code
 
     // -- Inverter --
-    snap.inverter_temperature = get_reg(data, 41) as f32 * 0.1; // IR(41): t_inverter_heatsink (/10 °C)
+    snap.inverter_temperature = signed(get_reg(data, 41)) as f32 * 0.1; // IR(41): t_inverter_heatsink (int16 /10 °C)
 
     // -- Energy totals (all in /10 kWh) --
     // `today_solar_kwh` is the per-string daily registers IR(17) + IR(19),
@@ -944,7 +944,7 @@ fn decode_holding_0_59(
     }
 
     // Export power limit: HR(26) — single-phase / AC-coupled / Gen1-4.
-    // Three-phase models use HR(1063) in the high config block instead.
+    // Three-phase models read HR(1102)/HR(1103) in the 1080-1124 block instead.
     if !snap.device_type.needs_three_phase_input_blocks() {
         snap.export_limit_w = get_reg(data, 26) as u32;
     }
@@ -1311,29 +1311,12 @@ fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mu
     // using the 1000-range layout. This supersedes single-phase HR(50).
     snap.active_power_rate = get_reg(data, 1002 - 1000) as u8;
 
-    // HR 1063: p_export_limit — three-phase plant-level export power
-    // limit. Per givenergy-modbus threephase.py:91 the register is `C.deci`
-    // (deci-watts = raw × 0.1 W). Divide the raw value by 10 to store watts.
-    //
-    // Reject the 0xFFFF uninitialised-register fingerprint: 65535 / 10 ≈
-    // 6553 W would display as "6.55 kW" — plausible but not configured —
-    // and the snapshotter can't distinguish a real 6.5 kW setting from a
-    // never-populated register. Treat as "not configured" (0) and let
-    // the next successful poll populate the real value once the firmware
-    // has written it.
-    //
-    // Only decode HR 1063 for devices that actually use it. Batteryless
-    // devices (Gateway, EMS) get their export limit from HR 2071 via
-    // decode_holding_2040_2075 — this block runs after that one and would
-    // overwrite the correct value with 0xFFFF (uninitialised on Gateway).
-    if !snap.device_type.is_batteryless() {
-        let raw_export = get_reg(data, 1063 - 1000);
-        snap.export_limit_w = if raw_export == 0xFFFF {
-            0
-        } else {
-            raw_export as u32 / 10
-        };
-    }
+    // HR 1063 is the three-phase export power *rate* (0.1% of rated power,
+    // 0-1000), not a limit in watts, so it is deliberately not read as one:
+    // reading it as deci-watts showed a real 100% as "100 W". The limit the
+    // GivEnergy app shows lives in HR 1102/1103, decoded in
+    // `decode_holding_1080_1124`. Gateway/EMS take theirs from HR 2071 in
+    // `decode_holding_2040_2075`.
 
     // HR 1078: battery_power_cutoff — three-phase battery power derating
     // percentage (0-100%). Distinct from battery_soc_reserve (HR 1109,
@@ -1350,6 +1333,20 @@ fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mu
 fn decode_holding_1080_1124(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawConfig) {
     // HR 1105: backup/EPS output enable for the three-phase control bank.
     snap.ac_eps_enabled = get_reg(data, 1105 - 1080) != 0;
+    // HR 1102/1103: the three-phase export limit in W and its enable flag.
+    // GivTCP publishes `Export_Limit` as HR 1102 only while HR 1103 is set and
+    // replays a real capture with 17000 W. 0 means "no limit set" (the Inverter
+    // page's wording), and 0xFFFF is an uninitialised register. Gateway and
+    // EMS keep theirs in HR 2071 and never read this block.
+    if !snap.device_type.is_batteryless() {
+        let raw_limit = get_reg(data, 1102 - 1080);
+        let enabled = get_reg(data, 1103 - 1080) != 0;
+        snap.export_limit_w = if enabled && raw_limit != 0xFFFF {
+            u32::from(raw_limit)
+        } else {
+            0
+        };
+    }
     snap.discharge_rate = get_reg(data, 1108 - 1080) as u8;
     snap.battery_reserve = (get_reg(data, 1109 - 1080) as u8).clamp(4, 100);
     raw.battery_soc_reserve = snap.battery_reserve as u16;
@@ -1559,13 +1556,13 @@ fn decode_input_1060_1119(data: &[u16], snap: &mut InverterSnapshot) {
 /// IR 1120-1179: Battery, BMS, temperatures and battery power.
 fn decode_input_1120_1179(data: &[u16], snap: &mut InverterSnapshot) {
     // Offsets within this block (subtract 1120):
-    //   8 → IR(1128): t_inverter (/10 °C)
+    //   8 → IR(1128): t_inverter (int16 /10 °C)
     //  11 → IR(1131): v_battery_bms (/10 V)
     //  12 → IR(1132): battery_soc (%)
     //  16 → IR(1136)+IR(1137): p_battery_discharge (uint32 /10 W)
     //  18 → IR(1138)+IR(1139): p_battery_charge   (uint32 /10 W)
-    //  20 → IR(1140): i_battery (int16 /10 A)
-    snap.inverter_temperature = get_reg(data, 8) as f32 * 0.1;
+    //  20 → IR(1140): i_battery (int16 /100 A)
+    snap.inverter_temperature = signed(get_reg(data, 8)) as f32 * 0.1; // IR(1128): int16 /10 °C
     snap.battery_voltage = get_reg(data, 11) as f32 * 0.1;
     snap.soc = get_reg(data, 12) as u8;
 
@@ -1574,7 +1571,9 @@ fn decode_input_1120_1179(data: &[u16], snap: &mut InverterSnapshot) {
     // Our convention (matches references): positive = discharging.
     snap.battery_power = (p_discharge - p_charge) as i32;
     snap.battery_state = BatteryState::from_power(snap.battery_power);
-    snap.battery_current = signed(get_reg(data, 20)) as f32 * 0.1;
+    // IR(1140): centi-amps, as single-phase IR(51). The library field-confirmed
+    // the scale on a GIV-3HY-11 HV capture and GivTCP publishes it unchanged.
+    snap.battery_current = signed(get_reg(data, 20)) as f32 * 0.01;
 }
 
 /// IR 1180-1239: EPS measurements.
@@ -1827,9 +1826,9 @@ fn decode_battery_block(data: &[u16], index: usize) -> BatteryModule {
         .map(|i| get_reg(data, i) as f32 * 0.001) // mV → V
         .collect();
 
-    // Cell group temperatures: IR(76-79), 0.1 °C
+    // Cell group temperatures: IR(76-79), int16 0.1 °C
     let cell_temperatures: Vec<f32> = (0..4)
-        .map(|i| get_reg(data, 76 - 60 + i) as f32 * 0.1)
+        .map(|i| signed(get_reg(data, 76 - 60 + i)) as f32 * 0.1)
         .collect();
 
     // Total voltage: IR(82-83) uint32, mV → V
@@ -2432,7 +2431,7 @@ fn decode_holding_2040_2075(data: &[u16], snap: &mut InverterSnapshot) {
     // HR 2071: EXPORT_POWER_LIMIT — uint16 W (no scaling). The same
     // register the encoder writes via `SetEmsExportLimit`.
     //
-    // Reject 0xFFFF (uninitialised) the same way HR 1063 is treated: 65535
+    // Reject 0xFFFF (uninitialised) the same way HR 1102 is treated: 65535
     // is never a valid residential export limit and shouldn't be displayed
     // as "65.5 kW".
     let raw_export = get_reg(data, 2071 - 2040);
@@ -2472,20 +2471,31 @@ pub fn decode_hv_bmu_block(data: &[u16], index: usize) -> crate::inverter::model
     let cell_voltages: Vec<f32> = (0..HV_CELLS_PER_MODULE)
         .map(|i| get_reg(data, i) as f32 * 0.001)
         .collect();
-    // Cell temperatures: 24 probes, 0.1 °C.
+    // Cell temperatures: 24 probes, int16 0.1 °C.
     let cell_temperatures: Vec<f32> = (0..HV_CELLS_PER_MODULE)
-        .map(|i| get_reg(data, 30 + i) as f32 * 0.1)
+        .map(|i| signed(get_reg(data, 30 + i)) as f32 * 0.1)
         .collect();
     // Serial number: 5 registers, Latin-1 (slice offsets 54..59).
     let serial = decode_serial(data, 54, 5);
 
     // Module terminal voltage = sum of cell voltages.
     let voltage = cell_voltages.iter().copied().sum::<f32>();
-    // Hottest cell temperature in this module.
+    // Hottest cell temperature in this module. Only populated, plausible
+    // probes count: unused ones read 0 (some modules fill only the first 12)
+    // and a split serial can land ASCII in one, so a plain maximum would pin a
+    // sub-zero module at 0 °C. Plausible range is the library's -60..150 °C.
+    // Trade-off: a probe that genuinely reads exactly 0.0 °C is skipped too, so
+    // a module whose hottest cell is at 0.0 reports the next-coldest probe.
     let temperature = cell_temperatures
         .iter()
         .copied()
+        .filter(|t| *t != 0.0 && (-60.0..=150.0).contains(t))
         .fold(f32::NEG_INFINITY, f32::max);
+    let temperature = if temperature.is_finite() {
+        temperature
+    } else {
+        0.0
+    };
 
     crate::inverter::model::BatteryModule {
         index,
@@ -3370,6 +3380,101 @@ mod tests {
         assert!(snap.grid_online); // a fault status does not imply grid loss
     }
 
+    /// Temperatures are two's-complement int16 in the library, so a freezing
+    /// inverter or battery reads below zero instead of wrapping to ~6553 °C
+    /// (which the sanitizer then rejects, freezing the shown value all winter).
+    #[test]
+    fn single_phase_temperatures_below_zero_decode_as_signed() {
+        let mut blocks = test_blocks();
+        blocks[0].data[41] = (-35i16) as u16; // IR(41): inverter heatsink -3.5 °C
+        blocks[0].data[56] = (-80i16) as u16; // IR(56): battery -8.0 °C
+
+        let snap = decode_snapshot(&blocks);
+
+        assert!((snap.inverter_temperature - -3.5).abs() < 0.01);
+        assert!((snap.battery_temperature - -8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn three_phase_inverter_temperature_below_zero_decodes_as_signed() {
+        let mut data = vec![0u16; 60];
+        data[1128 - 1120] = (-42i16) as u16; // IR(1128): -4.2 °C
+        let mut snap = InverterSnapshot::default();
+
+        decode_input_1120_1179(&data, &mut snap);
+
+        assert!((snap.inverter_temperature - -4.2).abs() < 0.01);
+    }
+
+    /// IR(1140) is centi-amps like the single-phase IR(51): the library
+    /// field-confirmed it against a GIV-3HY-11 HV capture (V x I against the
+    /// charge power), and GivTCP publishes it as `Battery_Current`.
+    #[test]
+    fn three_phase_battery_current_is_centi_amps_and_signed() {
+        let mut data = vec![0u16; 60];
+        data[1140 - 1120] = (-250i16) as u16; // -2.50 A, charging
+        let mut snap = InverterSnapshot::default();
+        decode_input_1120_1179(&data, &mut snap);
+        assert!((snap.battery_current - -2.5).abs() < 0.001);
+
+        data[1140 - 1120] = 25; // +0.25 A, discharging
+        decode_input_1120_1179(&data, &mut snap);
+        assert!((snap.battery_current - 0.25).abs() < 0.001);
+    }
+
+    #[test]
+    fn lv_cell_group_temperatures_below_zero_decode_as_signed() {
+        let mut data = vec![0u16; 60];
+        data[76 - 60] = (-15i16) as u16; // -1.5 °C
+        data[77 - 60] = 215; // 21.5 °C
+
+        let module = decode_battery_block(&data, 0);
+
+        assert!((module.cell_temperatures[0] - -1.5).abs() < 0.01);
+        assert!((module.cell_temperatures[1] - 21.5).abs() < 0.01);
+    }
+
+    #[test]
+    fn hv_module_cell_temperatures_below_zero_decode_as_signed() {
+        let mut data = vec![0u16; 60];
+        data[30] = (-25i16) as u16; // -2.5 °C
+        data[31] = 180; // 18.0 °C
+
+        let module = decode_hv_bmu_block(&data, 0);
+
+        assert!((module.cell_temperatures[0] - -2.5).abs() < 0.01);
+        assert!((module.cell_temperatures[1] - 18.0).abs() < 0.01);
+    }
+
+    /// A module that populates only some probes leaves the rest at 0, and a
+    /// split serial can land ASCII in an unused probe (the library's capture
+    /// shows "HY" as 0x4859 at probe 21). Neither may win the hottest-cell
+    /// maximum, or a freezing module reads 0 °C and the cold warning (which
+    /// treats exactly 0 as "no data") never fires.
+    #[test]
+    fn hv_module_temperature_ignores_unpopulated_probes() {
+        let mut data = vec![0u16; 60];
+        for i in 0..12 {
+            data[30 + i] = (-30i16 + i as i16) as u16; // -3.0 .. -1.9 °C
+        }
+        data[30 + 20] = 0x4859; // "HY" from a split serial in probe 21
+
+        let module = decode_hv_bmu_block(&data, 0);
+
+        assert!(
+            (module.temperature - -1.9).abs() < 0.01,
+            "{}",
+            module.temperature
+        );
+    }
+
+    #[test]
+    fn hv_module_temperature_is_zero_when_no_probe_is_populated() {
+        let module = decode_hv_bmu_block(&[0u16; 60], 0);
+
+        assert_eq!(module.temperature, 0.0);
+    }
+
     #[test]
     fn decode_charger_warning_marks_battery_over_temp() {
         let mut blocks = test_blocks();
@@ -3426,7 +3531,7 @@ mod tests {
         ir1120[1137 - 1120] = 2000; // discharge 200W
         ir1120[1138 - 1120] = 0;
         ir1120[1139 - 1120] = 7000; // charge 700W => battery_power -500W (charging)
-        ir1120[1140 - 1120] = 25; // battery current 2.5A
+        ir1120[1140 - 1120] = 25; // battery current 0.25A (centi-amps)
 
         let mut ir1360 = vec![0u16; 54];
         ir1360[1374 - 1360] = 3;
@@ -3786,50 +3891,59 @@ mod tests {
         assert_eq!(snap.battery_reserve, 20);
     }
 
-    /// HR 1063 (p_export_limit) is decoded from the three-phase high config
-    /// block (HR 1000-1079). The register is `C.deci` per givenergy-modbus
-    /// `threephase.py:91` (deci-watts: raw / 10 = W). A raw value of 60000
-    /// represents 6000 W = 6 kW. Regression test for the earlier bug where
-    /// the value was *multiplied* by 10, producing "600 kW" in the UI.
-    #[test]
-    fn three_phase_decodes_export_limit_from_hr1063() {
+    /// Builds a three-phase decode of the HR 1080-1124 block with the export
+    /// limit pair set: HR 1102 is the limit in W, HR 1103 switches it on.
+    fn three_phase_export_limit_snapshot(enabled: u16, limit: u16) -> InverterSnapshot {
         let mut holding_data = vec![0u16; 60];
         holding_data[0] = 0x4001; // Three Phase
 
-        let mut high_config = vec![0u16; 80]; // HR 1000-1079
-        high_config[1063 - 1000] = 60_000; // 6000 W = 6 kW (deci-W register)
+        let mut config = vec![0u16; 45]; // HR 1080-1124
+        config[1102 - 1080] = limit;
+        config[1103 - 1080] = enabled;
 
         let blocks = vec![
             make_block(RegisterType::Input, 0, 60, "input_0_59", vec![0; 60]),
             make_block(RegisterType::Holding, 0, 60, "holding_0_59", holding_data),
-            make_block(
-                RegisterType::Holding,
-                1000,
-                80,
-                "holding_1000_1079",
-                high_config,
-            ),
+            make_block(RegisterType::Holding, 1080, 45, "holding_1080_1124", config),
         ];
-
-        let snap = decode_snapshot(&blocks);
-        assert_eq!(snap.device_type, DeviceType::ThreePhase);
-        assert_eq!(
-            snap.export_limit_w, 6000,
-            "HR 1063 raw 60_000 deci-W must decode to 6000 W"
-        );
+        decode_snapshot(&blocks)
     }
 
-    /// HR 1063 returning 0xFFFF (uninitialised register) must be treated as
-    /// "not configured" (0 W) so the UI doesn't display a plausible-but-wrong
-    /// 6.5 kW value. The next successful poll after the firmware writes the
-    /// register will populate the real value.
+    /// The three-phase export limit is HR 1102 in watts, switched on by
+    /// HR 1103. GivTCP publishes it that way (`Export_Limit`) and replays a
+    /// real capture with HR 1102 = 17000, HR 1103 = 1.
+    #[test]
+    fn three_phase_decodes_export_limit_from_hr1102_when_enabled() {
+        let snap = three_phase_export_limit_snapshot(1, 17_000);
+        assert_eq!(snap.device_type, DeviceType::ThreePhase);
+        assert_eq!(snap.export_limit_w, 17_000);
+    }
+
+    /// With HR 1103 off the stored HR 1102 is not in force, so there is no
+    /// limit to show.
+    #[test]
+    fn three_phase_export_limit_is_unset_when_hr1103_is_off() {
+        let snap = three_phase_export_limit_snapshot(0, 17_000);
+        assert_eq!(snap.export_limit_w, 0);
+    }
+
+    /// An uninitialised HR 1102 (0xFFFF) must read as "not configured", not
+    /// as a plausible 65 kW limit.
     #[test]
     fn three_phase_treats_uninitialised_export_limit_as_zero() {
+        let snap = three_phase_export_limit_snapshot(1, 0xFFFF);
+        assert_eq!(snap.export_limit_w, 0, "0xFFFF must be treated as 0 W");
+    }
+
+    /// HR 1063 is an export power *rate* in 0.1% units, not a power. Reading
+    /// it as deci-watts showed a real 100% (raw 1000) as "100 W".
+    #[test]
+    fn three_phase_export_rate_hr1063_is_not_shown_as_a_limit() {
         let mut holding_data = vec![0u16; 60];
         holding_data[0] = 0x4001; // Three Phase
 
         let mut high_config = vec![0u16; 80]; // HR 1000-1079
-        high_config[1063 - 1000] = 0xFFFF; // uninitialised fingerprint
+        high_config[1063 - 1000] = 1000; // 100.0 % export rate
 
         let blocks = vec![
             make_block(RegisterType::Input, 0, 60, "input_0_59", vec![0; 60]),
@@ -3843,8 +3957,7 @@ mod tests {
             ),
         ];
 
-        let snap = decode_snapshot(&blocks);
-        assert_eq!(snap.export_limit_w, 0, "0xFFFF must be treated as 0 W");
+        assert_eq!(decode_snapshot(&blocks).export_limit_w, 0);
     }
 
     /// HR 2071 (EXPORT_POWER_LIMIT) is decoded from the EMS / Gateway
@@ -3880,12 +3993,11 @@ mod tests {
         );
     }
 
-    /// Gateway with both HR 1000-1079 (three-phase high config) and HR 2040-2075
-    /// (EMS plant holding) blocks polled. The three-phase decoder must NOT
-    /// overwrite export_limit_w from HR 1063 (which is 0xFFFF on Gateway) with
-    /// the correct value from HR 2071. Regression test for the bug where
-    /// decode_holding_1000_1079 unconditionally set export_limit_w from HR 1063,
-    /// clobbering the HR 2071 value set by decode_holding_2040_2075.
+    /// Gateway with both HR 1000-1079 (three-phase high config, where HR 1063
+    /// reads 0xFFFF on a Gateway) and HR 2040-2075 (EMS plant holding) polled:
+    /// the export limit must be HR 2071. Originally a regression test for
+    /// HR 1063 being read as the limit; HR 1063 no longer is, and the 1080
+    /// block's HR 1102/1103 are covered by the test after this one.
     #[test]
     fn gateway_export_limit_from_hr2071_not_clobbered_by_hr1063() {
         let mut holding_data = vec![0u16; 60];
@@ -3923,8 +4035,42 @@ mod tests {
         assert_eq!(snap.device_type, DeviceType::Gateway);
         assert_eq!(
             snap.export_limit_w, 9_200,
-            "Gateway export limit must come from HR 2071 (9200 W), not HR 1063 (0xFFFF → 0)"
+            "Gateway export limit must come from HR 2071 (9200 W)"
         );
+    }
+
+    /// The three-phase HR 1102/1103 decode lives in the 1080-1124 block, so a
+    /// Gateway or EMS that is also handed that block must keep its HR 2071
+    /// export limit. The 1080 block is listed after the plant block so the
+    /// guard (not the block order) is what protects it.
+    #[test]
+    fn gateway_export_limit_survives_a_1080_block_with_hr1102_set() {
+        let mut holding_data = vec![0u16; 60];
+        holding_data[0] = 0x7001; // Gateway
+
+        let mut plant_holding = vec![0u16; 36]; // HR 2040-2075
+        plant_holding[2071 - 2040] = 9_200;
+
+        let mut config = vec![0u16; 45]; // HR 1080-1124
+        config[1102 - 1080] = 17_000;
+        config[1103 - 1080] = 1;
+
+        let blocks = vec![
+            make_block(RegisterType::Input, 0, 60, "input_0_59", vec![0; 60]),
+            make_block(RegisterType::Holding, 0, 60, "holding_0_59", holding_data),
+            make_block(
+                RegisterType::Holding,
+                2040,
+                36,
+                "holding_2040_2075",
+                plant_holding,
+            ),
+            make_block(RegisterType::Holding, 1080, 45, "holding_1080_1124", config),
+        ];
+
+        let snap = decode_snapshot(&blocks);
+        assert_eq!(snap.device_type, DeviceType::Gateway);
+        assert_eq!(snap.export_limit_w, 9_200);
     }
 
     /// HR 1124 (battery_maintenance_mode) is the last register in the
@@ -6009,7 +6155,7 @@ mod tests {
 
     /// AC three-phase (0x60xx) uses the three-phase HR 1000-1079 layout, so
     /// HR 1002 supersedes the single-phase HR 50 active power rate, and the
-    /// HR 1063 export limit and HR 1078 battery cutoff are decoded too.
+    /// HR 1078 battery cutoff is decoded too.
     #[test]
     fn ac_three_phase_decodes_the_hr1000_high_config_block() {
         let mut holding_data = vec![0u16; 60];
@@ -6018,7 +6164,6 @@ mod tests {
 
         let mut high_config = vec![0u16; 80];
         high_config[1002 - 1000] = 60;
-        high_config[1063 - 1000] = 36_000; // deci-watts → 3600 W
         high_config[1078 - 1000] = 80;
 
         let blocks = vec![
@@ -6034,7 +6179,6 @@ mod tests {
         let snap = decode_snapshot(&blocks);
         assert_eq!(snap.device_type, DeviceType::ACThreePhase);
         assert_eq!(snap.active_power_rate, 60, "HR 1002 must supersede HR 50");
-        assert_eq!(snap.export_limit_w, 3600);
         assert_eq!(snap.battery_power_cutoff, 80);
     }
 

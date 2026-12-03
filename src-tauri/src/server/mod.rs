@@ -1226,6 +1226,32 @@ mod tests {
         .await;
     }
 
+    /// HR 1063 is a 0.1% export *rate*, and nobody has confirmed which register
+    /// a three-phase limit is written to (the limit read back is HR 1102/1103).
+    /// Until it's validated on hardware the write is refused rather than sent
+    /// to the wrong register (#520).
+    #[tokio::test]
+    async fn three_phase_export_limit_write_is_refused_and_nothing_is_queued() {
+        use crate::inverter::model::DeviceType;
+        crate::test_util::with_isolated_config_dir_async(|| async {
+            for device in [DeviceType::ThreePhase, DeviceType::ACThreePhase] {
+                let state = state_connected_to(device).await;
+                let (status, body) =
+                    post_json(&state, "/api/control/export-limit", json!({"watts": 5000})).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{device:?}: {body}");
+                assert!(
+                    body["error"].as_str().unwrap_or("").contains("three-phase"),
+                    "{device:?}: {body}"
+                );
+                assert!(
+                    state.pending_writes.lock().await.is_empty(),
+                    "{device:?}: nothing may be queued"
+                );
+            }
+        })
+        .await;
+    }
+
     #[tokio::test]
     async fn every_guarded_battery_control_path_is_a_real_route() {
         // A typo in BATTERY_CONTROL_PATHS would leave the real route unguarded

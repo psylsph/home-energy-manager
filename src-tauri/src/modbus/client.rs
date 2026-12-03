@@ -2121,7 +2121,7 @@ pub(crate) mod tests {
 
     /// Both reference libraries read HR 1000-1119 for AC three-phase
     /// (givenergy-modbus `caps.is_three_phase`, GivTCP `add_regs` family '6'),
-    /// and HEM decodes HR 1002/1063/1078 from it, so the block must stay in
+    /// and HEM decodes HR 1002/1078 from it, so the block must stay in
     /// the poll set — ahead of the HR 1080-1124 bank — for every
     /// 1000-range-layout family.
     #[test]
