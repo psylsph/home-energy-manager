@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.29.3] - 2026-12-03
+
+### Changed
+
+- **The libraries HEM bundles are up to date with their security fixes.** React Router and the cookie crate are on patched versions, and the tools used to build HEM no longer pull the flagged minimatch and cross-spawn releases.
+
 ## [1.29.2] - 2026-12-03
 
 ### Fixed
