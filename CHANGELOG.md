@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.29.1] - 2026-12-02
+
+### Fixed
+
+- **Temperatures below freezing now show up.** An inverter or battery in a cold garage or outbuilding used to freeze its temperature at the last warm reading as soon as it dropped below 0 °C. Inverter, battery and individual cell temperatures now read correctly below zero.
+- **Three-phase battery current is no longer ten times too high.** The battery current on three-phase inverters now matches what the battery is actually doing. Earlier history keeps the old, too-high values.
+- **The three-phase Grid Export Limit now shows the real limit.** The Inverter page read the wrong setting, so a limit set in the GivEnergy app could show as "No Limit Set" or as a tiny figure such as 0.10 kW. It now shows the limit the inverter is actually applying.
+- **Setting a three-phase export limit through the API is now refused.** It used to send a value in the wrong units to a register that isn't the export limit and still report success. The limit the inverter is applying is shown on the Inverter page; changing it from HEM isn't supported on three-phase yet.
+- **Large inverters no longer have real readings thrown away.** 15 kW and 20 kW three-phase models, the AC three-phase range and the 11 kW All-in-One Hybrid were treated as 6 kW units, so genuine solar peaks and inverter or backup output above that could be rejected as corrupt.
+
 ## [1.29.0] - 2026-11-30
 
 ### Fixed
