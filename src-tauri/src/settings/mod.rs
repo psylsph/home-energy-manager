@@ -2457,6 +2457,11 @@ pub fn validate_api_origin(origin: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether this process has already logged the Auto Winter threshold
+/// correction (see `Settings::normalise_auto_winter_thresholds`).
+static AUTO_WINTER_THRESHOLDS_LOGGED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 impl Settings {
     /// The bind address the authenticated listener actually uses with the
     /// current settings (`None` = legacy all-interfaces).
@@ -2526,6 +2531,32 @@ impl Settings {
         Some(self.api_key.clone())
     }
 
+    /// Auto Winter thresholds saved by an older version, brought into the
+    /// slider ranges (issue #515). In memory: the file catches up on the next
+    /// save, and every reader goes through [`Self::load`].
+    ///
+    /// The correction stays in memory until the next save, so it happens on
+    /// every load; `logged` makes the INFO line appear once per process
+    /// instead of on each of them (#518).
+    fn normalise_auto_winter_thresholds(&mut self, logged: &std::sync::atomic::AtomicBool) {
+        let saved = (
+            self.auto_winter_cold_threshold,
+            self.auto_winter_recovery_threshold,
+        );
+        let (cold, recovery) = crate::inverter::auto_winter::normalise_thresholds(saved.0, saved.1);
+        if (cold, recovery) != saved {
+            if !logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                tracing::info!(
+                    "Auto winter: thresholds {}/{} °C from an older version are now {cold}/{recovery} °C",
+                    saved.0,
+                    saved.1
+                );
+            }
+            self.auto_winter_cold_threshold = cold;
+            self.auto_winter_recovery_threshold = recovery;
+        }
+    }
+
     /// Replace the legacy plaintext API key with a generated verifier.
     ///
     /// Commits atomically through the normal settings save; if persistence
@@ -2535,26 +2566,6 @@ impl Settings {
     /// scrubbed: `.bak` is rewritten with the migrated content so the
     /// rollback point survives without the secret, and `.corrupt`/`.tmp`
     /// copies are deleted.
-    /// Auto Winter thresholds saved by an older version, brought into the
-    /// slider ranges (issue #515). In memory: the file catches up on the next
-    /// save, and every reader goes through [`Self::load`].
-    fn normalise_auto_winter_thresholds(&mut self) {
-        let saved = (
-            self.auto_winter_cold_threshold,
-            self.auto_winter_recovery_threshold,
-        );
-        let (cold, recovery) = crate::inverter::auto_winter::normalise_thresholds(saved.0, saved.1);
-        if (cold, recovery) != saved {
-            tracing::info!(
-                "Auto winter: thresholds {}/{} °C from an older version are now {cold}/{recovery} °C",
-                saved.0,
-                saved.1
-            );
-            self.auto_winter_cold_threshold = cold;
-            self.auto_winter_recovery_threshold = recovery;
-        }
-    }
-
     pub fn migrate_legacy_api_key(&mut self) -> Result<(), String> {
         let legacy = self.authenticating_secret();
         self.apply_legacy_migration();
@@ -2670,7 +2681,7 @@ impl Settings {
             Ok(content) => match serde_json::from_str::<Self>(&content) {
                 Ok(mut settings) => {
                     tracing::debug!("Loaded settings from {}", path.display());
-                    settings.normalise_auto_winter_thresholds();
+                    settings.normalise_auto_winter_thresholds(&AUTO_WINTER_THRESHOLDS_LOGGED);
                     settings
                 }
                 Err(e) => {
@@ -3090,6 +3101,44 @@ mod tests {
                 );
             }
         });
+    }
+
+    /// Brian's log on #518 filled with the threshold line: the correction is
+    /// in memory only (`load` stays side-effect free), so every load until
+    /// the next save repeated it. It's logged once per process now, and the
+    /// values are still corrected on every load.
+    #[test]
+    fn old_auto_winter_thresholds_are_corrected_every_load_but_logged_once() {
+        use tracing_subscriber::layer::SubscriberExt;
+        let ring = std::sync::Arc::new(crate::server::logs::LogRing::new(50));
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(crate::server::logs::LogCaptureLayer::new(ring.clone()));
+        let _guard =
+            tracing::dispatcher::set_default(&tracing::dispatcher::Dispatch::new(subscriber));
+        let logged = std::sync::atomic::AtomicBool::new(false);
+
+        for _ in 0..3 {
+            let mut s = Settings {
+                auto_winter_cold_threshold: 8.0,
+                auto_winter_recovery_threshold: 12.0,
+                ..Default::default()
+            };
+            s.normalise_auto_winter_thresholds(&logged);
+            assert_eq!(
+                (
+                    s.auto_winter_cold_threshold,
+                    s.auto_winter_recovery_threshold
+                ),
+                (2.0, 3.0)
+            );
+        }
+
+        let lines: Vec<String> = ring
+            .read_all()
+            .into_iter()
+            .filter(|l| l.contains("Auto winter: thresholds"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
     }
 
     #[test]

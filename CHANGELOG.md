@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.29.2] - 2026-12-03
+
+### Fixed
+
+- **The Auto Winter thresholds message no longer fills the log.** After upgrading from a version with the old 8/12 °C thresholds, the Logs page repeated "thresholds from an older version are now 2/3 °C" over and over until settings were next saved. It now appears once each time HEM starts.
+
 ## [1.29.1] - 2026-12-02
 
 ### Fixed
