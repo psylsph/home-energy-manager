@@ -3381,6 +3381,9 @@ mod tests {
             cosy_active: active,
             last_preloaded: None,
             timed_export_owns_discharge: export_owns,
+            other_export: None,
+            current_charge_slot: None,
+            preload_mismatch_logged: false,
             device_type: DeviceType::Gen3Hybrid,
         })
     }

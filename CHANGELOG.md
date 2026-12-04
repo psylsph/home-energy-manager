@@ -4,6 +4,10 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A Cosy slot ending during another controller's export no longer cuts it short.** HEM's Cosy exit still switches charging off and preloads the next cheap slot, but leaves another controller's running or imminent export alone instead of restoring Eco over it. The preloaded slot is also read back, so a portal or cloud restore that puts an old cheap slot back is noticed and written again.
+
 ## [1.29.3] - 2026-12-03
 
 ### Changed

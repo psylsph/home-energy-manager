@@ -4192,6 +4192,9 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                 // inverter's charge slot registers. Only re-writes when the
                 // "next upcoming slot" changes (e.g. after a slot ends).
                 let mut cosy_last_preloaded_slot: Option<usize> = None;
+                // Whether the last read-back mismatch was already logged; a
+                // repeated mismatch then only logs at debug.
+                let mut cosy_preload_mismatch_logged = false;
                 // Which higher-priority owner (if any) last kept Cosy from
                 // running, so the log carries one line per change rather than
                 // one per poll.
@@ -5714,7 +5717,10 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                 // domain, so a manual mode or a Timed Export claim
                                 // that is not mid-window no longer holds them back;
                                 // the Eco restore at the end of a slot still waits
-                                // for the domain (see `run_cosy_step`).
+                                // for the domain and stands back from another
+                                // controller's armed export (issue #501). The
+                                // preloaded slot is read back so a lost or
+                                // portal-restored one is written again.
                                 let cosy_blocker = crate::inverter::cosy::hard_blocker(discharge_arbiter);
                                 snapshot.cosy_blocked_by = if poll_settings.cosy_enabled {
                                     cosy_blocker
@@ -5810,6 +5816,48 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                 }
                                 if cosy_blocker.is_none() && reaches_battery {
                                     let cosy_active = *state.cosy_active.lock().await;
+                                    // HEM's own Plan still reading back from
+                                    // slot 1 is the Planner's live plan, not a
+                                    // lost Cosy preload.
+                                    let planner_owns_slot_one = {
+                                        let cycle = state.forecast_plan_cycle.lock().await.clone();
+                                        cycle.is_some_and(|cycle| {
+                                            crate::server::api::snapshot_matches_writes(
+                                                &snapshot,
+                                                &cycle.slot_writes,
+                                            )
+                                        })
+                                    };
+                                    // Another HEM feature owning charge slot 1
+                                    // this poll (an Auto Winter burst, a
+                                    // smart-charge top-up, the Planner's plan)
+                                    // makes that read its own, not Cosy's.
+                                    let slot_one_owned_elsewhere = snapshot.auto_winter_active
+                                        || state.dispatch_charge.lock().await.run.is_some()
+                                        || planner_owns_slot_one;
+                                    // Another controller's export is set up
+                                    // (issue #501): the slot-end Eco restore
+                                    // must leave it alone, even with HEM's own
+                                    // export schedule off. HEM's own arm is
+                                    // never mistaken for the other one.
+                                    let hem_owns_export = {
+                                        let te_state =
+                                            state.timed_export_state.lock().await.clone();
+                                        let te_slots =
+                                            state.timed_export_config.lock().await.slots.clone();
+                                        crate::inverter::state_machines::hem_export_may_be_armed(
+                                            &te_state,
+                                            &te_slots,
+                                            inverter_minute,
+                                        )
+                                    };
+                                    let (other_export, current_charge_slot) =
+                                        crate::inverter::cosy::cosy_slot_one_inputs(
+                                            &snapshot,
+                                            inverter_minute,
+                                            hem_owns_export,
+                                            slot_one_owned_elsewhere,
+                                        );
                                     let step = crate::inverter::cosy::plan_cosy_step(
                                         &crate::inverter::cosy::CosyInputs {
                                             enabled: poll_settings.cosy_enabled,
@@ -5818,8 +5866,21 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             cosy_active,
                                             last_preloaded: cosy_last_preloaded_slot,
                                             timed_export_owns_discharge,
+                                            other_export,
+                                            current_charge_slot,
+                                            preload_mismatch_logged: cosy_preload_mismatch_logged,
                                             device_type: snapshot.device_type,
                                         },
+                                    );
+                                    // A Preload for an index that was already
+                                    // remembered is the read-back repair, not a
+                                    // first load: once it has been logged, the
+                                    // next ones only log at debug (see
+                                    // `CosyInputs::preload_mismatch_logged`).
+                                    let read_back_rewrite = matches!(
+                                        &step,
+                                        crate::inverter::cosy::CosyStep::Preload { slot_index, .. }
+                                            if cosy_last_preloaded_slot == Some(*slot_index)
                                     );
                                     crate::inverter::cosy::run_cosy_step(
                                         step,
@@ -5830,6 +5891,12 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         crate::inverter::cosy::COSY_WRITE_GAP,
                                     )
                                     .await;
+                                    cosy_preload_mismatch_logged = read_back_rewrite;
+                                } else {
+                                    // Cosy didn't look at slot 1 this poll, so
+                                    // the first mismatch after it resumes is
+                                    // news again and warns.
+                                    cosy_preload_mismatch_logged = false;
                                 }
 
                                 // ---- Agile Octopus mode ----

@@ -2698,6 +2698,28 @@ pub fn hem_export_may_be_armed(
     }
 }
 
+/// The other controller's export HEM must not write over (issue #501): an
+/// inverter set up to export in a physical slot that is running or opens
+/// within [`crate::inverter::export_clash::OTHER_EXPORT_LEAD_MINUTES`].
+/// `hem_owns_export` is the caller's answer to whether HEM's own export may
+/// be what armed it ([`hem_export_may_be_armed`], which already covers every
+/// state that owns the discharge controls); when it could, there is no other
+/// controller. [`timed_export_claims_discharge`] is not a substitute: it stays
+/// true while HEM's own schedule stands back from another controller's set-up,
+/// which is exactly the case this predicate exists for. The one definition
+/// shared by HEM's Eco repairs ([`stands_back_for_other_export`]) and Cosy's
+/// slot-end exit, so the two cannot disagree.
+pub(crate) fn other_controller_export(
+    snapshot: &InverterSnapshot,
+    minute_of_day: u16,
+    hem_owns_export: bool,
+) -> Option<ScheduleSlot> {
+    if hem_owns_export {
+        return None;
+    }
+    crate::inverter::export_clash::export_set_up_imminent(snapshot, minute_of_day)
+}
+
 /// The other controller's slot HEM's enabled schedule stands back from
 /// (issue #501): before HEM's own window, with HEM's own export not armed
 /// ([`hem_export_may_be_armed`]), the inverter reads set up for an export
@@ -2711,13 +2733,14 @@ pub fn stands_back_for_other_export(
 ) -> Option<ScheduleSlot> {
     let schedule_live =
         config.schedule_enabled && config.slots.iter().any(ScheduleSlot::is_configured);
-    if !schedule_live
-        || hem_export_may_be_armed(state, &config.slots, minute_of_day)
-        || is_in_export_window(&config.slots, minute_of_day)
-    {
+    if !schedule_live || is_in_export_window(&config.slots, minute_of_day) {
         return None;
     }
-    crate::inverter::export_clash::export_set_up_imminent(snapshot, minute_of_day)
+    other_controller_export(
+        snapshot,
+        minute_of_day,
+        hem_export_may_be_armed(state, &config.slots, minute_of_day),
+    )
 }
 
 /// Whether this read meets an outside-window repair condition of
@@ -8904,6 +8927,34 @@ mod tests {
         let mut state = error(TIMED_EXPORT_ERROR_RETRY_POLLS - 1);
         let decision = decide_at(&axle, &mut state, 14 * 60 + 15);
         assert!(!decision.writes.is_empty(), "{decision:?}");
+    }
+
+    #[test]
+    fn another_controllers_export_is_the_armed_slot_running_or_imminent() {
+        let axle = axle_armed_snapshot("2026-11-27 14:50:42");
+        let times = |slot: Option<ScheduleSlot>| {
+            slot.map(|s| (s.start_hour, s.start_minute, s.end_hour, s.end_minute))
+        };
+        assert_eq!(
+            times(other_controller_export(&axle, 14 * 60 + 50, false)),
+            Some((15, 0, 16, 0))
+        );
+        assert!(
+            other_controller_export(&axle, 14 * 60 + 50, true).is_none(),
+            "HEM's own arm is never the other controller's"
+        );
+        assert!(
+            other_controller_export(&axle, 14 * 60 + 20, false).is_none(),
+            "further ahead than the lead"
+        );
+        let eco = InverterSnapshot {
+            battery_power_mode: 1,
+            ..axle.clone()
+        };
+        assert!(other_controller_export(&eco, 14 * 60 + 50, false).is_none());
+        let mut slotless = axle;
+        slotless.discharge_slots[0] = ScheduleSlot::default();
+        assert!(other_controller_export(&slotless, 14 * 60 + 50, false).is_none());
     }
 
     #[test]

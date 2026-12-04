@@ -18,7 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::inverter::encoder::RegisterWrite;
-use crate::inverter::model::DeviceType;
+use crate::inverter::model::{DeviceType, InverterSnapshot, ScheduleSlot};
 use crate::inverter::poll::AppState;
 use crate::inverter::state_machines::{
     clear_cosy_slot_registers, cosy_slot_register_writes, execute_register_writes,
@@ -44,6 +44,20 @@ pub(crate) struct CosyInputs<'a> {
     pub last_preloaded: Option<usize>,
     /// Timed Export owns the discharge-control registers this cycle.
     pub timed_export_owns_discharge: bool,
+    /// Another controller's export the inverter is set up for, when HEM's own
+    /// export is not what did it (issue #501). Exiting the slot must then
+    /// leave the discharge controls alone.
+    pub other_export: Option<ScheduleSlot>,
+    /// Charge slot 1 as read this poll, when that read can be Cosy's own
+    /// preload. `None` skips the read-back check: another HEM feature (an Auto
+    /// Winter burst, a smart-charge top-up, the Planner's live plan) owns slot
+    /// 1 this poll, or the snapshot can't say.
+    pub current_charge_slot: Option<ScheduleSlot>,
+    /// A previous poll already logged this preload reading back wrong. The
+    /// rewrite still goes out (it is the only way to recover a lost write or a
+    /// dongle serving a stale frame); only the log drops to debug, so a broken
+    /// path doesn't fill the log one line per poll.
+    pub preload_mismatch_logged: bool,
     pub device_type: DeviceType,
 }
 
@@ -75,6 +89,67 @@ fn describe(slot: &CosySlot) -> String {
         "{}:{:02}-{}:{:02}",
         slot.start_hour, slot.start_minute, slot.end_hour, slot.end_minute
     )
+}
+
+/// `13:00-16:00`, as the read-back of charge slot 1 holds it.
+fn describe_schedule(slot: &ScheduleSlot) -> String {
+    format!(
+        "{:02}:{:02}-{:02}:{:02}",
+        slot.start_hour, slot.start_minute, slot.end_hour, slot.end_minute
+    )
+}
+
+/// Whether the charge slot 1 read-back still holds the times Cosy preloaded.
+/// A preload writes only the times and leaves charging off, so the enable flag
+/// and target SOC are not Cosy's to compare.
+fn times_match(read: &ScheduleSlot, expected: &CosySlot) -> bool {
+    read.start_hour == expected.start_hour
+        && read.start_minute == expected.start_minute
+        && read.end_hour == expected.end_hour
+        && read.end_minute == expected.end_minute
+}
+
+/// What the poll loop hands Cosy about slot 1 this poll (issue #501): another
+/// controller's export the slot-end exit must leave alone, and the charge
+/// slot 1 read the preload check may trust. `hem_owns_export` is
+/// [`crate::inverter::state_machines::hem_export_may_be_armed`];
+/// `slot_one_owned_elsewhere` is an Auto Winter burst, a smart-charge top-up
+/// or the Planner's live plan (whose slot still reads back as its own writes).
+/// Pure, so the poll's wiring is tested without a read loop.
+pub(crate) fn cosy_slot_one_inputs(
+    snapshot: &InverterSnapshot,
+    minute_of_day: u16,
+    hem_owns_export: bool,
+    slot_one_owned_elsewhere: bool,
+) -> (Option<ScheduleSlot>, Option<ScheduleSlot>) {
+    let other_export = crate::inverter::state_machines::other_controller_export(
+        snapshot,
+        minute_of_day,
+        hem_owns_export,
+    );
+    let read_back = if slot_one_owned_elsewhere {
+        None
+    } else {
+        snapshot.charge_slots.first().cloned()
+    };
+    (other_export, read_back)
+}
+
+/// Whether slot 1 reads as Cosy's preload being gone rather than as a window
+/// someone wrote deliberately (issue #501). Cosy only ever puts one of its own
+/// configured windows in slot 1, so a cleared slot or one of those windows is
+/// a lost or portal-restored preload. A different window was written by
+/// something else (the GivEnergy app's own schedule, a slot saved by hand) and
+/// is left alone rather than rewritten one poll later; HEM's own automatic
+/// writers are excluded by the caller. Cosy writes its own slot at the next
+/// boundary anyway.
+fn preload_is_gone(read: &ScheduleSlot, slots: &[CosySlot]) -> bool {
+    if !read.is_configured() {
+        return true;
+    }
+    slots
+        .iter()
+        .any(|slot| slot.enabled && times_match(read, slot))
 }
 
 /// The slot containing `now_minutes`. With Cosy disabled this is always `None`,
@@ -133,7 +208,27 @@ pub(crate) fn plan_cosy_step(i: &CosyInputs<'_>) -> CosyStep {
 }
 
 fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
-    tracing::info!("Cosy: exiting slot, restoring Eco mode");
+    // Another controller's export is still armed (issue #501): disabling the
+    // charge side is harmless, but restoring Eco would cut its window short.
+    // HEM's own armed export is already covered by
+    // `timed_export_owns_discharge`, so the two never overlap.
+    let other_export = i
+        .other_export
+        .as_ref()
+        .filter(|_| !i.timed_export_owns_discharge);
+    let defer_discharge = i.timed_export_owns_discharge || other_export.is_some();
+    if let Some(other) = other_export {
+        tracing::info!(
+            "Cosy: exiting slot, charging off — leaving the discharge controls alone for the export set up {}",
+            describe_schedule(other)
+        );
+    } else if i.timed_export_owns_discharge {
+        tracing::info!(
+            "Cosy: exiting slot, charging off — Timed Export owns the discharge controls"
+        );
+    } else {
+        tracing::info!("Cosy: exiting slot, restoring Eco mode");
+    }
     // First, disable charge and the charge target.
     let mut writes = vec![
         RegisterWrite {
@@ -146,9 +241,9 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
         },
     ];
     // Three-phase models also clear their force flags, except the discharge
-    // flag, which belongs to the higher-priority Timed Export machine while it
-    // owns the current window (issue #289: scheduled Timed Export outranks
-    // Timed Charge).
+    // flag, which belongs to Timed Export while it owns the current window
+    // (issue #289: scheduled Timed Export outranks Timed Charge) or to
+    // another controller's export that is set up (issue #501).
     if i.device_type.uses_three_phase_schedule_slots() {
         writes.push(RegisterWrite {
             address: HR_3PH_FORCE_CHARGE_ENABLE,
@@ -158,7 +253,7 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
             address: HR_3PH_AC_CHARGE_ENABLE,
             value: 0,
         });
-        if !i.timed_export_owns_discharge {
+        if !defer_discharge {
             writes.push(RegisterWrite {
                 address: HR_3PH_FORCE_DISCHARGE_ENABLE,
                 value: 0,
@@ -166,9 +261,9 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
         }
     }
     // Restore Eco and clear enable_discharge to match CosyExit, but only when
-    // Timed Export does not own the discharge-control registers this cycle. A
+    // nothing else owns the discharge-control registers this cycle. A
     // lower-priority automation must not cancel an active export window.
-    if !i.timed_export_owns_discharge {
+    if !defer_discharge {
         writes.push(RegisterWrite {
             address: HR_BATTERY_POWER_MODE,
             value: 1,
@@ -178,7 +273,7 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
             value: 0,
         });
     } else {
-        tracing::debug!("Cosy: deferring Eco restore — Timed Export owns the current window");
+        tracing::debug!("Cosy: deferring Eco restore — the discharge controls belong to an export");
     }
 
     // Then preload the next slot (charge disabled so the inverter doesn't act on
@@ -221,6 +316,37 @@ fn plan_idle_preload(i: &CosyInputs<'_>) -> CosyStep {
     let next = find_next_cosy_slot(i.now_minutes, i.slots);
     let next_idx = next.map(|(idx, _, _)| idx);
     if next_idx == i.last_preloaded {
+        // The inverter may have lost the preloaded slot (a dongle write that
+        // never landed, a reset) or the portal may have put back the slot that
+        // was there before (issue #501). Only a cleared slot or one of Cosy's
+        // own windows counts as that: a different window was written
+        // deliberately and is left alone. Rewriting the desired preload is
+        // harmless, so one read is enough here. `current_charge_slot` is None
+        // when another HEM feature owns slot 1 this poll (an Auto Winter
+        // burst, a smart-charge top-up, the Planner's live plan).
+        if let (Some((idx, slot, _)), Some(read)) = (next, &i.current_charge_slot) {
+            if !times_match(read, slot) && preload_is_gone(read, i.slots) {
+                if i.preload_mismatch_logged {
+                    tracing::debug!(
+                        "Cosy: preloaded slot {} ({}) still reads back as {} — rewriting it",
+                        idx,
+                        describe(slot),
+                        describe_schedule(read)
+                    );
+                } else {
+                    tracing::warn!(
+                        "Cosy: preloaded slot {} ({}) reads back as {} — rewriting it",
+                        idx,
+                        describe(slot),
+                        describe_schedule(read)
+                    );
+                }
+                return CosyStep::Preload {
+                    slot_index: idx,
+                    writes: cosy_slot_register_writes(slot, i.device_type, false),
+                };
+            }
+        }
         return CosyStep::Idle;
     }
     match next {
@@ -582,6 +708,9 @@ mod tests {
         active: bool,
         preloaded: Option<usize>,
         te_owns: bool,
+        other_export: Option<ScheduleSlot>,
+        read_slot: Option<ScheduleSlot>,
+        mismatch_logged: bool,
         device: DeviceType,
     }
 
@@ -594,6 +723,9 @@ mod tests {
                 active: false,
                 preloaded: None,
                 te_owns: false,
+                other_export: None,
+                read_slot: None,
+                mismatch_logged: false,
                 device: DeviceType::Gen2Hybrid,
             }
         }
@@ -605,8 +737,22 @@ mod tests {
                 cosy_active: self.active,
                 last_preloaded: self.preloaded,
                 timed_export_owns_discharge: self.te_owns,
+                other_export: self.other_export.clone(),
+                current_charge_slot: self.read_slot.clone(),
+                preload_mismatch_logged: self.mismatch_logged,
                 device_type: self.device,
             })
+        }
+    }
+
+    fn schedule_slot(sh: u8, sm: u8, eh: u8, em: u8) -> ScheduleSlot {
+        ScheduleSlot {
+            enabled: true,
+            start_hour: sh,
+            start_minute: sm,
+            end_hour: eh,
+            end_minute: em,
+            target_soc: 4,
         }
     }
 
@@ -778,6 +924,119 @@ mod tests {
     }
 
     #[test]
+    fn exit_leaves_the_discharge_controls_alone_for_another_controller_s_export() {
+        // Issue #501: Axle's 15:00-16:00 export is still armed when the Cosy
+        // slot ends. Restoring Eco cut it short; charging must still switch
+        // off and the next slot still be preloaded.
+        let mut s = Scenario::new(at(16, 0));
+        s.active = true;
+        s.other_export = Some(schedule_slot(15, 0, 16, 0));
+        let (writes, next) = exit_of(&s);
+        assert!(writes.contains(&(96, 0)), "charging off: {writes:?}");
+        assert!(writes.contains(&(20, 0)), "charge target off: {writes:?}");
+        assert!(
+            !writes.contains(&(27, 1)) && !writes.contains(&(59, 0)),
+            "must not cancel another controller's export: {writes:?}"
+        );
+        assert!(
+            writes.contains(&(94, 2200)) && writes.contains(&(95, 0)),
+            "the next slot is still preloaded: {writes:?}"
+        );
+        assert_eq!(next, Some(2));
+    }
+
+    #[test]
+    fn three_phase_exit_leaves_the_force_discharge_flag_for_another_controller() {
+        let mut s = Scenario::new(at(16, 0));
+        s.active = true;
+        s.device = DeviceType::ThreePhase;
+        s.other_export = Some(schedule_slot(15, 0, 16, 0));
+        let (writes, _) = exit_of(&s);
+        assert!(
+            writes.contains(&(1123, 0)) && writes.contains(&(1112, 0)),
+            "the charge side still switches off: {writes:?}"
+        );
+        assert!(
+            !writes.contains(&(1122, 0)) && !writes.contains(&(27, 1)),
+            "{writes:?}"
+        );
+        assert!(writes.contains(&(1113, 2200)), "{writes:?}");
+    }
+
+    #[test]
+    fn hem_s_own_armed_export_never_counts_as_another_controller_s() {
+        // If Timed Export is what armed the inverter, the Cosy exit defers to
+        // it as before, never treating its own export as the other one.
+        let mut s = Scenario::new(at(16, 0));
+        s.active = true;
+        s.te_owns = true;
+        s.other_export = Some(schedule_slot(15, 0, 16, 0));
+        let (writes, _) = exit_of(&s);
+        assert!(!writes.contains(&(27, 1)) && !writes.contains(&(59, 0)));
+        assert!(writes.contains(&(96, 0)));
+    }
+
+    #[test]
+    fn the_incident_shape_defers_with_the_real_export_predicate() {
+        // 3 December 2026: the 13:00-15:59 Cosy slot just ended while Axle's
+        // 15:00-16:00 rescue export was still running. The real predicate sees
+        // it at minute 959, and the exit leaves the discharge controls alone.
+        let mut snapshot = crate::inverter::model::InverterSnapshot {
+            battery_power_mode: 0,
+            enable_discharge: true,
+            ..Default::default()
+        };
+        snapshot.discharge_slots[0] = schedule_slot(15, 0, 16, 0);
+        snapshot.charge_slots[0] = schedule_slot(13, 0, 15, 59);
+        let other =
+            crate::inverter::state_machines::other_controller_export(&snapshot, at(15, 59), false);
+        assert!(other.is_some(), "the running export is seen at 15:59");
+
+        let mut s = Scenario::new(at(15, 59));
+        s.slots = vec![slot(13, 0, 15, 59, true), slot(22, 0, 0, 0, true)];
+        s.active = true;
+        s.other_export = other;
+        let (writes, next) = exit_of(&s);
+        assert!(writes.contains(&(96, 0)), "charging off: {writes:?}");
+        assert!(
+            !writes.contains(&(27, 1)) && !writes.contains(&(59, 0)),
+            "must not cancel Axle's export: {writes:?}"
+        );
+        assert!(
+            writes.contains(&(94, 2200)) && writes.contains(&(95, 0)),
+            "the next slot is still preloaded: {writes:?}"
+        );
+        assert_eq!(next, Some(1));
+    }
+
+    #[test]
+    fn the_poll_hands_cosy_a_foreign_export_and_only_its_own_slot_one_read() {
+        let mut snapshot = crate::inverter::model::InverterSnapshot {
+            battery_power_mode: 0,
+            enable_discharge: true,
+            ..Default::default()
+        };
+        snapshot.discharge_slots[0] = schedule_slot(15, 0, 16, 0);
+        snapshot.charge_slots[0] = schedule_slot(13, 0, 15, 59);
+        let times = |slot: Option<ScheduleSlot>| {
+            slot.map(|s| (s.start_hour, s.start_minute, s.end_hour, s.end_minute))
+        };
+        // Another controller's export reaches the exit, and Cosy's own slot 1
+        // read is trusted for the preload check.
+        let (other, read) = cosy_slot_one_inputs(&snapshot, at(15, 59), false, false);
+        assert_eq!(times(other), Some((15, 0, 16, 0)));
+        assert_eq!(times(read), Some((13, 0, 15, 59)));
+        // HEM's own arm is never the other controller's.
+        let (other, read) = cosy_slot_one_inputs(&snapshot, at(15, 59), true, false);
+        assert!(other.is_none());
+        assert_eq!(times(read), Some((13, 0, 15, 59)));
+        // Another HEM feature owning slot 1 (an Auto Winter burst, a top-up,
+        // the Planner's live plan) skips the read-back.
+        let (_, read) = cosy_slot_one_inputs(&snapshot, at(15, 59), false, true);
+        assert!(read.is_none());
+    }
+
+    #[test]
     fn exit_with_no_upcoming_slot_clears_the_charge_slot_registers() {
         let mut s = Scenario::new(at(8, 0));
         s.active = true;
@@ -872,6 +1131,96 @@ mod tests {
         };
         let writes = regs(&writes);
         assert!(writes.contains(&(94, 0)) && writes.contains(&(95, 0)));
+    }
+
+    // ---- read-back of the preloaded slot ------------------------------------
+
+    #[test]
+    fn a_preload_that_reads_back_as_a_cosy_window_is_written_again() {
+        // The portal puts back the window that was in slot 1 before Cosy
+        // preloaded the next one (issue #501): Cosy's own slot, so it is a
+        // lost preload.
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        s.read_slot = Some(schedule_slot(4, 0, 7, 0));
+        let step = s.plan();
+        let CosyStep::Preload { slot_index, writes } = step else {
+            panic!("expected Preload, got {step:?}");
+        };
+        assert_eq!(slot_index, 1);
+        let writes = regs(&writes);
+        assert!(
+            writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn a_preload_replaced_by_another_features_window_is_left_alone() {
+        // The Planner writes charge slot 1 for the cheap window and arms Timed
+        // Charge; rewriting Cosy's next slot over it would undo that write one
+        // poll later. A window that is none of Cosy's own is theirs.
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        s.read_slot = Some(schedule_slot(0, 30, 5, 30));
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
+    #[test]
+    fn a_cleared_preload_is_written_again() {
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        s.read_slot = Some(ScheduleSlot::default());
+        assert!(matches!(s.plan(), CosyStep::Preload { slot_index: 1, .. }));
+    }
+
+    #[test]
+    fn a_preload_that_reads_back_correctly_does_nothing() {
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
+    #[test]
+    fn the_read_back_compares_only_the_times_cosy_wrote() {
+        // A preload writes the slot times and leaves charge off, so the
+        // read-back's enable flag and target SOC are not Cosy's to check.
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        let mut read = schedule_slot(13, 0, 16, 0);
+        read.enabled = false;
+        read.target_soc = 4;
+        s.read_slot = Some(read);
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
+    #[test]
+    fn the_read_back_is_not_checked_while_a_slot_is_running() {
+        let mut s = Scenario::new(at(14, 0));
+        s.active = true;
+        s.read_slot = Some(ScheduleSlot::default());
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
+    #[test]
+    fn the_read_back_is_not_checked_with_cosy_off() {
+        let mut s = Scenario::new(at(8, 0));
+        s.enabled = false;
+        s.preloaded = Some(1);
+        s.read_slot = Some(ScheduleSlot::default());
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
+    #[test]
+    fn an_untrusted_read_back_skips_the_check() {
+        // Another HEM feature (an Auto Winter burst, a smart-charge top-up)
+        // is using slot 1 this poll: a different window is theirs, not a
+        // lost Cosy preload.
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = Some(1);
+        s.read_slot = None;
+        assert!(matches!(s.plan(), CosyStep::Idle));
     }
 
     // ---- run_cosy_step ------------------------------------------------------------
@@ -1055,6 +1404,28 @@ mod tests {
             failed.writer.fail_at = Some(0);
             failed.run(Scenario::new(at(8, 0)).plan()).await;
             assert_eq!(failed.preloaded, None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_preload_that_did_not_stick_is_written_again_on_the_next_poll() {
+        with_isolated_config_dir_async(|| async {
+            let mut rig = Rig::new();
+            rig.run(Scenario::new(at(8, 0)).plan()).await;
+            assert_eq!(rig.preloaded, Some(1));
+            assert_eq!(rig.writer.sent, [(94, 1300), (95, 1600)]);
+
+            // The next poll reads a slot 1 that isn't the one just written.
+            let mut s = Scenario::new(at(8, 1));
+            s.preloaded = rig.preloaded;
+            s.read_slot = Some(ScheduleSlot::default());
+            rig.run(s.plan()).await;
+            assert_eq!(
+                rig.writer.sent,
+                [(94, 1300), (95, 1600), (94, 1300), (95, 1600)],
+                "the preload is rewritten, not forgotten"
+            );
         })
         .await;
     }
