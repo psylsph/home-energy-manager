@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.30.0] - 2026-12-05
+
 ### Added
 
 - **The house-use prediction can now follow the weather.** With Temperature Correction on in the Forecast page's Plan Settings, HEM learns how much each hour's use rises as the outdoor temperature falls, then adjusts the coming days when the forecast is colder or milder than the last few weeks. It needs a week of paired usage and weather history, and shows the fitted figure so you can see what it learned. Off by default. (#528)
