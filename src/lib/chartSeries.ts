@@ -1,10 +1,26 @@
 import type { TimePoint } from './types';
+import { FLOW_COLORS } from './energyFlow';
 
 /**
  * Battery SOC on every chart: History, the Battery page and Power. A light
  * violet, since the old indigo was hard to read on the dark theme (issue #476).
  */
 export const SOC_COLOR = '#A78BFA';
+
+/**
+ * Home / load on every chart (History and Power). The same blue as the Status
+ * node and the Power nav accent, so home reads the same wherever it appears.
+ * It replaces the old teal, which was too close to the green battery line on
+ * the Power chart (issue #527).
+ */
+export const HOME_COLOR = FLOW_COLORS.home;
+
+/**
+ * Car charging on every chart (History and Power). A pink, deliberately clear
+ * of the home blue, the SOC violet and the battery green — the old purple sat
+ * barely a just-noticeable step from the home blue (issue #527 review).
+ */
+export const CAR_COLOR = '#EC4899';
 
 export function getSeriesOpacity(muted: boolean): number {
   return muted ? 0.22 : 1;

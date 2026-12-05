@@ -46,6 +46,7 @@ globalThis.ResizeObserver = class {
 };
 
 import PowerPage from '../../src/pages/PowerPage';
+import { HOME_COLOR } from '../../src/lib/chartSeries';
 import { useInverterStore } from '../../src/store/useInverterStore';
 import type { InverterSnapshot } from '../../src/lib/types';
 
@@ -83,6 +84,13 @@ function makeSnapshot(overrides: Partial<InverterSnapshot> = {}): InverterSnapsh
     ac_eps_enabled: false, ac_export_priority: 0,
     ...overrides,
   };
+}
+
+/** The `rgb(...)` form jsdom reports for an inline hex background. */
+function cssRgb(hex: string): string {
+  const value = hex.replace('#', '');
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(value.slice(i, i + 2), 16));
+  return `rgb(${r}, ${g}, ${b})`;
 }
 
 async function clickRange(label: string) {
@@ -346,6 +354,26 @@ describe('<PowerPage/> — stats, ranges, navigation, states', () => {
       await screen.findByText('Live and historical power direction');
       const root = screen.getByTestId('power-page').className.split(/\s+/);
       expect(root).toEqual(expect.arrayContaining(['max-w-5xl', 'lg:max-w-6xl', 'xl:max-w-7xl']));
+    });
+  });
+
+  // Issue #527: Home used to be teal (#14B8A6), almost the same lightness and
+  // hue as Battery's green (#22C55E), so the two lines blurred together where
+  // they ran close. Home now uses the app's home blue (FLOW_COLORS.home), the
+  // same colour as the Status node and the Power nav accent.
+  describe('series colours (#527)', () => {
+    function swatchBackground(label: string): string {
+      const button = screen.getByRole('button', { name: label });
+      const swatch = button.querySelector('span');
+      return swatch instanceof HTMLElement ? swatch.style.backgroundColor : '';
+    }
+
+    it('uses the shared home blue for Load / Home, clear of the green Battery line', () => {
+      render(<PowerPage />);
+
+      const home = swatchBackground('Load / Home');
+      expect(home).toBe(cssRgb(HOME_COLOR));
+      expect(home).not.toBe(swatchBackground('Battery'));
     });
   });
 

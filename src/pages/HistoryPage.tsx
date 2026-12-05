@@ -28,10 +28,12 @@ import {
   supportsHistoryDate,
 } from '../lib/historyRangeConfig';
 import {
+  CAR_COLOR,
   computeSeriesAverage,
   formatHistoryValue,
   getSeriesOpacity,
   hasMeaningfulAverage,
+  HOME_COLOR,
   removeSpikes,
   SOC_COLOR,
 } from '../lib/chartSeries';
@@ -225,8 +227,8 @@ function getCharts(tab: MetricTab, hasStandingCharge: boolean, carEnabled = fals
             description: 'Car charging is estimated from your load.',
             help: 'The car is estimated from the home power above your car charging threshold for twenty minutes or more, as a block of charger current times grid voltage, and taken out of Home. A polled GivEnergy charger\'s measured power is used instead. Changing the threshold or charger current in Settings re-works the past history too.',
             fields: [
-              { field: '_home_excl_car_power', color: '#14B8A6', label: 'Home (Excl. Car)' },
-              { field: '_car_power', color: '#A78BFA', label: 'Car Charging' },
+              { field: '_home_excl_car_power', color: HOME_COLOR, label: 'Home (Excl. Car)' },
+              { field: '_car_power', color: CAR_COLOR, label: 'Car Charging' },
             ],
           },
           {
@@ -234,8 +236,8 @@ function getCharts(tab: MetricTab, hasStandingCharge: boolean, carEnabled = fals
             title: 'Load Energy (kWh)',
             unit: 'kWh',
             fields: [
-              { field: '_home_excl_car_energy_today', color: '#14B8A6', label: 'Home (Excl. Car)' },
-              { field: '_car_energy_today', color: '#A78BFA', label: 'Car Charging' },
+              { field: '_home_excl_car_energy_today', color: HOME_COLOR, label: 'Home (Excl. Car)' },
+              { field: '_car_energy_today', color: CAR_COLOR, label: 'Car Charging' },
             ],
           },
         ];
@@ -245,13 +247,13 @@ function getCharts(tab: MetricTab, hasStandingCharge: boolean, carEnabled = fals
           key: 'home-power',
           title: 'Load Power (W)',
           unit: 'W',
-          fields: [{ field: 'home_power', color: '#14B8A6' }],
+          fields: [{ field: 'home_power', color: HOME_COLOR }],
         },
         {
           key: 'home-energy',
           title: 'Load Energy (kWh)',
           unit: 'kWh',
-          fields: [{ field: 'home_energy_today_kwh', color: '#14B8A6' }],
+          fields: [{ field: 'home_energy_today_kwh', color: HOME_COLOR }],
         },
       ];
     case 'temperature':
@@ -312,7 +314,7 @@ function getCharts(tab: MetricTab, hasStandingCharge: boolean, carEnabled = fals
       }
       // The car's share of the import cost (issue #454), its own running total.
       if (carEnabled) {
-        fields.push({ field: '_car_cost', color: '#A78BFA', label: 'Car Charging Cost' });
+        fields.push({ field: '_car_cost', color: CAR_COLOR, label: 'Car Charging Cost' });
       }
       fields.push({ field: '_export_income', color: '#22C55E', label: 'Export Income' });
       return [
@@ -357,7 +359,7 @@ function getPeriodTotalItems(tab: MetricTab, summary: HistorySummary): PeriodTot
   const carItems: PeriodTotalItem[] =
     summary.car_kwh == null
       ? []
-      : [{ label: 'Car Charging', value: formatEnergy(summary.car_kwh), color: '#A78BFA' }];
+      : [{ label: 'Car Charging', value: formatEnergy(summary.car_kwh), color: CAR_COLOR }];
   switch (tab) {
     case 'battery':
       return [
@@ -375,7 +377,7 @@ function getPeriodTotalItems(tab: MetricTab, summary: HistorySummary): PeriodTot
       ];
     case 'home':
       return [
-        { label: 'Consumed', value: formatEnergy(summary.home_consumed_kwh), color: '#14B8A6' },
+        { label: 'Consumed', value: formatEnergy(summary.home_consumed_kwh), color: HOME_COLOR },
         ...carItems,
       ];
     case 'cost':
@@ -392,7 +394,7 @@ function getPeriodTotalItems(tab: MetricTab, summary: HistorySummary): PeriodTot
           : [{
               label: 'Car Charging',
               value: formatGbp(summary.car_cost_gbp),
-              color: '#A78BFA',
+              color: CAR_COLOR,
               help: 'What the car\'s charging cost, included in Import Cost rather than added to it. Only the part of the car\'s energy that came from the grid is priced, at the import rate when it was drawn; energy from solar or the battery is free.',
             }]),
       ];

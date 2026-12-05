@@ -48,6 +48,7 @@ globalThis.ResizeObserver = class {
 };
 
 import PowerPage from '../../src/pages/PowerPage';
+import { CAR_COLOR, HOME_COLOR } from '../../src/lib/chartSeries';
 import { useInverterStore } from '../../src/store/useInverterStore';
 import type { InverterSnapshot } from '../../src/lib/types';
 
@@ -88,6 +89,13 @@ const snap = (overrides: Partial<InverterSnapshot> = {}) =>
 const settleReport = () => act(async () => { await new Promise((r) => setTimeout(r, 30)); });
 const stats = () => screen.getByTestId('power-stats');
 const tile = (label: string) => within(stats()).getByText(label, { selector: 'span' }).closest('div')!.parentElement!;
+
+/** The `rgb(...)` form jsdom reports for an inline hex background. */
+function cssRgb(hex: string): string {
+  const value = hex.replace('#', '');
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(value.slice(i, i + 2), 16));
+  return `rgb(${r}, ${g}, ${b})`;
+}
 
 describe('<PowerPage/> — car charging split (issue #454)', () => {
   beforeEach(() => {
@@ -198,6 +206,19 @@ describe('<PowerPage/> — car charging split (issue #454)', () => {
       expect(await screen.findByRole('button', { name: /Car Charging/ })).toBeTruthy();
       expect(screen.getByRole('button', { name: /Home \(Excl\. Car\)/ })).toBeTruthy();
       expect(screen.queryByRole('button', { name: /Load \/ Home/ })).toBeNull();
+    });
+
+    it('uses the shared Home and Car colours so History and Power agree (#527)', async () => {
+      fetchHistoryMock.mockResolvedValue(historyWithCar());
+      render(<PowerPage />);
+      const home = await screen.findByRole('button', { name: /Home \(Excl\. Car\)/ });
+      const car = screen.getByRole('button', { name: 'Car Charging' });
+      const homeSwatch = home.querySelector('span') as HTMLElement;
+      const carSwatch = car.querySelector('span') as HTMLElement;
+
+      expect(homeSwatch.style.backgroundColor).toBe(cssRgb(HOME_COLOR));
+      expect(carSwatch.style.backgroundColor).toBe(cssRgb(CAR_COLOR));
+      expect(homeSwatch.style.backgroundColor).not.toBe(carSwatch.style.backgroundColor);
     });
 
     it('does not mistake a one-minute car charge for a spike', async () => {

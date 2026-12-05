@@ -69,6 +69,7 @@ globalThis.ResizeObserver = class {
 };
 
 import PowerPage from '../../src/pages/PowerPage';
+import { HOME_COLOR } from '../../src/lib/chartSeries';
 import { useInverterStore } from '../../src/store/useInverterStore';
 import type { InverterSnapshot } from '../../src/lib/types';
 
@@ -209,6 +210,37 @@ describe('<PowerPage/> — spike removal, cost overlay, PDF export', () => {
       await waitFor(() => {
         expect(screen.getByText(/opened in a new window/)).toBeDefined();
       });
+    });
+
+    // Issue #527: the exported report must keep Home the same blue as the
+    // in-app chart, not the teal that blurred into Battery's green.
+    it('draws Home in the app blue throughout the exported report', async () => {
+      fetchHistoryMock.mockResolvedValue(seriesWithSpike());
+      const written: string[] = [];
+      const mockWindow = {
+        document: {
+          open: vi.fn(),
+          write: vi.fn((html: string) => written.push(html)),
+          close: vi.fn(),
+        },
+        focus: vi.fn(),
+      };
+      vi.spyOn(window, 'open').mockReturnValue(mockWindow as never);
+
+      render(<PowerPage />);
+      await waitFor(() => {
+        expect(screen.getByRole('button', { name: 'CSV' }).hasAttribute('disabled')).toBe(false);
+      });
+      fireEvent.click(screen.getByRole('button', { name: /Consumption Report/i }));
+      await waitFor(() => {
+        expect(written.length).toBeGreaterThan(0);
+      });
+
+      const html = written.join('');
+      // Combined chart line plus the "Solar Generation vs Home Load" bar fill.
+      // The donut's "Used Locally" slice keeps a separate colour by design.
+      expect(html).toContain(`stroke="${HOME_COLOR}"`);
+      expect(html).toContain(`fill="${HOME_COLOR}"`);
     });
 
     it('downloads the report as a file when window.open returns null (popup blocked)', async () => {

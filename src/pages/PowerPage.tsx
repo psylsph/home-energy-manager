@@ -31,7 +31,7 @@ import {
   trimDomainStartToFirstDataPoint,
 } from '../lib/historyRangeConfig';
 import { formatPower, formatTimestamp } from '../lib/format';
-import { getSeriesOpacity, SOC_COLOR } from '../lib/chartSeries';
+import { getSeriesOpacity, CAR_COLOR, HOME_COLOR, SOC_COLOR } from '../lib/chartSeries';
 import { estimateCarPower } from '../lib/carCharging';
 import HelpTip from '../components/HelpTip';
 import { SeriesLegend } from '../components/SeriesLegend';
@@ -118,13 +118,13 @@ const POWER_SERIES: { key: PowerSeriesKey; label: string; color: string }[] = [
   { key: 'solarPower', label: 'Combined PV', color: '#F59E0B' },
   { key: 'batteryPower', label: 'Battery', color: '#22C55E' },
   { key: 'gridPower', label: 'Grid', color: '#EF4444' },
-  { key: 'homePower', label: 'Load / Home', color: '#14B8A6' },
+  { key: 'homePower', label: 'Load / Home', color: HOME_COLOR },
 ];
 
 const HOME_POWER_SERIES = POWER_SERIES.find((series) => series.key === 'homePower');
 const DIRECTIONAL_POWER_SERIES = POWER_SERIES.filter((series) => series.key !== 'homePower');
 const SOC_SERIES = { key: 'soc', label: 'Battery SOC', color: SOC_COLOR } as const;
-const CAR_POWER_SERIES = { key: 'carPower', label: 'Car Charging', color: '#C084FC' } as const;
+const CAR_POWER_SERIES = { key: 'carPower', label: 'Car Charging', color: CAR_COLOR } as const;
 const HOUSE_POWER_LABEL = 'Home (Excl. Car)';
 const POWER_CHART_SERIES: SeriesLegendItem<PowerChartKey>[] = [
   ...POWER_SERIES,
@@ -137,6 +137,11 @@ const CAR_POWER_CHART_SERIES: SeriesLegendItem<PowerChartKey>[] = [
   CAR_POWER_SERIES,
   { ...SOC_SERIES, marker: 'line' },
 ];
+
+// The solar-destination donut's "Used Locally" slice. Deliberately not
+// HOME_COLOR: next to the violet "Charged Battery" slice the home blue is only
+// a dE2000 ≈ 14 step away, so this slice keeps its own teal (issue #527 review).
+const SOLAR_LOCAL_COLOR = '#14B8A6';
 
 const SPIKE_THRESHOLD_W = 4000;
 
@@ -542,7 +547,7 @@ function renderCombinedPowerChart(rows: PowerRow[]): string {
     { key: 'solarPower' as const, label: 'Solar', color: '#F59E0B', dash: '' },
     { key: 'batteryPower' as const, label: 'Battery', color: '#22C55E', dash: '' },
     { key: 'gridPower' as const, label: 'Grid', color: '#EF4444', dash: '' },
-    { key: 'homePower' as const, label: 'Home/Load', color: '#14B8A6', dash: '' },
+    { key: 'homePower' as const, label: 'Home/Load', color: HOME_COLOR, dash: '' },
   ];
   const polylines = series.map((item) => {
     const points = filteredRows
@@ -708,8 +713,8 @@ function exportPowerPDF(report: PowerReport, rows: PowerRow[]): 'opened' | 'down
   ${renderCombinedPowerChart(rows)}
   ${renderBarChart('Solar Generation vs Home Load', report.buckets, [
     { key: 'solarKwh', label: 'Solar', color: '#F59E0B' },
-    { key: 'homeKwh', label: 'Home/Load', color: '#14B8A6' },
-    ...(s.carEnabled ? [{ key: 'carKwh' as const, label: 'Of Which Car', color: '#C084FC' }] : []),
+    { key: 'homeKwh', label: 'Home/Load', color: HOME_COLOR },
+    ...(s.carEnabled ? [{ key: 'carKwh' as const, label: 'Of Which Car', color: CAR_COLOR }] : []),
   ])}
   ${renderBarChart('Grid Import vs Export', report.buckets, [
     { key: 'importKwh', label: 'Import', color: '#EF4444' },
@@ -732,7 +737,7 @@ function exportPowerPDF(report: PowerReport, rows: PowerRow[]): 'opened' | 'down
   </section>
   <section class="charts-2">
     ${renderDonut('Estimated Solar Destination', [
-      { label: 'Used Locally', value: solarToHomeEstimate, color: '#14B8A6' },
+      { label: 'Used Locally', value: solarToHomeEstimate, color: SOLAR_LOCAL_COLOR },
       { label: 'Charged Battery', value: s.batteryChargeKwh, color: '#8B5CF6' },
       { label: 'Exported', value: s.exportKwh, color: '#38BDF8' },
     ])}
@@ -1065,7 +1070,7 @@ export default function PowerPage() {
           <PowerStat
             label="Load / Home"
             value={currentHome}
-            color="#14B8A6"
+            color={HOME_COLOR}
             direction="Load"
             waiting={waitingForLiveData}
           />
@@ -1074,7 +1079,7 @@ export default function PowerPage() {
             <PowerStat
               label="Home"
               value={Math.max(currentHome - currentCar, 0)}
-              color="#14B8A6"
+              color={HOME_COLOR}
               direction="Load"
               waiting={waitingForLiveData}
             />

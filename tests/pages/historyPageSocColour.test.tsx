@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, cleanup, waitFor } from '@testing-library/react';
 
 // Issue #476: the SOC line's indigo was hard to read on the dark background.
-// It now uses the Home tab's Car Charging violet, at the standard 2px width.
+// It now uses the shared SOC violet, at the standard 2px width.
 
 const fetchHistoryMock = vi.fn(async (...args: unknown[]) => {
   const [, fields] = args as [string, string[]];
