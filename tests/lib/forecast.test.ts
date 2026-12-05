@@ -15,6 +15,7 @@ import {
   parseLeadMinutes,
   forecastStatusMessages,
   forwardHourTimestamps,
+  consumptionChartTimestamps,
   insertChargeStartVertices,
   relabelToStateInstants,
   shouldRefetchForecast,
@@ -87,6 +88,23 @@ describe('forecastStatusMessages', () => {
     expect(notAdded).toMatch(/history may already include/i);
     for (const message of [stale, unknown, notAdded]) {
       expect(message).not.toMatch(/_/);
+    }
+  });
+
+  it('explains the temperature correction codes (issue #528)', () => {
+    const [unavailable, noSpread, noResponse, missing] = forecastStatusMessages([
+      'temperature_correction_unavailable',
+      'temperature_correction_no_spread',
+      'temperature_correction_no_response',
+      'temperature_forecast_missing',
+    ]);
+    expect(unavailable).toMatch(/week of paired/i);
+    expect(noSpread).toMatch(/too mild/i);
+    expect(noResponse).toMatch(/does not track outdoor temperature/i);
+    expect(missing).toMatch(/no temperature forecast/i);
+    for (const message of [unavailable, noSpread, noResponse, missing]) {
+      expect(message).not.toMatch(/_/);
+      expect(message.split(/\s+/).length).toBeLessThanOrEqual(16);
     }
   });
 
@@ -171,6 +189,55 @@ describe('toConsumptionChartData', () => {
 
   it('returns an empty series when there are no forward timestamps', () => {
     expect(toConsumptionChartData([{ hour: 6, kwh: 1, p25: 1, p75: 1 }], [], [])).toEqual([]);
+  });
+
+  it('prefers the temperature-corrected forward hour when it is there (issue #528)', () => {
+    const weekday = [{ hour: 6, kwh: 0.4, p25: 0.3, p75: 0.5 }];
+    const weekend = [{ hour: 6, kwh: 1.4, p25: 1.2, p75: 1.6 }];
+    const friday = ts(2024, 5, 14, 6);
+    const saturday = ts(2024, 5, 15, 6);
+    const points = toConsumptionChartData(weekday, weekend, [friday, saturday], [
+      { timestamp: friday, kwh: 1.1, p25: 1.0, p75: 1.2, temperature_c: 2 },
+      // No point for Saturday, so the weekend profile stays the fallback.
+    ]);
+    expect(points[0]).toEqual({
+      timestamp: friday,
+      weekday: 1.1,
+      weekdayP25: 1.0,
+      weekdayP75: 1.2,
+      weekend: null,
+      weekendP25: null,
+      weekendP75: null,
+    });
+    expect(points[1]).toEqual({
+      timestamp: saturday,
+      weekday: null,
+      weekdayP25: null,
+      weekdayP75: null,
+      weekend: 1.4,
+      weekendP25: 1.2,
+      weekendP75: 1.6,
+    });
+  });
+});
+
+describe('consumptionChartTimestamps', () => {
+  it('keeps the corrected hours when the solar chart is hidden (issue #528)', () => {
+    const hours = [
+      { timestamp: 100, kwh: 1, p25: 0.9, p75: 1.1, temperature_c: 2 },
+      { timestamp: 200, kwh: 1, p25: 0.9, p75: 1.1, temperature_c: 2 },
+    ];
+    // The battery chart's instants are an hour later; they must not become
+    // the consumption axis, or every corrected point is missed.
+    expect(consumptionChartTimestamps(hours, [4600, 8200], 3)).toEqual([100, 200]);
+  });
+
+  it('falls back to the shared axis, then to a now-anchored one', () => {
+    expect(consumptionChartTimestamps(undefined, [4600, 8200], 3)).toEqual([4600, 8200]);
+    const generated = consumptionChartTimestamps([], [], 2);
+    expect(generated).toHaveLength(2);
+    expect(generated[1] - generated[0]).toBe(3600);
+    expect(generated[0] % 3600).toBe(0);
   });
 });
 

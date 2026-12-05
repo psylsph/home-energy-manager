@@ -776,6 +776,10 @@ pub(crate) fn default_forecast_min_soc_pct() -> f64 {
     20.0
 }
 
+pub(crate) fn default_forecast_heating_base_temp_c() -> f64 {
+    crate::forecast::temperature::DEFAULT_HEATING_BASE_TEMP_C
+}
+
 pub(crate) fn default_forecast_plan_auto_apply_lead_minutes() -> u16 {
     30
 }
@@ -1612,6 +1616,16 @@ pub struct Settings {
     /// recorded. `None` keeps all load.
     #[serde(default)]
     pub forecast_exclude_load_above_kw: Option<f64>,
+    /// Correct the consumption prediction for the forecast outdoor
+    /// temperature (issue #528): a fitted degree-day term for homes heated
+    /// by electricity. Off by default — a mis-fitted slope is worse than the
+    /// plain climatology.
+    #[serde(default)]
+    pub forecast_temperature_correction: bool,
+    /// Outdoor temperature below which the heating comes on, °C (issue
+    /// #528). Clamped to 5–20 by `POST /api/settings`. Defaults to 15.5.
+    #[serde(default = "default_forecast_heating_base_temp_c")]
+    pub forecast_heating_base_temp_c: f64,
     /// Charger current in amps for the car-charging estimate (issue #454):
     /// a minute above the threshold is the car drawing this many amps at
     /// the grid voltage. Always a number; 6–80.
@@ -2364,6 +2378,8 @@ impl Default for Settings {
             forecast_plan_spread_charge: false,
             forecast_plan_armed_target_pct: None,
             forecast_exclude_load_above_kw: None,
+            forecast_temperature_correction: false,
+            forecast_heating_base_temp_c: default_forecast_heating_base_temp_c(),
             car_charger_current_a: default_car_charger_current_a(),
             check_for_updates: default_check_for_updates(),
             history_backup: HistoryBackupConfig::default(),
@@ -3253,6 +3269,8 @@ mod tests {
             forecast_plan_spread_charge: false,
             forecast_plan_armed_target_pct: None,
             forecast_exclude_load_above_kw: None,
+            forecast_temperature_correction: false,
+            forecast_heating_base_temp_c: default_forecast_heating_base_temp_c(),
             car_charger_current_a: default_car_charger_current_a(),
             weather_config: WeatherConfig {
                 enabled: true,
@@ -4158,6 +4176,8 @@ mod tests {
             forecast_plan_spread_charge: false,
             forecast_plan_armed_target_pct: None,
             forecast_exclude_load_above_kw: None,
+            forecast_temperature_correction: false,
+            forecast_heating_base_temp_c: default_forecast_heating_base_temp_c(),
             car_charger_current_a: default_car_charger_current_a(),
             octopus_api_key: String::new(),
             octopus_account_number: String::new(),

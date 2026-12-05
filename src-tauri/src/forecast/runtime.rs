@@ -616,14 +616,25 @@ pub fn runtime_hours(payload: &ForecastPayload, now: DateTime<Local>) -> Vec<Run
             let local = DateTime::from_timestamp(ts, 0)
                 .map(|dt| dt.with_timezone(&Local))
                 .unwrap_or(now);
-            let weekend = local.weekday().number_from_monday() >= 6;
-            let series = if weekend {
-                &payload.consumption_weekend
-            } else {
-                &payload.consumption_weekday
-            };
-            let consumption =
-                band_for(series, local.hour()).map_or([0.0; 3], |c| [c.p75, c.kwh, c.p25]);
+            // The payload's forward series carries the temperature
+            // correction (issue #528) and is the same one the Planner uses;
+            // fall back to the typical-day profile when it isn't there.
+            let consumption = payload
+                .consumption_hours
+                .iter()
+                .find(|point| point.timestamp == ts)
+                .map_or_else(
+                    || {
+                        let weekend = local.weekday().number_from_monday() >= 6;
+                        let series = if weekend {
+                            &payload.consumption_weekend
+                        } else {
+                            &payload.consumption_weekday
+                        };
+                        band_for(series, local.hour()).map_or([0.0; 3], |c| [c.p75, c.kwh, c.p25])
+                    },
+                    |point| [point.p75, point.kwh, point.p25],
+                );
             let solar = payload
                 .solar
                 .iter()
@@ -1490,5 +1501,66 @@ mod tests {
             json,
             serde_json::json!({ "outcome": "recharges_first", "at": 5, "by": "charge", "risk": 3, "confidence": "low" })
         );
+    }
+
+    fn payload_with(
+        consumption_hours: Vec<crate::forecast::ForecastConsumptionPoint>,
+    ) -> ForecastPayload {
+        ForecastPayload {
+            generated_at: T0,
+            forecast_fetched_at: None,
+            forecast_age_seconds: None,
+            status: Vec::new(),
+            performance_ratio: None,
+            performance_ratio_days: None,
+            solar: Vec::new(),
+            solar_today_remaining_kwh: 0.0,
+            solar_tomorrow_kwh: 0.0,
+            consumption_weekday: Vec::new(),
+            consumption_weekend: Vec::new(),
+            consumption_days_observed: 7,
+            consumption_sufficient: true,
+            consumption_hours,
+            temperature_fit: None,
+            consumption_tomorrow_kwh: 0.0,
+            consumption_excluded_ev_kwh: 0.0,
+            consumption_excluded_above_kwh: 0.0,
+            consumption_excluded_dispatch_kwh: 0.0,
+            battery: None,
+            import_tomorrow_kwh: 0.0,
+            export_tomorrow_kwh: 0.0,
+            ev_dispatch_hours: Vec::new(),
+            ev_dispatch_tomorrow_kwh: 0.0,
+            dispatches_checked_at: None,
+            ev_dispatch_net_of_profile: false,
+            ev_dispatch_windows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn runtime_hours_prefer_the_forward_load_series() {
+        // Issue #528: the payload's series carries the temperature
+        // correction, so the runtime reads the same numbers as the Planner.
+        let point =
+            |timestamp, kwh: f64, p25: f64, p75: f64| crate::forecast::ForecastConsumptionPoint {
+                timestamp,
+                kwh,
+                p25,
+                p75,
+                temperature_c: Some(2.0),
+            };
+        let payload = payload_with(vec![
+            point(T0, 1.1, 1.0, 1.3),
+            point(T0 + HOUR_SECS, 0.9, 0.8, 1.2),
+        ]);
+        let now = Local.timestamp_opt(T0, 0).unwrap();
+        let hours = runtime_hours(&payload, now);
+        // [p75, median, p25].
+        assert_eq!(hours[0].consumption, [1.3, 1.1, 1.0]);
+        assert_eq!(hours[1].consumption, [1.2, 0.9, 0.8]);
+        // Without the series the typical-day profile is what runs (here
+        // empty, so zero).
+        let hours = runtime_hours(&payload_with(Vec::new()), now);
+        assert_eq!(hours[0].consumption, [0.0; 3]);
     }
 }

@@ -2961,6 +2961,36 @@ impl HistoryDb {
         .ok()
     }
 
+    /// Outdoor-temperature observations at or after `since_ts`, ascending.
+    /// The forecast's temperature correction pairs these with the
+    /// consumption profile's hourly energy (issue #528). Both live readings
+    /// (15-minute) and the hourly archive backfill live in the same table;
+    /// callers aggregate them into local hours.
+    pub fn weather_observations_since(&self, since_ts: i64) -> Result<Vec<ForecastPoint>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|e| format!("History DB lock poisoned: {e}"))?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT timestamp, temperature_c FROM weather_observations \
+                 WHERE timestamp >= ?1 AND temperature_c IS NOT NULL \
+                 ORDER BY timestamp ASC",
+            )
+            .map_err(|e| format!("Failed to prepare weather query: {e}"))?;
+        let points = stmt
+            .query_map(params![since_ts], |row| {
+                Ok(ForecastPoint {
+                    timestamp: row.get(0)?,
+                    value: row.get(1)?,
+                })
+            })
+            .map_err(|e| format!("Weather query failed: {e}"))?
+            .collect::<SqlResult<Vec<_>>>()
+            .map_err(|e| format!("Failed to read weather row: {e}"))?;
+        Ok(points)
+    }
+
     /// Read a `meta` table value by key (issue #283, Phase 1 — the
     /// forecast subsystem persists its calibrated performance ratio here).
     /// The `meta` table previously had no generic accessors; migrations
@@ -8812,6 +8842,22 @@ mod tests {
             6,
             "only the in-window buckets should be returned"
         );
+    }
+
+    #[test]
+    fn weather_observations_since_is_ordered_and_filtered() {
+        let db = test_db();
+        db.insert_weather(3000, 14.0, "backfill", None, None, 3000);
+        db.insert_weather(1000, 12.0, "backfill", None, None, 1000);
+        db.insert_weather(2000, 13.0, "current", None, None, 2000);
+
+        let points = db.weather_observations_since(1500).unwrap();
+        assert_eq!(points.len(), 2);
+        assert_eq!(points[0].timestamp, 2000);
+        assert_eq!(points[0].value, 13.0);
+        assert_eq!(points[1].timestamp, 3000);
+        assert_eq!(points[1].value, 14.0);
+        assert!(db.weather_observations_since(4000).unwrap().is_empty());
     }
 
     #[test]

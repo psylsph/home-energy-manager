@@ -20,6 +20,7 @@ pub mod refresh;
 pub mod runtime;
 pub mod simulate;
 pub mod solar;
+pub mod temperature;
 pub(crate) mod time_windows;
 
 use chrono::{DateTime, Datelike, Local, Timelike};
@@ -33,7 +34,10 @@ use crate::forecast::dispatch_load::{
     DispatchWindow,
 };
 use crate::forecast::simulate::{simulate_battery, SimHourInput, SimulationParams};
-use crate::forecast::solar::{OpenMeteoSolarProvider, SolarForecast, SolarForecastProvider};
+use crate::forecast::solar::{
+    OpenMeteoSolarProvider, SolarForecast, SolarForecastProvider, TEMPERATURE_VARIABLE,
+};
+use crate::forecast::temperature::{fit_heating, HeatingFit, TemperatureReading};
 use crate::history::dispatch_log::LoggedDispatch;
 use crate::history::{ForecastValueRow, HistoryDb};
 use crate::inverter::model::InverterSnapshot;
@@ -95,6 +99,34 @@ pub struct ForecastConsumptionHour {
     pub p75: f64,
 }
 
+/// One forward hour's predicted house load, after the temperature
+/// correction (issue #528). This is the series the Planner, the export floor
+/// and the battery runtime simulate from, so they can never disagree with
+/// the Forecast page about a day's weather.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct ForecastConsumptionPoint {
+    pub timestamp: i64,
+    pub kwh: f64,
+    pub p25: f64,
+    pub p75: f64,
+    /// The hour's outdoor temperature forecast, °C, when the provider
+    /// supplied one.
+    pub temperature_c: Option<f64>,
+}
+
+/// The fitted heating response behind [`ForecastConsumptionPoint`], shown on
+/// the Forecast page so an opt-in correction is never invisible.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ForecastTemperatureFit {
+    pub base_temp_c: f64,
+    /// Fitted response, kWh per °C-day.
+    pub kwh_per_c_day: f64,
+    /// Distinct days with paired consumption and temperature.
+    pub days: u32,
+    /// Coldest-to-warmest daily mean temperature across them, °C.
+    pub temperature_spread_c: f64,
+}
+
 fn consumption_series(
     profile: &crate::forecast::consumption::ConsumptionProfile,
     is_weekend: bool,
@@ -134,7 +166,9 @@ pub struct ForecastBattery {
 /// `weather_disabled`, `no_coordinates`, `no_forecast_data`,
 /// `forecast_stale`, `forecast_data_future`, `solar_assumed_zero` (the solar
 /// hours are a day without sun, issue #483), `calibrating`,
-/// `insufficient_consumption_history`, `no_snapshot`,
+/// `insufficient_consumption_history`, `temperature_correction_unavailable`,
+/// `temperature_correction_no_spread`, `temperature_correction_no_response`,
+/// `temperature_forecast_missing` (issue #528), `no_snapshot`,
 /// `no_battery_capacity`.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct ForecastPayload {
@@ -159,6 +193,14 @@ pub struct ForecastPayload {
     pub consumption_weekend: Vec<ForecastConsumptionHour>,
     pub consumption_days_observed: u32,
     pub consumption_sufficient: bool,
+    /// Predicted house load for each forward solar hour, median plus the
+    /// p25/p75 band, after the temperature correction when it is on (issue
+    /// #528). Same timestamps as `solar`. Empty when there is no forward
+    /// axis (weather off); consumers then fall back to the typical-day
+    /// profiles.
+    pub consumption_hours: Vec<ForecastConsumptionPoint>,
+    /// The fitted heating response, when the correction is on and fitted.
+    pub temperature_fit: Option<ForecastTemperatureFit>,
     pub consumption_tomorrow_kwh: f64,
     /// EV charging left out of the profile's window (issue #400), kWh:
     /// from the charger's recorded power, and above the load threshold.
@@ -220,6 +262,8 @@ fn current_local_hour_start_ts(now: DateTime<Local>) -> i64 {
 pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
     let now = inputs.now;
     let now_ts = now.timestamp();
+    // The same 72 h the forecast covers, solar data or not.
+    let horizon_end = now_ts + 72 * 3600;
     let today = now.date_naive();
     let tomorrow = today
         .checked_add_signed(chrono::Duration::days(1))
@@ -394,6 +438,94 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
     if !profile.sufficient() {
         status.push("insufficient_consumption_history".to_string());
     }
+
+    // --- temperature correction (issue #528) -------------------------------
+    let mut heating: Option<HeatingFit> = None;
+    let mut forecast_temperatures: std::collections::HashMap<i64, f64> = Default::default();
+    if inputs.settings.forecast_temperature_correction && weather_on {
+        let readings: Vec<TemperatureReading> = inputs
+            .db
+            .map(|db| db.weather_observations_since(since_ts).unwrap_or_default())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|point| TemperatureReading {
+                timestamp: point.timestamp,
+                temperature_c: point.value,
+            })
+            .collect();
+        match fit_heating(
+            &profile.hour_samples,
+            &readings,
+            &profile,
+            inputs.settings.forecast_heating_base_temp_c,
+        ) {
+            Ok(fit) => {
+                // Start at the series' own first hour, not `now`: with
+                // `include_current_hour` the current hour is in `solar`
+                // before `now`, and it must keep its temperature too.
+                let temperature_start = solar.first().map_or(now_ts, |hour| hour.timestamp);
+                let series = inputs
+                    .db
+                    .map(|db| {
+                        db.query_forecast_series(
+                            TEMPERATURE_VARIABLE,
+                            OpenMeteoSolarProvider::SOURCE,
+                            temperature_start,
+                            horizon_end,
+                        )
+                        .unwrap_or_default()
+                    })
+                    .unwrap_or_default();
+                for point in series {
+                    forecast_temperatures.insert(point.timestamp, point.value);
+                }
+                if forecast_temperatures.is_empty() {
+                    status.push("temperature_forecast_missing".to_string());
+                }
+                heating = Some(fit);
+            }
+            // The correction is opt-in, so a window it can't learn from is
+            // said plainly rather than silently ignored.
+            Err(failure) => status.push(failure.status_code().to_string()),
+        }
+    }
+    let temperature_fit = heating.as_ref().map(|fit| ForecastTemperatureFit {
+        base_temp_c: fit.base_temp_c,
+        kwh_per_c_day: fit.kwh_per_c_day(),
+        days: fit.days,
+        temperature_spread_c: fit.spread_c,
+    });
+    // The forward load series every consumer simulates from. Built whenever
+    // there is a forward axis, corrected or not, so the Planner, the export
+    // floor and the runtime read one number for a given hour.
+    let consumption_hours: Vec<ForecastConsumptionPoint> = solar
+        .iter()
+        .map(|s| {
+            let (hour, is_weekend) = chrono::DateTime::from_timestamp(s.timestamp, 0)
+                .map(|dt| {
+                    let local = dt.with_timezone(&chrono::Local);
+                    (
+                        local.hour() as u8,
+                        local.weekday().number_from_monday() >= 6,
+                    )
+                })
+                .unwrap_or((0, false));
+            let band = profile.band_for_day_type(hour, is_weekend);
+            let temperature_c = forecast_temperatures.get(&s.timestamp).copied();
+            let delta = match (&heating, temperature_c) {
+                (Some(fit), Some(temp)) => fit.delta_kwh(hour, temp, is_weekend),
+                _ => 0.0,
+            };
+            ForecastConsumptionPoint {
+                timestamp: s.timestamp,
+                kwh: (band.median + delta).max(0.0),
+                p25: (band.p25 + delta).max(0.0),
+                p75: (band.p75 + delta).max(0.0),
+                temperature_c,
+            }
+        })
+        .collect();
+
     // --- planned car charging (issue #406) --------------------------------
     // The car's load goes in only as far as the profile is free of it, so
     // it is never counted twice; the hold goes in regardless.
@@ -449,8 +581,6 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
         .map(|hour| hour.ev_kwh)
         .sum();
     let dispatches_checked_at = planning.checked_at.map(|at| at.timestamp());
-    // The same 72 h the forecast covers, solar data or not.
-    let horizon_end = now_ts + 72 * 3600;
     let mut ev_dispatch_windows: Vec<DispatchWindow> = planning
         .dispatches
         .iter()
@@ -471,11 +601,32 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
     let consumption_weekday = consumption_series(&profile, false);
     let consumption_weekend = consumption_series(&profile, true);
     let tomorrow_is_weekend = tomorrow.weekday().number_from_monday() >= 6;
-    let consumption_tomorrow_kwh: f64 = if tomorrow_is_weekend {
+    let is_tomorrow = |timestamp: i64| {
+        chrono::DateTime::from_timestamp(timestamp, 0)
+            .is_some_and(|dt| dt.with_timezone(&chrono::Local).date_naive() == tomorrow)
+    };
+    // Start from the typical day and add the temperature deviation for each
+    // of tomorrow's hours the forecast actually covers, so a cold snap is
+    // reflected in the figure the plan's rationale quotes. Summing the
+    // forward series alone would quietly under-count a day whose solar rows
+    // had gaps: the parser drops an hour with null radiation whole, and with
+    // it that hour's temperature (issue #528).
+    let typical_tomorrow_kwh: f64 = if tomorrow_is_weekend {
         consumption_weekend.iter().map(|c| c.kwh).sum()
     } else {
         consumption_weekday.iter().map(|c| c.kwh).sum()
     };
+    let tomorrow_correction_kwh: f64 = consumption_hours
+        .iter()
+        .filter(|point| is_tomorrow(point.timestamp))
+        .map(|point| {
+            let hour = chrono::DateTime::from_timestamp(point.timestamp, 0)
+                .map(|dt| dt.with_timezone(&chrono::Local).hour() as u8)
+                .unwrap_or(0);
+            point.kwh - profile.band_for_day_type(hour, tomorrow_is_weekend).median
+        })
+        .sum();
+    let consumption_tomorrow_kwh = typical_tomorrow_kwh + tomorrow_correction_kwh;
 
     // --- battery projection -----------------------------------------------
     let mut battery = None;
@@ -495,22 +646,15 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
             } else {
                 let mut sim_hours: Vec<SimHourInput> = solar
                     .iter()
-                    .map(|s| {
-                        let (hour, is_weekend) = chrono::DateTime::from_timestamp(s.timestamp, 0)
-                            .map(|dt| {
-                                let local = dt.with_timezone(&chrono::Local);
-                                (
-                                    local.hour() as u8,
-                                    local.weekday().number_from_monday() >= 6,
-                                )
-                            })
-                            .unwrap_or((0, false));
-                        SimHourInput {
-                            timestamp: s.timestamp,
-                            solar_kwh: s.kwh,
-                            consumption_kwh: profile.median_kwh_for_day_type(hour, is_weekend),
-                            ..Default::default()
-                        }
+                    .enumerate()
+                    .map(|(index, s)| SimHourInput {
+                        timestamp: s.timestamp,
+                        solar_kwh: s.kwh,
+                        consumption_kwh: consumption_hours
+                            .get(index)
+                            .map(|point| point.kwh)
+                            .unwrap_or(0.0),
+                        ..Default::default()
                     })
                     .collect();
                 apply_dispatch_hours(
@@ -577,6 +721,8 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
         consumption_weekend,
         consumption_days_observed: profile.days_observed,
         consumption_sufficient: profile.sufficient(),
+        consumption_hours,
+        temperature_fit,
         consumption_tomorrow_kwh,
         consumption_excluded_ev_kwh: profile.excluded_ev_kwh,
         consumption_excluded_above_kwh: profile.excluded_above_kwh,
@@ -727,6 +873,15 @@ pub fn store_and_calibrate(
                 rows.push(ForecastValueRow {
                     timestamp: s.timestamp,
                     variable: "cloud_cover".to_string(),
+                    value: v as f64,
+                    source: source.to_string(),
+                    fetched_at: now_ts,
+                });
+            }
+            if let Some(v) = s.temperature_c {
+                rows.push(ForecastValueRow {
+                    timestamp: s.timestamp,
+                    variable: TEMPERATURE_VARIABLE.to_string(),
                     value: v as f64,
                     source: source.to_string(),
                     fetched_at: now_ts,
@@ -929,6 +1084,7 @@ pub(crate) mod tests {
             shortwave_radiation: g,
             direct_radiation: direct,
             cloud_cover: cloud,
+            temperature_c: None,
         }
     }
 
@@ -1584,6 +1740,230 @@ pub(crate) mod tests {
             pv1_rated_kw: 5.0,
             ..Settings::default()
         }
+    }
+
+    /// Ten past days whose hourly load tracks the outdoor temperature,
+    /// with weather observations for the same hours. The forward solar
+    /// window is seeded for `forward_hours` from `now`, optionally with
+    /// temperature rows. Returns the window's normal heating degrees by
+    /// day type (weekday, weekend), which the seeded temperatures make
+    /// constant across the day's hours.
+    fn seed_temperature_history(
+        db: &HistoryDb,
+        now: DateTime<Local>,
+        forward_hours: i64,
+        forward_temps: bool,
+    ) -> [f64; 2] {
+        let now_ts = now.timestamp();
+        let hour_start = now_ts - now_ts.rem_euclid(3600);
+        for h in 0..forward_hours {
+            db.insert_forecast_values(&[ForecastValueRow {
+                timestamp: hour_start + h * 3600,
+                variable: "shortwave_radiation".to_string(),
+                value: 500.0,
+                source: "open-meteo".to_string(),
+                fetched_at: now_ts,
+            }])
+            .unwrap();
+            if forward_temps {
+                db.insert_forecast_values(&[ForecastValueRow {
+                    timestamp: hour_start + h * 3600,
+                    variable: TEMPERATURE_VARIABLE.to_string(),
+                    value: 0.0,
+                    source: "open-meteo".to_string(),
+                    fetched_at: now_ts,
+                }])
+                .unwrap();
+            }
+        }
+        db.set_meta_value(META_FORECAST_PR, "0.8").unwrap();
+        db.set_meta_value(META_FORECAST_PR_DAYS, "12").unwrap();
+        db.set_meta_value(META_FORECAST_CALIBRATED_AT, &now_ts.to_string())
+            .unwrap();
+
+        // A 2 kWh/°C-day heating response on a 0.5 kWh base hour, over days
+        // alternating 14 °C and 5 °C.
+        let beta_hour = 2.0 / 24.0;
+        let mut normal_sum = [0.0_f64; 2];
+        let mut normal_days = [0_u32; 2];
+        let mut date = now.date_naive() - chrono::Duration::days(10);
+        let mut day = 0;
+        while date < now.date_naive() {
+            let temp = if day % 2 == 0 { 14.0 } else { 5.0 };
+            let dtype = usize::from(date.weekday().number_from_monday() >= 6);
+            normal_sum[dtype] += (15.0_f64 - temp).max(0.0);
+            normal_days[dtype] += 1;
+            let hourly = 0.5 + beta_hour * (15.0 - temp);
+            let mut counter = 0.0;
+            // Half-hourly counters so every local hour, including the last
+            // before midnight, has a covered interval.
+            for half in 0..48u32 {
+                let ts = Local
+                    .from_local_datetime(&date.and_hms_opt(half / 2, (half % 2) * 30, 0).unwrap())
+                    .earliest()
+                    .unwrap()
+                    .timestamp();
+                db.insert_reading(&InverterSnapshot {
+                    timestamp: ts,
+                    home_energy_today_kwh: counter as f32,
+                    ..Default::default()
+                });
+                db.insert_weather(ts, temp as f32, "backfill", None, None, ts);
+                counter += hourly / 2.0;
+            }
+            date = date.succ_opt().unwrap();
+            day += 1;
+        }
+        [
+            normal_sum[0] / f64::from(normal_days[0]),
+            normal_sum[1] / f64::from(normal_days[1]),
+        ]
+    }
+
+    /// Issue #528: with the correction on, every forward hour shifts by the
+    /// fitted response times its deviation from the window's normal heating
+    /// demand, and the figure the plan quotes moves with it.
+    #[test]
+    fn temperature_correction_adjusts_the_forward_consumption_series() {
+        let db = test_db();
+        let now = local_dt(2025, 1, 15, 20, 0);
+        let normals = seed_temperature_history(&db, now, 72, true);
+
+        let mut settings = five_kwp_settings();
+        settings.forecast_heating_base_temp_c = 15.0;
+        let uncorrected = build_forecast_payload(&full_forecast_inputs(&db, None, now, &settings));
+        assert!(uncorrected.temperature_fit.is_none());
+        assert!(!uncorrected.consumption_hours.is_empty());
+
+        settings.forecast_temperature_correction = true;
+        let corrected = build_forecast_payload(&full_forecast_inputs(&db, None, now, &settings));
+
+        let fit = corrected.temperature_fit.expect("a fitted response");
+        // The seeded heater is 2 kWh/°C-day; the half-hourly counters leave
+        // the last hour of each day partly covered, which pulls the fit a
+        // little low, so check it is in the right region rather than exact
+        // (the pure fit is pinned precisely in `temperature.rs`).
+        assert!(
+            (fit.kwh_per_c_day - 2.0).abs() < 0.2,
+            "{}",
+            fit.kwh_per_c_day
+        );
+        assert_eq!(fit.days, 10);
+        assert!((fit.base_temp_c - 15.0).abs() < 1e-9);
+
+        // The forward window sits at 0 °C, so each hour shifts up by the
+        // heating degrees it is below base (15) less the window's normal
+        // for that hour and day type, times the fitted hourly response.
+        let beta_hour = fit.kwh_per_c_day / 24.0;
+        let mut expected_tomorrow_shift = 0.0;
+        for (before, after) in uncorrected
+            .consumption_hours
+            .iter()
+            .zip(&corrected.consumption_hours)
+        {
+            assert_eq!(before.timestamp, after.timestamp);
+            let local = chrono::DateTime::from_timestamp(after.timestamp, 0)
+                .unwrap()
+                .with_timezone(&chrono::Local);
+            let weekend = local.weekday().number_from_monday() >= 6;
+            let expected_delta = beta_hour * (15.0 - normals[usize::from(weekend)]);
+            // The counters are stored as f32, so allow their rounding.
+            assert!(
+                (after.kwh - before.kwh - expected_delta).abs() < 1e-6,
+                "{} vs {expected_delta}",
+                after.kwh - before.kwh
+            );
+            // The band shifts with the median, so the planner's pessimistic
+            // load is corrected too.
+            assert!((after.p25 - before.p25 - expected_delta).abs() < 1e-6);
+            assert!((after.p75 - before.p75 - expected_delta).abs() < 1e-6);
+            assert!(after.kwh >= after.p25 && after.kwh <= after.p75);
+            if local.date_naive() == now.date_naive() + chrono::Duration::days(1) {
+                expected_tomorrow_shift += expected_delta;
+            }
+        }
+        let tomorrow_hours = corrected
+            .consumption_hours
+            .iter()
+            .filter(|point| {
+                chrono::DateTime::from_timestamp(point.timestamp, 0).is_some_and(|dt| {
+                    dt.with_timezone(&chrono::Local).date_naive()
+                        == now.date_naive() + chrono::Duration::days(1)
+                })
+            })
+            .count();
+        assert_eq!(tomorrow_hours, 24);
+        assert!(
+            (corrected.consumption_tomorrow_kwh
+                - uncorrected.consumption_tomorrow_kwh
+                - expected_tomorrow_shift)
+                .abs()
+                < 1e-6
+        );
+    }
+
+    /// With the correction on but no temperature forecast yet, the fit is
+    /// still reported and the hours stay at the profile, with a status that
+    /// says why.
+    #[test]
+    fn a_missing_temperature_forecast_leaves_the_hours_uncorrected() {
+        let db = test_db();
+        let now = local_dt(2025, 1, 15, 20, 0);
+        seed_temperature_history(&db, now, 72, false);
+
+        let mut settings = five_kwp_settings();
+        settings.forecast_temperature_correction = true;
+        settings.forecast_heating_base_temp_c = 15.0;
+        let payload = build_forecast_payload(&full_forecast_inputs(&db, None, now, &settings));
+
+        assert!(payload.temperature_fit.is_some());
+        assert!(payload
+            .status
+            .contains(&"temperature_forecast_missing".to_string()));
+        // No temperature, no shift: the uncorrected profile is what runs.
+        assert!(payload
+            .consumption_hours
+            .iter()
+            .all(|point| point.temperature_c.is_none()));
+    }
+
+    /// A gap in the forward solar series (the parser drops an hour with null
+    /// radiation whole, and with it that hour's temperature) must not shrink
+    /// tomorrow's total: the missing hours keep the typical-day estimate.
+    #[test]
+    fn a_gap_in_the_forward_series_does_not_shrink_tomorrow() {
+        let db = test_db();
+        let now = local_dt(2025, 1, 15, 20, 0);
+        // Four hours, all of them today: the forward series never reaches
+        // tomorrow, and it is non-empty so no sunless fill stands in.
+        seed_temperature_history(&db, now, 4, true);
+
+        let mut settings = five_kwp_settings();
+        settings.forecast_temperature_correction = true;
+        settings.forecast_heating_base_temp_c = 15.0;
+        let payload = build_forecast_payload(&full_forecast_inputs(&db, None, now, &settings));
+
+        assert!(payload.temperature_fit.is_some());
+        assert!(payload.consumption_hours.iter().all(|point| {
+            !chrono::DateTime::from_timestamp(point.timestamp, 0).is_some_and(|dt| {
+                dt.with_timezone(&chrono::Local).date_naive()
+                    == now.date_naive() + chrono::Duration::days(1)
+            })
+        }));
+        let typical_tomorrow: f64 = if (now.date_naive() + chrono::Duration::days(1))
+            .weekday()
+            .number_from_monday()
+            >= 6
+        {
+            payload.consumption_weekend.iter().map(|c| c.kwh).sum()
+        } else {
+            payload.consumption_weekday.iter().map(|c| c.kwh).sum()
+        };
+        assert!(
+            (payload.consumption_tomorrow_kwh - typical_tomorrow).abs() < 1e-9,
+            "{} vs {typical_tomorrow}",
+            payload.consumption_tomorrow_kwh
+        );
     }
 
     fn battery_snapshot() -> InverterSnapshot {

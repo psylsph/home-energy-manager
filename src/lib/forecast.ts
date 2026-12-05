@@ -22,6 +22,27 @@ export type ForecastConsumptionHour = {
   p75: number;
 };
 
+/** One forward hour's predicted house load, after the temperature
+ *  correction (issue #528). */
+export type ForecastConsumptionPoint = {
+  timestamp: number;
+  kwh: number;
+  p25: number;
+  p75: number;
+  temperature_c: number | null;
+};
+
+/** The fitted heating response behind the temperature correction. */
+export type ForecastTemperatureFit = {
+  base_temp_c: number;
+  /** kWh per °C-day. */
+  kwh_per_c_day: number;
+  /** Distinct days with paired consumption and temperature. */
+  days: number;
+  /** Coldest-to-warmest daily mean temperature, °C. */
+  temperature_spread_c: number;
+};
+
 export type ForecastBattery = {
   capacity_kwh: number;
   start_soc_pct: number;
@@ -51,6 +72,12 @@ export type ForecastData = {
   consumption_weekend: ForecastConsumptionHour[];
   consumption_days_observed: number;
   consumption_sufficient: boolean;
+  /** Predicted house load for each forward hour, after the temperature
+   *  correction when it is on (issue #528). Absent from older backends;
+   *  consumers then fall back to the typical-day profiles. */
+  consumption_hours?: ForecastConsumptionPoint[];
+  /** The fitted heating response when the correction is on and fitted. */
+  temperature_fit?: ForecastTemperatureFit | null;
   consumption_tomorrow_kwh: number;
   /** EV charging left out of the profile (issue #400), kWh over its
    *  window: from the charger's recorded power, and above the threshold.
@@ -119,6 +146,14 @@ export function forecastStatusMessages(status: string[]): string[] {
         return 'Solar model is still calibrating against your generation history; numbers are preliminary.';
       case 'insufficient_consumption_history':
         return 'Learning your consumption history — about a week of data is needed.';
+      case 'temperature_correction_unavailable':
+        return 'Temperature correction needs a week of paired usage and weather history.';
+      case 'temperature_correction_no_spread':
+        return 'The last few weeks were too mild to learn how your usage responds to cold.';
+      case 'temperature_correction_no_response':
+        return 'Your usage does not track outdoor temperature closely enough to correct it.';
+      case 'temperature_forecast_missing':
+        return 'No temperature forecast yet — the house-use prediction stays uncorrected.';
       case 'no_snapshot':
         return 'No inverter connection yet — the battery projection needs a live snapshot.';
       case 'no_battery_capacity':
@@ -291,11 +326,16 @@ export type ConsumptionChartPoint = {
 /** Tile weekday/weekend profiles onto the forward timestamps so the
  * Consumption chart shares the same x-axis, start time and horizon as the
  * other forecast charts. Only the profile matching each timestamp's local
- * day type is populated, leaving Recharts to break the other line. */
+ * day type is populated, leaving Recharts to break the other line.
+ *
+ * `hours` is the payload's forward series (issue #528): when an hour is
+ * there it wins, so the chart shows the temperature-corrected load the
+ * Planner actually simulates rather than the flat typical day. */
 export function toConsumptionChartData(
   weekday: ForecastConsumptionHour[],
   weekend: ForecastConsumptionHour[],
   timestamps: number[],
+  hours?: ForecastConsumptionPoint[],
 ): ConsumptionChartPoint[] {
   const byHour = (series: ForecastConsumptionHour[]) => {
     const map = new Map<number, ForecastConsumptionHour>();
@@ -304,10 +344,14 @@ export function toConsumptionChartData(
   };
   const weekdayByHour = byHour(weekday);
   const weekendByHour = byHour(weekend);
+  const corrected = new Map<number, ForecastConsumptionPoint>();
+  for (const point of hours ?? []) corrected.set(point.timestamp, point);
   return timestamps.map((ts) => {
     const date = new Date(ts * 1000);
     const isWeekend = date.getDay() === 0 || date.getDay() === 6;
-    const c = (isWeekend ? weekendByHour : weekdayByHour).get(date.getHours());
+    const c =
+      corrected.get(ts) ??
+      (isWeekend ? weekendByHour : weekdayByHour).get(date.getHours());
     return {
       timestamp: ts,
       weekday: isWeekend ? null : c?.kwh ?? 0,
@@ -435,6 +479,25 @@ export function forecastYAxisScale(dataMax: number): ForecastYAxisScale {
 export function forwardHourTimestamps(count: number): number[] {
   const start = Math.floor(Date.now() / 1000 / 3600) * 3600;
   return Array.from({ length: count }, (_, i) => start + i * 3600);
+}
+
+/** The consumption chart's forward x-axis. The corrected series' own hours
+ *  win when the payload has them: normally they are the solar axis, but
+ *  when the solar chart is hidden (`solar_assumed_zero`) the battery
+ *  projection's instants are an hour later, and plotting on those would miss
+ *  every corrected point. Falls back to the shared forward axis, then to a
+ *  now-anchored one. */
+export function consumptionChartTimestamps(
+  hours: ForecastConsumptionPoint[] | undefined,
+  forwardTimestamps: number[],
+  count: number,
+): number[] {
+  if (hours !== undefined && hours.length > 0) {
+    return hours.map((point) => point.timestamp);
+  }
+  return forwardTimestamps.length > 0
+    ? forwardTimestamps
+    : forwardHourTimestamps(count);
 }
 
 export type TomorrowSummary = {

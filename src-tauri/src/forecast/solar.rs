@@ -30,6 +30,9 @@ pub struct SolarForecastSample {
     pub direct_radiation: Option<f32>,
     /// Cloud cover, %. Optional at the source, like `direct_radiation`.
     pub cloud_cover: Option<f32>,
+    /// Outdoor temperature at 2 m, °C (issue #528). Optional at the source so
+    /// a provider that omits it still yields a usable solar forecast.
+    pub temperature_c: Option<f32>,
 }
 
 /// A provider's response: hourly samples ordered by timestamp ascending,
@@ -54,6 +57,10 @@ pub const PAST_DAYS: u32 = 14;
 /// midnight, so four days are needed to provide 72 hours from any time today.
 pub const FORECAST_DAYS: u32 = 4;
 
+/// The `forecast_values` variable name the hourly outdoor temperature is
+/// stored under, for the consumption temperature correction (issue #528).
+pub const TEMPERATURE_VARIABLE: &str = "temperature_2m";
+
 /// Builds the Open-Meteo URL for the hourly solar forecast request.
 ///
 /// Pure so the parameter table (variables, past/forward day counts,
@@ -61,7 +68,7 @@ pub const FORECAST_DAYS: u32 = 4;
 pub fn solar_forecast_url(base_url: &str, latitude: f64, longitude: f64) -> String {
     format!(
         "{base}/v1/forecast?latitude={lat}&longitude={lon}\
-         &hourly=shortwave_radiation,direct_radiation,cloud_cover\
+         &hourly=shortwave_radiation,direct_radiation,cloud_cover,temperature_2m\
          &past_days={PAST_DAYS}&forecast_days={FORECAST_DAYS}&timezone=UTC",
         base = base_url.trim_end_matches('/'),
         lat = latitude,
@@ -121,6 +128,7 @@ pub fn parse_solar_forecast_response(json: &serde_json::Value) -> Result<SolarFo
     };
     let direct = optional_series("direct_radiation")?;
     let cloud = optional_series("cloud_cover")?;
+    let temperature = optional_series(TEMPERATURE_VARIABLE)?;
 
     let grid_lat = json
         .get("latitude")
@@ -145,6 +153,7 @@ pub fn parse_solar_forecast_response(json: &serde_json::Value) -> Result<SolarFo
             shortwave_radiation: g as f32,
             direct_radiation: direct.and_then(|v| v[i].as_f64()).map(|v| v as f32),
             cloud_cover: cloud.and_then(|v| v[i].as_f64()).map(|v| v as f32),
+            temperature_c: temperature.and_then(|v| v[i].as_f64()).map(|v| v as f32),
         });
     }
     Ok(SolarForecast {
@@ -222,7 +231,9 @@ mod tests {
         assert!(url.starts_with("https://api.open-meteo.com/v1/forecast?"));
         assert!(url.contains("latitude=51.5"));
         assert!(url.contains("longitude=-0.13"));
-        assert!(url.contains("hourly=shortwave_radiation,direct_radiation,cloud_cover"));
+        assert!(
+            url.contains("hourly=shortwave_radiation,direct_radiation,cloud_cover,temperature_2m")
+        );
         // 14 modelled past days feed the performance-ratio calibration;
         // 4 calendar days are needed to cover the next 72 h from any time
         // of day; Open-Meteo's forecast_days window starts at midnight.
@@ -252,7 +263,8 @@ mod tests {
             "time": ["2025-06-21T00:00", "2025-06-21T01:00", "2025-06-21T02:00"],
             "shortwave_radiation": [0.0, 12.5, 45.0],
             "direct_radiation": [0.0, 8.0, 30.0],
-            "cloud_cover": [100.0, 93.0, 80.0]
+            "cloud_cover": [100.0, 93.0, 80.0],
+            "temperature_2m": [8.5, 9.0, 10.5]
         }));
         let fc = parse_solar_forecast_response(&json).unwrap();
         assert_eq!(fc.samples.len(), 3);
@@ -263,6 +275,8 @@ mod tests {
         assert_eq!(fc.samples[1].shortwave_radiation, 12.5);
         assert_eq!(fc.samples[2].direct_radiation, Some(30.0));
         assert_eq!(fc.samples[0].cloud_cover, Some(100.0));
+        assert_eq!(fc.samples[0].temperature_c, Some(8.5));
+        assert_eq!(fc.samples[2].temperature_c, Some(10.5));
     }
 
     #[test]
@@ -277,6 +291,22 @@ mod tests {
         assert_eq!(fc.samples.len(), 2);
         assert_eq!(fc.samples[0].direct_radiation, None);
         assert_eq!(fc.samples[0].cloud_cover, None);
+        assert_eq!(fc.samples[0].temperature_c, None);
+    }
+
+    #[test]
+    fn parse_tolerates_null_temperature() {
+        // A missing temperature for one hour leaves that hour's solar
+        // forecast usable; the temperature correction just skips it.
+        let json = json_with(serde_json::json!({
+            "time": ["2025-06-21T00:00", "2025-06-21T01:00"],
+            "shortwave_radiation": [5.0, 10.0],
+            "temperature_2m": [8.5, null]
+        }));
+        let fc = parse_solar_forecast_response(&json).unwrap();
+        assert_eq!(fc.samples.len(), 2);
+        assert_eq!(fc.samples[0].temperature_c, Some(8.5));
+        assert_eq!(fc.samples[1].temperature_c, None);
     }
 
     #[test]

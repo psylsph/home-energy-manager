@@ -168,6 +168,7 @@ mod tests {
                 shortwave_radiation: g,
                 direct_radiation: None,
                 cloud_cover: None,
+                temperature_c: None,
             })
             .collect()
     }

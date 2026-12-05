@@ -36,6 +36,22 @@ pub struct ConsumptionCounterRow {
     pub kwh: Option<f64>,
 }
 
+/// One usable day-hour of household energy, after the EV exclusions.
+/// Exposed alongside the profile so the temperature fit (issue #528) can
+/// pair each hour with the outdoor temperature that produced it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ConsumptionHourSample {
+    /// Local date the hour belongs to.
+    pub date: chrono::NaiveDate,
+    /// Local hour of day, 0–23.
+    pub hour: u8,
+    /// Household energy in the hour, kWh (EV charging already removed).
+    pub kwh: f64,
+    /// How much of the hour the counter covered. `3600` is a complete hour;
+    /// a long poll gap leaves less, and the fit ignores a partial one.
+    pub covered_secs: i64,
+}
+
 /// Per-hour-of-day statistics over the observed window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ConsumptionHourBand {
@@ -74,6 +90,10 @@ pub struct ConsumptionProfile {
     pub excluded_dispatch_kwh: f64,
     /// Start of the earliest interval the profile used, Unix seconds.
     pub history_start: Option<i64>,
+    /// Every usable (local day, local hour) household total, post-exclusions,
+    /// ascending by date then hour. The temperature fit pairs these with the
+    /// outdoor temperature of the same hour (issue #528).
+    pub hour_samples: Vec<ConsumptionHourSample>,
 }
 
 /// One minute of EV charger power (issue #400): the average of the
@@ -410,14 +430,22 @@ pub fn build_consumption_profile_excluding(
     let (history_secs, charger_secs) = hour_sums.values().fold((0, 0), |(all, charger), sum| {
         (all + sum.secs, charger + sum.ev_secs.min(sum.secs))
     });
+    let mut hour_samples = Vec::with_capacity(hour_sums.len());
     for ((day, hour), sum) in hour_sums {
-        let sum = household_kwh(&sum, &mut excluded);
-        all_buckets[hour as usize].push(sum);
+        let covered_secs = sum.secs;
+        let kwh = household_kwh(&sum, &mut excluded);
+        hour_samples.push(ConsumptionHourSample {
+            date: day,
+            hour,
+            kwh,
+            covered_secs,
+        });
+        all_buckets[hour as usize].push(kwh);
         if day.weekday().number_from_monday() >= 6 {
-            weekend_buckets[hour as usize].push(sum);
+            weekend_buckets[hour as usize].push(kwh);
             weekend_days.insert(day);
         } else {
-            weekday_buckets[hour as usize].push(sum);
+            weekday_buckets[hour as usize].push(kwh);
             weekday_days.insert(day);
         }
     }
@@ -457,6 +485,7 @@ pub fn build_consumption_profile_excluding(
         },
         excluded_dispatch_kwh: excluded.dispatch_kwh,
         history_start,
+        hour_samples,
     }
 }
 

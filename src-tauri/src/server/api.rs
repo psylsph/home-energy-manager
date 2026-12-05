@@ -1927,6 +1927,10 @@ pub async fn get_settings(State(_state): State<Arc<AppState>>) -> (StatusCode, J
             // Home load above this is left out of the consumption profile
             // as EV charging (issue #400); null keeps all load.
             "forecast_exclude_load_above_kw": settings.forecast_exclude_load_above_kw,
+            // Correct the consumption prediction for forecast outdoor
+            // temperature (issue #528).
+            "forecast_temperature_correction": settings.forecast_temperature_correction,
+            "forecast_heating_base_temp_c": settings.forecast_heating_base_temp_c,
             // Charger current for the car-charging estimate (issue #454).
             "car_charger_current_a": settings.car_charger_current_a,
             // Nightly auto-refresh of the Forecast plan's charge slot:
@@ -2374,6 +2378,19 @@ pub async fn update_settings(
                     }
                 },
             };
+        }
+        if let Some(value) = body.get("forecast_temperature_correction") {
+            persist.forecast_temperature_correction = value
+                .as_bool()
+                .ok_or_else(|| "Temperature correction must be true or false".to_string())?;
+        }
+        if let Some(value) = body.get("forecast_heating_base_temp_c").and_then(|v| v.as_f64()) {
+            if !(5.0..=20.0).contains(&value) {
+                return Err(
+                    "Heating base temperature must be between 5 and 20 degrees".to_string(),
+                );
+            }
+            persist.forecast_heating_base_temp_c = value;
         }
         if let Some(value) = body.get("car_charger_current_a") {
             persist.car_charger_current_a = value
@@ -2862,6 +2879,18 @@ fn settings_log_fields(
             Some(kw) => format!("forecast_exclude_load_above={kw}kW"),
             None => "forecast_exclude_load_above=off".to_string(),
         });
+    }
+    if is_present("forecast_temperature_correction") {
+        out.push(format!(
+            "forecast_temperature_correction={}",
+            persist.forecast_temperature_correction
+        ));
+    }
+    if is_present("forecast_heating_base_temp_c") {
+        out.push(format!(
+            "forecast_heating_base_temp={}C",
+            persist.forecast_heating_base_temp_c
+        ));
     }
     if is_present("car_charger_current_a") {
         out.push(format!(
@@ -9286,6 +9315,8 @@ fn battery_runtime_key(
         "charge_efficiency": settings.forecast_charge_efficiency,
         "discharge_efficiency": settings.forecast_discharge_efficiency,
         "car_threshold": settings.forecast_exclude_load_above_kw,
+        "temperature_correction": settings.forecast_temperature_correction,
+        "heating_base": settings.forecast_heating_base_temp_c,
         "enable_charge": snap.enable_charge,
         "enable_discharge": snap.enable_discharge,
         "charge_slots": snap.charge_slots,
@@ -10110,28 +10141,47 @@ pub(crate) fn forecast_sim_hours_banded(
     load: LoadBand,
 ) -> Vec<crate::forecast::simulate::SimHourInput> {
     use chrono::{Datelike, Timelike};
+    // The payload's forward load series already carries the temperature
+    // correction (issue #528), so use it when it is there. Older payloads
+    // and the weather-off degraded state fall back to the typical-day
+    // profile.
+    let by_timestamp: std::collections::HashMap<i64, &crate::forecast::ForecastConsumptionPoint> =
+        forecast
+            .consumption_hours
+            .iter()
+            .map(|point| (point.timestamp, point))
+            .collect();
     let mut hours: Vec<crate::forecast::simulate::SimHourInput> = forecast
         .solar
         .iter()
         .map(|s| {
-            let local = chrono::DateTime::from_timestamp(s.timestamp, 0)
-                .map(|dt| dt.with_timezone(&chrono::Local));
-            let local_hour = local.map(|dt| dt.hour() as usize).unwrap_or(0);
-            let is_weekend = local
-                .map(|dt| dt.weekday().number_from_monday() >= 6)
-                .unwrap_or(false);
-            let profile = if is_weekend {
-                &forecast.consumption_weekend
-            } else {
-                &forecast.consumption_weekday
+            let corrected = by_timestamp.get(&s.timestamp);
+            let consumption_kwh = match corrected {
+                Some(point) => match load {
+                    LoadBand::Median => point.kwh,
+                    LoadBand::P75 => point.p75.max(point.kwh),
+                },
+                None => {
+                    let local = chrono::DateTime::from_timestamp(s.timestamp, 0)
+                        .map(|dt| dt.with_timezone(&chrono::Local));
+                    let local_hour = local.map(|dt| dt.hour() as usize).unwrap_or(0);
+                    let is_weekend = local
+                        .map(|dt| dt.weekday().number_from_monday() >= 6)
+                        .unwrap_or(false);
+                    let profile = if is_weekend {
+                        &forecast.consumption_weekend
+                    } else {
+                        &forecast.consumption_weekday
+                    };
+                    profile
+                        .get(local_hour)
+                        .map(|c| match load {
+                            LoadBand::Median => c.kwh,
+                            LoadBand::P75 => c.p75.max(c.kwh),
+                        })
+                        .unwrap_or(0.0)
+                }
             };
-            let consumption_kwh = profile
-                .get(local_hour)
-                .map(|c| match load {
-                    LoadBand::Median => c.kwh,
-                    LoadBand::P75 => c.p75.max(c.kwh),
-                })
-                .unwrap_or(0.0);
             crate::forecast::simulate::SimHourInput {
                 timestamp: s.timestamp,
                 solar_kwh: match band {
@@ -23540,6 +23590,53 @@ pub(crate) mod tests {
         .await;
     }
 
+    /// Issue #528: the temperature correction is opt-in, and its base
+    /// temperature is validated on save like the other planner inputs.
+    #[tokio::test]
+    async fn update_settings_validates_temperature_correction() {
+        with_isolated_config_dir_async(|| async {
+            let state = test_state();
+
+            let (status, body) = update_settings(
+                State(state.clone()),
+                Json(json!({ "forecast_heating_base_temp_c": 40.0 })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("Heating base temperature"));
+            // Rejected saves write nothing.
+            assert!(
+                (crate::settings::Settings::load().forecast_heating_base_temp_c - 15.5).abs()
+                    < 1e-9
+            );
+
+            let (status, _) = update_settings(
+                State(state.clone()),
+                Json(json!({ "forecast_temperature_correction": "yes" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(!crate::settings::Settings::load().forecast_temperature_correction);
+
+            let (status, _) = update_settings(
+                State(state.clone()),
+                Json(json!({
+                    "forecast_temperature_correction": true,
+                    "forecast_heating_base_temp_c": 13.0
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let s = crate::settings::Settings::load();
+            assert!(s.forecast_temperature_correction);
+            assert!((s.forecast_heating_base_temp_c - 13.0).abs() < 1e-9);
+        })
+        .await;
+    }
+
     /// Issue #472: the state the battery runtime endpoint reads, a week of
     /// 0.5 kWh-an-hour history and a 10 kWh battery at `soc`, connected.
     async fn runtime_state(soc: u8, name: &str) -> Arc<AppState> {
@@ -27020,6 +27117,8 @@ pub(crate) mod tests {
             "forecast_plan_auto_apply_enabled": true,
             "forecast_plan_auto_apply_lead_minutes": 60,
             "forecast_plan_auto_refresh": false,
+            "forecast_temperature_correction": true,
+            "forecast_heating_base_temp_c": 13.5,
         });
         let persist = Settings {
             forecast_min_soc_pct: 25.0,
@@ -27029,6 +27128,8 @@ pub(crate) mod tests {
             forecast_plan_auto_apply_enabled: true,
             forecast_plan_auto_apply_lead_minutes: 60,
             forecast_plan_auto_refresh: false,
+            forecast_temperature_correction: true,
+            forecast_heating_base_temp_c: 13.5,
             ..Default::default()
         };
 
@@ -27040,6 +27141,8 @@ pub(crate) mod tests {
             "forecast_plan_auto_apply=true",
             "forecast_plan_auto_apply_lead=60min",
             "forecast_plan_auto_refresh=false",
+            "forecast_temperature_correction=true",
+            "forecast_heating_base_temp=13.5C",
         ] {
             assert!(
                 joined.contains(expected),
@@ -29825,6 +29928,8 @@ pub(crate) mod tests {
             consumption_weekend: flat,
             consumption_days_observed: 7,
             consumption_sufficient: true,
+            consumption_hours: Vec::new(),
+            temperature_fit: None,
             consumption_tomorrow_kwh: 12.0,
             consumption_excluded_ev_kwh: 0.0,
             consumption_excluded_above_kwh: 0.0,
@@ -29967,6 +30072,47 @@ pub(crate) mod tests {
         }
         let hours = forecast_sim_hours_banded(&odd, SolarBand::Low, LoadBand::P75);
         assert!(hours.iter().all(|h| (h.consumption_kwh - 0.5).abs() < 1e-9));
+    }
+
+    /// Issue #528: the payload's forward series already carries the
+    /// temperature correction, so the planner simulates from it instead of
+    /// the flat typical day — and still falls back when it isn't there.
+    #[test]
+    fn the_planner_hours_prefer_the_forward_load_series() {
+        let mut forecast = forecast_with_bands(&[(2.0, 1.2, 2.8), (1.0, 1.4, 1.6)]);
+        forecast.consumption_hours = vec![
+            crate::forecast::ForecastConsumptionPoint {
+                timestamp: 1_800_000_000,
+                kwh: 1.1,
+                p25: 1.0,
+                p75: 1.3,
+                temperature_c: Some(2.0),
+            },
+            crate::forecast::ForecastConsumptionPoint {
+                timestamp: 1_800_003_600,
+                kwh: 0.9,
+                p25: 0.8,
+                p75: 1.2,
+                temperature_c: Some(3.0),
+            },
+        ];
+        let median = forecast_sim_hours(&forecast, SolarBand::Median);
+        assert_eq!(
+            median.iter().map(|h| h.consumption_kwh).collect::<Vec<_>>(),
+            vec![1.1, 0.9]
+        );
+        let p75 = forecast_sim_hours_banded(&forecast, SolarBand::Median, LoadBand::P75);
+        assert_eq!(
+            p75.iter().map(|h| h.consumption_kwh).collect::<Vec<_>>(),
+            vec![1.3, 1.2]
+        );
+        // Without the series the typical-day profile is what runs.
+        forecast.consumption_hours.clear();
+        let median = forecast_sim_hours(&forecast, SolarBand::Median);
+        assert_eq!(
+            median.iter().map(|h| h.consumption_kwh).collect::<Vec<_>>(),
+            vec![0.5, 0.5]
+        );
     }
 
     #[test]

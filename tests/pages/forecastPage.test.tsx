@@ -375,8 +375,8 @@ describe('ForecastPage', () => {
       expect(screen.getByText('Weekday High Estimate')).toBeTruthy();
       expect(screen.getByText('Weekend Low Estimate')).toBeTruthy();
       expect(screen.getByText('Weekend High Estimate')).toBeTruthy();
-      expect(screen.getByText('Weekday Median')).toBeTruthy();
-      expect(screen.getByText('Weekend Median')).toBeTruthy();
+      expect(screen.getByText('Weekday Prediction')).toBeTruthy();
+      expect(screen.getByText('Weekend Prediction')).toBeTruthy();
       expect(screen.queryByText('Median consumption')).toBeNull();
     });
   });
@@ -384,10 +384,10 @@ describe('ForecastPage', () => {
   it('draws distinct weekday and weekend medians without a duplicate composite line', async () => {
     render(<ForecastPage />);
     await waitFor(() => {
-      expect(screen.getByText('Weekday Median')).toBeTruthy();
+      expect(screen.getByText('Weekday Prediction')).toBeTruthy();
     });
-    const weekday = screen.getByText('Weekday Median');
-    const weekend = screen.getByText('Weekend Median');
+    const weekday = screen.getByText('Weekday Prediction');
+    const weekend = screen.getByText('Weekend Prediction');
     expect(weekday.compareDocumentPosition(weekend) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(screen.queryByText('Median consumption')).toBeNull();
   });
@@ -423,7 +423,7 @@ describe('ForecastPage', () => {
     });
     render(<ForecastPage />);
     await screen.findByTestId('forecast-plan');
-    await screen.findByText('Weekday Median');
+    await screen.findByText('Weekday Prediction');
     expect(screen.queryByTestId('forecast-plan-car')).toBeNull();
     expect(screen.queryByText('Car Charging')).toBeNull();
   });
@@ -432,11 +432,11 @@ describe('ForecastPage', () => {
     render(<ForecastPage />);
     // The solar chart is composed too (it draws the past lines), so scope
     // to the consumption panel.
-    await screen.findByText('Weekday Median');
+    await screen.findByText('Weekday Prediction');
     const panel = document.getElementById('forecast-chart-panel-consumption')!;
     expect(within(panel).getByTestId('forecast-composed-chart')).toBeTruthy();
-    expect(screen.getByText('Weekday Median')).toBeTruthy();
-    expect(screen.getByText('Weekend Median')).toBeTruthy();
+    expect(screen.getByText('Weekday Prediction')).toBeTruthy();
+    expect(screen.getByText('Weekend Prediction')).toBeTruthy();
   });
 
   it('aligns horizontal grid lines with the displayed y-axis ticks', async () => {
@@ -1735,6 +1735,88 @@ describe('ForecastPage planner strategy (issue #359)', () => {
     render(<ForecastPage />);
     expect(await screen.findByTestId('forecast-plan-strategy')).toBeTruthy();
     expect(screen.queryByTestId('forecast-plan-spread-setting')).toBeNull();
+  });
+
+  // Issue #528: the temperature correction is opt-in and shows its fit.
+  it('shows the heating base temperature and fitted response when the correction is on', async () => {
+    apiGetMock.mockImplementation(async (path: string) => {
+      if (path === '/api/forecast') {
+        return {
+          ok: true,
+          data: {
+            ...fullPayload(),
+            temperature_fit: {
+              base_temp_c: 15.5,
+              kwh_per_c_day: 2.4,
+              days: 21,
+              temperature_spread_c: 9.5,
+            },
+          },
+        };
+      }
+      if (path === '/api/forecast/plan') return planPayload('charge');
+      if (path === '/api/settings') {
+        return {
+          ok: true,
+          data: {
+            forecast_min_soc_pct: 20,
+            forecast_temperature_correction: true,
+            forecast_heating_base_temp_c: 15.5,
+          },
+        };
+      }
+      return { ok: true, data: {} };
+    });
+    render(<ForecastPage />);
+    const input = (await screen.findByTestId(
+      'forecast-heating-base-input',
+    )) as HTMLInputElement;
+    expect(input.value).toBe('15.5');
+    expect(await screen.findByTestId('forecast-temperature-fit')).toHaveTextContent(
+      '2.40 kWh per °C per day from 21 days',
+    );
+    const toggle = screen.getByRole('switch', { name: 'Temperature Correction' });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('rejects an out-of-range heating base temperature without saving', async () => {
+    mockPage(planPayload('charge'), {
+      forecast_min_soc_pct: 20,
+      forecast_temperature_correction: true,
+      forecast_heating_base_temp_c: 15.5,
+    });
+    render(<ForecastPage />);
+    const input = await screen.findByTestId('forecast-heating-base-input');
+    apiPostMocked.mockClear();
+    fireEvent.change(input, { target: { value: '25' } });
+    fireEvent.blur(input);
+    await waitFor(() => {
+      expect(screen.getByTestId('forecast-heating-base-error')).toHaveTextContent(
+        /between 5 and 20/i,
+      );
+    });
+    expect(apiPostMocked).not.toHaveBeenCalledWith(
+      '/api/settings',
+      expect.objectContaining({ forecast_heating_base_temp_c: 25 }),
+    );
+  });
+
+  it('saves the heating base temperature on blur', async () => {
+    mockPage(planPayload('charge'), {
+      forecast_min_soc_pct: 20,
+      forecast_temperature_correction: true,
+      forecast_heating_base_temp_c: 15.5,
+    });
+    render(<ForecastPage />);
+    const input = await screen.findByTestId('forecast-heating-base-input');
+    apiPostMocked.mockClear();
+    fireEvent.change(input, { target: { value: '13' } });
+    fireEvent.blur(input);
+    await waitFor(() => {
+      expect(apiPostMocked).toHaveBeenCalledWith('/api/settings', {
+        forecast_heating_base_temp_c: 13,
+      });
+    });
   });
 
   it('shows the spread advice on the plan card, and nothing without it', async () => {

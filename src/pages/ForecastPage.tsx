@@ -45,7 +45,7 @@ import {
   consumptionExclusionNote,
   forecastXAxisTicks,
   forecastYAxisScale,
-  forwardHourTimestamps,
+  consumptionChartTimestamps,
   parseLeadMinutes,
   planAutoApplyTriggerLabel,
   insertChargeStartVertices,
@@ -349,6 +349,12 @@ function isValidEfficiencyPct(n: number): boolean {
   return Number.isInteger(n) && n >= 50 && n <= 100;
 }
 
+/** The heating base temperature the backend accepts, 5–20 °C. */
+function isValidHeatingBaseInput(value: string): boolean {
+  const n = Number(value);
+  return value.trim() !== '' && Number.isFinite(n) && n >= 5 && n <= 20;
+}
+
 /**
  * Saving for a Plan Settings field that saves on its own: posts
  * `{ [key]: next }`, then shows `next` through `show` and runs `after` (the
@@ -436,6 +442,17 @@ export default function ForecastPage() {
   const [chargeEffInput, setChargeEffInput] = useState<string>('90');
   const [dischargeEffInput, setDischargeEffInput] = useState<string>('95');
   const [effError, setEffError] = useState<string | null>(null);
+  // Temperature correction (issue #528), opt-in and off by default: a
+  // fitted degree-day term for electrically heated homes.
+  const [temperatureCorrection, setTemperatureCorrection] = useState(false);
+  const tempCorrectionSetting = usePlanSetting(
+    'forecast_temperature_correction',
+    setTemperatureCorrection,
+  );
+  const { saving: tempCorrectionSaving, error: tempCorrectionError } = tempCorrectionSetting;
+  const [heatingBaseInput, setHeatingBaseInput] = useState<string>('15.5');
+  const [heatingBase, setHeatingBase] = useState<number>(15.5);
+  const [heatingBaseError, setHeatingBaseError] = useState<string | null>(null);
   const [activeChart, setActiveChart] = useState<ForecastChart>('battery');
   // "Show Past" (issue #361): earlier planner decisions and what the
   // battery and the sun actually did, drawn behind the forward charts.
@@ -492,6 +509,8 @@ export default function ForecastPage() {
             forecast_charge_efficiency?: number;
             forecast_discharge_efficiency?: number;
             forecast_exclude_load_above_kw?: number | null;
+            forecast_temperature_correction?: boolean;
+            forecast_heating_base_temp_c?: number;
           } & Record<string, unknown>;
         }>('/api/settings'),
       ]);
@@ -513,6 +532,9 @@ export default function ForecastPage() {
       setPlanEveryWindow(settingsRes.data.forecast_plan_every_cheap_window === true);
       setPlanSpread(settingsRes.data.forecast_plan_spread_charge === true);
       setLoadAboveKw(settingsRes.data.forecast_exclude_load_above_kw ?? null);
+      setTemperatureCorrection(settingsRes.data.forecast_temperature_correction === true);
+      const heatingBase = settingsRes.data.forecast_heating_base_temp_c ?? 15.5;
+      setHeatingBase(heatingBase);
       if (syncForm) {
         if (settingsRes.data.forecast_min_soc_pct != null) {
           setMinSocPctInput(String(Math.round(settingsRes.data.forecast_min_soc_pct)));
@@ -528,6 +550,7 @@ export default function ForecastPage() {
         setPlanAutoApplyLeadInput(
           String(settingsRes.data.forecast_plan_auto_apply_lead_minutes ?? 30),
         );
+        setHeatingBaseInput(String(heatingBase));
       }
       setError(null);
     } catch (e) {
@@ -645,11 +668,40 @@ export default function ForecastPage() {
     }
   };
 
-  // The strategy (issue #359), "plan every cheap window" (#453) and
-  // "spread the charge" (#483) each change the plan, so each refetches it.
+  const saveHeatingBase = async () => {
+    if (heatingBaseInput.trim() === '') {
+      setHeatingBaseInput(String(heatingBase));
+      setHeatingBaseError('Heating base temperature is required');
+      window.setTimeout(
+        () => document.getElementById('forecast-heating-base')?.focus(),
+        0,
+      );
+      return;
+    }
+    if (!isValidHeatingBaseInput(heatingBaseInput)) {
+      setHeatingBaseError('Heating base temperature must be between 5 and 20 °C');
+      return;
+    }
+    const next = Number(heatingBaseInput);
+    setHeatingBaseError(null);
+    try {
+      await apiPost('/api/settings', { forecast_heating_base_temp_c: next });
+      setHeatingBase(next);
+      // Refetch: the fitted response and every corrected hour change.
+      await load(false);
+    } catch (e) {
+      setHeatingBaseError(e instanceof Error ? e.message : 'Save failed');
+    }
+  };
+
+  // The strategy (issue #359), "plan every cheap window" (#453),
+  // "spread the charge" (#483) and the temperature correction (#528) each
+  // change the plan, so each refetches it.
   const savePlanStrategy = (next: PlanStrategy) => strategySetting.save(next, () => load(false));
   const savePlanEveryWindow = (next: boolean) => everyWindowSetting.save(next, () => load(false));
   const savePlanSpread = (next: boolean) => spreadSetting.save(next, () => load(false));
+  const saveTemperatureCorrection = (next: boolean) =>
+    tempCorrectionSetting.save(next, () => load(false));
 
   // Persist the merged automatic-handling control. The next enabled state
   // is explicit — the checkbox toggle and the lead field's blur handler
@@ -713,6 +765,7 @@ export default function ForecastPage() {
   // and when the page unmounts — never only on blur (issue #391).
   const minSocSaver = useDeferredSave(saveMinSoc);
   const effSaver = useDeferredSave(saveEfficiencies);
+  const heatingBaseSaver = useDeferredSave(saveHeatingBase);
   // An edited lead time never toggles the trigger — it saves only while
   // automatic handling is on, and upgrades a legacy auto-refresh setting
   // to auto-apply.
@@ -1016,11 +1069,14 @@ export default function ForecastPage() {
     ? solarChart.map((p) => p.timestamp)
     : batteryChart.map((p) => p.timestamp);
   const consumptionEmpty =
-    data.consumption_weekday.length === 0 && data.consumption_weekend.length === 0;
-  const consumptionTimestamps =
-    forwardTimestamps.length > 0
-      ? forwardTimestamps
-      : forwardHourTimestamps(FORECAST_HORIZON_HOURS);
+    data.consumption_weekday.length === 0 &&
+    data.consumption_weekend.length === 0 &&
+    (data.consumption_hours?.length ?? 0) === 0;
+  const consumptionTimestamps = consumptionChartTimestamps(
+    data.consumption_hours,
+    forwardTimestamps,
+    FORECAST_HORIZON_HOURS,
+  );
   const consumptionChart = consumptionEmpty
     ? []
     : withCarCharging(
@@ -1028,6 +1084,7 @@ export default function ForecastPage() {
           data.consumption_weekday,
           data.consumption_weekend,
           consumptionTimestamps,
+          data.consumption_hours,
         ),
         data.ev_dispatch_hours,
       );
@@ -1668,6 +1725,87 @@ export default function ForecastPage() {
               Default 90 / 95 — round-trip ≈ 85.5%.
             </p>
           </div>
+          {/* Temperature correction (issue #528): opt-in degree-day term for
+              electrically heated homes. */}
+          <div className="border-t border-white/10 pt-2 mt-1 flex flex-col gap-1" data-testid="forecast-temperature-correction">
+            <div className="flex items-center gap-3 flex-wrap">
+              <span className="text-text-primary text-xs font-sans font-medium">
+                Temperature Correction
+              </span>
+              <Toggle
+                ariaLabel="Temperature Correction"
+                checked={temperatureCorrection}
+                onChange={(next) => void saveTemperatureCorrection(next)}
+                disabled={!data || tempCorrectionSaving}
+                testId="forecast-temperature-correction-toggle"
+              />
+              {tempCorrectionError && (
+                <span
+                  data-testid="forecast-temperature-correction-error"
+                  role="alert"
+                  className="text-xs text-red-400"
+                >
+                  {tempCorrectionError}
+                </span>
+              )}
+            </div>
+            <p className="text-[11px] text-text-secondary font-sans">
+              Adjusts the house-use prediction for how cold the forecast is.{' '}
+              <HelpTip label="Temperature Correction">
+                Most electric heating draws more on cold days. HEM learns how much each hour's
+                use rises per degree below the heating base temperature, then shifts the
+                prediction when the forecast is colder or milder than the last few weeks. It
+                needs a week of paired weather and usage history. Off, the prediction is the
+                typical day, which already includes an average winter.
+              </HelpTip>
+            </p>
+            {temperatureCorrection && (
+              <div className="flex items-center gap-3 flex-wrap">
+                <label
+                  htmlFor="forecast-heating-base"
+                  className="text-text-primary text-xs font-sans font-medium"
+                >
+                  Heating Base Temperature
+                </label>
+                <input
+                  id="forecast-heating-base"
+                  type="number"
+                  min={5}
+                  max={20}
+                  step={0.5}
+                  value={heatingBaseInput}
+                  onChange={(e) => {
+                    setHeatingBaseInput(e.target.value);
+                    heatingBaseSaver.edited(isValidHeatingBaseInput(e.target.value));
+                  }}
+                  onBlur={heatingBaseSaver.flush}
+                  onKeyDown={saveOnEnter(heatingBaseSaver)}
+                  disabled={!data}
+                  className="bg-bg-elevated text-text-primary rounded-lg px-3 py-1.5 text-sm font-mono w-20 border border-transparent focus:outline-none focus:border-accent disabled:opacity-50"
+                  data-testid="forecast-heating-base-input"
+                />
+                <span className="text-text-secondary text-xs font-sans">°C</span>
+                {heatingBaseError && (
+                  <span
+                    data-testid="forecast-heating-base-error"
+                    role="alert"
+                    className="text-xs text-red-400"
+                  >
+                    {heatingBaseError}
+                  </span>
+                )}
+              </div>
+            )}
+            {temperatureCorrection && data?.temperature_fit && (
+              <p
+                data-testid="forecast-temperature-fit"
+                className="text-[11px] text-text-secondary font-sans"
+              >
+                Fitted {data.temperature_fit.kwh_per_c_day.toFixed(2)} kWh per °C per day from{' '}
+                {data.temperature_fit.days} days of history.
+              </p>
+            )}
+          </div>
             </div>
           </details>
           </ReadOnlyHidden>
@@ -2062,7 +2200,7 @@ export default function ForecastPage() {
                 stroke="#38bdf8"
                 strokeWidth={2}
                 dot={false}
-                name="Weekday Median"
+                name="Weekday Prediction"
               />
               <Line
                 type="monotone"
@@ -2070,7 +2208,7 @@ export default function ForecastPage() {
                 stroke="#a78bfa"
                 strokeWidth={2}
                 dot={false}
-                name="Weekend Median"
+                name="Weekend Prediction"
               />
               {hasCarCharging && (
                 <Bar
