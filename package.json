@@ -66,6 +66,7 @@
     "zustand": "^5.0.16"
   },
   "overrides": {
+    "dompurify": "^3.5.1",
     "js-yaml": "^4.3.2",
     "minimatch": "^11.0.1",
     "katex": "^0.18.2",
