@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.30.1] - 2026-12-06
+
+### Fixed
+
+- **Invalid heating base temperatures are now rejected clearly.** Forecast settings no longer silently ignore a non-numeric heating base temperature; the save reports the problem instead.
+
 ## [1.30.0] - 2026-12-05
 
 ### Added
