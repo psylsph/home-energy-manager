@@ -2384,7 +2384,10 @@ pub async fn update_settings(
                 .as_bool()
                 .ok_or_else(|| "Temperature correction must be true or false".to_string())?;
         }
-        if let Some(value) = body.get("forecast_heating_base_temp_c").and_then(|v| v.as_f64()) {
+        if let Some(raw) = body.get("forecast_heating_base_temp_c") {
+            let value = raw.as_f64().ok_or_else(|| {
+                "Heating base temperature must be a number between 5 and 20 degrees".to_string()
+            })?;
             if !(5.0..=20.0).contains(&value) {
                 return Err(
                     "Heating base temperature must be between 5 and 20 degrees".to_string(),
