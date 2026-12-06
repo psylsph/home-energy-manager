@@ -23613,6 +23613,23 @@ pub(crate) mod tests {
                     < 1e-9
             );
 
+            // A non-numeric base temperature is a client bug, not a
+            // silently-ignored field: the save fails like the others.
+            let (status, body) = update_settings(
+                State(state.clone()),
+                Json(json!({ "forecast_heating_base_temp_c": "fifteen" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert!(body["error"]
+                .as_str()
+                .unwrap()
+                .contains("Heating base temperature"));
+            assert!(
+                (crate::settings::Settings::load().forecast_heating_base_temp_c - 15.5).abs()
+                    < 1e-9
+            );
+
             let (status, _) = update_settings(
                 State(state.clone()),
                 Json(json!({ "forecast_temperature_correction": "yes" })),
