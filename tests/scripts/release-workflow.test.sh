@@ -18,6 +18,9 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORKFLOW="$REPO_ROOT/.github/workflows/build.yml"
+# The per-platform build steps are a callable workflow of their own so the
+# macOS Intel build can run outside the release gate.
+PLATFORM_WORKFLOW="$REPO_ROOT/.github/workflows/build-platform.yml"
 
 PASS=0
 FAIL=0
@@ -59,10 +62,11 @@ assert_eq() {
   fi
 }
 
-WORKFLOW_YAML="$(cat "$WORKFLOW")"
+WORKFLOW_YAML="$(cat "$WORKFLOW" "$PLATFORM_WORKFLOW")"
 # grep -c exits 1 on zero matches; keep set -e from aborting the test.
 count_matches() {
-  grep -c -- "$1" "$WORKFLOW" || true
+  { grep -c -- "$1" "$WORKFLOW" "$PLATFORM_WORKFLOW" || true; } \
+    | awk -F: '{ total += $NF } END { print total + 0 }'
 }
 
 job_block() {
@@ -100,10 +104,20 @@ for pattern in \
   'Linux-RPM-ARM64-Home-Energy-Manager-${TAG}.rpm' \
   'Linux-RPM-x86_64-Home-Energy-Manager-${TAG}.rpm' \
   'macOS-Apple-Silicon-Home-Energy-Manager-${TAG}.dmg' \
-  'macOS-Intel-Home-Energy-Manager-${TAG}.dmg' \
   'Windows-MSI-Home-Energy-Manager-${TAG}.msi'; do
   assert_contains "publish job requires $pattern" "$pattern" "$WORKFLOW_YAML"
 done
+
+echo
+echo "2b. the macOS Intel build is built but does not gate the release"
+PUBLISH_JOB_BLOCK="$(job_block 'publish-release')"
+INTEL_JOB_BLOCK="$(job_block 'build-macos-intel')"
+GATED_MATRIX="$(job_block 'build')"
+assert_not_contains "publish job does not wait for the Intel build" "build-macos-intel" "$PUBLISH_JOB_BLOCK"
+assert_not_contains "the Intel DMG is not a required asset" 'macOS-Intel-Home-Energy-Manager-${TAG}.dmg' "$PUBLISH_JOB_BLOCK"
+assert_contains "the Intel build still runs for every release" "x86_64-apple-darwin" "$INTEL_JOB_BLOCK"
+assert_contains "the Intel build uses the shared platform workflow" "./.github/workflows/build-platform.yml" "$INTEL_JOB_BLOCK"
+assert_not_contains "the gated matrix no longer builds macOS Intel" "x86_64-apple-darwin" "$GATED_MATRIX"
 
 echo
 echo "3. the multi-arch Docker manifest merges pushed digests without rebuilding"

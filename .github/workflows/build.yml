@@ -174,6 +174,9 @@ jobs:
             fi
           done
 
+  # publish-release waits for every entry of this matrix, so only platforms
+  # that must hold a release back belong here. macOS Intel is built by
+  # build-macos-intel below instead.
   build:
     needs: verify-versions
     permissions:
@@ -183,389 +186,35 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-latest
+          - runner: macos-latest
             target: aarch64-apple-darwin
-          - platform: macos-latest
-            target: x86_64-apple-darwin
-          - platform: ubuntu-22.04
+          - runner: ubuntu-22.04
             target: x86_64-unknown-linux-gnu
-          - platform: ubuntu-24.04-arm
+          - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - platform: windows-latest
+          - runner: windows-latest
             target: x86_64-pc-windows-msvc
 
-    runs-on: ${{ matrix.platform }}
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      runner: ${{ matrix.runner }}
+      target: ${{ matrix.target }}
 
-    env:
-      CARGO_NET_RETRY: "10"
-      RUSTUP_MAX_RETRIES: "10"
+  # macOS Intel is built, but it does not gate the release. GitHub-hosted
+  # capacity for the Intel image keeps dropping out, leaving this job queued
+  # for hours; as one of the gated matrix entries above that alone held the
+  # whole release in draft. Uploading late is safe — action-gh-release v3
+  # PATCHes `draft: existingRelease.draft`, so the installer is attached to
+  # the release in whatever state it is already in.
+  build-macos-intel:
+    needs: verify-versions
+    permissions:
+      contents: write
 
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v6
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust dependencies and build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: src-tauri -> target
-          shared-key: ${{ matrix.platform }}
-          cache-on-failure: true
-
-      - name: Install frontend dependencies
-        uses: ./.github/actions/setup-frontend
-
-      - name: Install Linux dependencies
-        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-24.04-arm'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libwebkit2gtk-4.1-dev \
-            librsvg2-dev \
-            libssl-dev \
-            libgtk-3-dev \
-            libayatana-appindicator3-dev \
-            rpm
-
-      - name: Install Tauri CLI
-        shell: bash
-        env:
-          # Authenticates binstall's GitHub API lookups. Unauthenticated, a
-          # shared runner gets 403 rate-limited, binstall gives up on the
-          # prebuilt binary and compiles from source instead.
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          # --force bypasses binstall's "already installed" tracking, which
-          # can go stale after a partial ~/.cargo cache restore and leave
-          # `cargo tauri` unfindable ("no such command: tauri"). Retry to
-          # absorb transient GitHub-release download blips, including the
-          # binstall bootstrap download itself (it 502/503'd in v1.9.0).
-          for attempt in 1 2 3; do
-            if curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/94dc7fe43d6ed7bfa6a6ea24f60f85e3f41dd104/install-from-binstall-release.sh | bash \
-              && cargo binstall --force --locked --no-confirm tauri-cli@2.11.2; then exit 0; fi
-            echo "tauri-cli install failed on attempt $attempt; retrying in 15s..."
-            sleep 15
-          done
-          echo "::error::Failed to install tauri-cli after 3 attempts"
-          exit 1
-
-      - name: Build frontend
-        run: npm run build
-
-      - name: Build Tauri app (macOS)
-        if: matrix.platform == 'macos-latest'
-        env:
-          TAURI_BUNDLER_DMG_IGNORE_CI: false
-        # Retry the whole build: cargo's own CARGO_NET_RETRY covers within-
-        # attempt download retries, but a sustained crates.io connectivity
-        # blip (e.g. "Connection reset by peer") can still sink a single
-        # attempt. Re-running resumes from the partially-warm registry cache.
-        run: |
-          for attempt in 1 2 3; do
-            if cargo tauri build --target ${{ matrix.target }} --bundles dmg; then exit 0; fi
-            echo "macOS build failed on attempt $attempt; retrying in 20s..."
-            sleep 20
-          done
-          echo "::error::macOS build failed after 3 attempts"
-          exit 1
-
-      - name: Build Tauri app (Windows)
-        if: matrix.platform == 'windows-latest'
-        shell: bash
-        run: |
-          for attempt in 1 2 3; do
-            if cargo tauri build --target ${{ matrix.target }} --bundles msi; then exit 0; fi
-            echo "Windows build failed on attempt $attempt; retrying in 20s..."
-            sleep 20
-          done
-          echo "::error::Windows build failed after 3 attempts"
-          exit 1
-
-      - name: Install WinApp CLI
-        if: matrix.platform == 'windows-latest'
-        continue-on-error: true
-        uses: microsoft/setup-WinAppCli@v0.1
-        with:
-          version: v0.4.0
-
-      - name: Build unsigned Microsoft Store MSIX
-        if: matrix.platform == 'windows-latest'
-        continue-on-error: true
-        shell: pwsh
-        env:
-          MSIX_IDENTITY_NAME: ${{ vars.MSIX_IDENTITY_NAME }}
-          MSIX_PUBLISHER: ${{ vars.MSIX_PUBLISHER }}
-          MSIX_PUBLISHER_DISPLAY_NAME: ${{ vars.MSIX_PUBLISHER_DISPLAY_NAME }}
-        run: |
-          $version = (Get-Content "${{ github.workspace }}\package.json" | ConvertFrom-Json).version
-          $msixOutputLines = python "${{ github.workspace }}\scripts\prepare-msix.py" `
-            --target "${{ matrix.target }}" `
-            --version $version `
-            --repo-root "${{ github.workspace }}"
-          $msixOutputLine = $msixOutputLines |
-            Where-Object { $_ -like "MSIX_OUTPUT=*" } |
-            Select-Object -First 1
-          if (-not $msixOutputLine) {
-            throw "prepare-msix.py did not report an output path"
-          }
-
-          $bundleDir = "${{ github.workspace }}\src-tauri\target\${{ matrix.target }}\release\bundle\msix"
-          $stageDir = Join-Path $bundleDir "stage"
-          $output = $msixOutputLine.Substring("MSIX_OUTPUT=".Length)
-          winapp pack $stageDir `
-            --manifest (Join-Path $stageDir "Package.appxmanifest") `
-            --executable "givenergy-local.exe" `
-            --output $output
-          if ($LASTEXITCODE -ne 0) {
-            throw "winapp pack failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Build Tauri app (Linux)
-        if: matrix.platform == 'ubuntu-22.04' || matrix.platform == 'ubuntu-24.04-arm'
-        run: |
-          for attempt in 1 2 3; do
-            if cargo tauri build --target ${{ matrix.target }} --bundles deb,rpm; then exit 0; fi
-            echo "Linux build failed on attempt $attempt; retrying in 20s..."
-            sleep 20
-          done
-          echo "::error::Linux build failed after 3 attempts"
-          exit 1
-
-      - name: Customize macOS DMG
-        if: matrix.platform == 'macos-latest'
-        run: |
-          set -euo pipefail
-
-          DMG_PATH=$(find "$GITHUB_WORKSPACE/src-tauri/target/${{ matrix.target }}/release/bundle/dmg" -maxdepth 1 -name '*.dmg' -print -quit)
-          if [ -z "$DMG_PATH" ]; then
-            echo "No DMG found"
-            exit 1
-          fi
-          echo "Customizing DMG: $DMG_PATH"
-
-          MNT=$(mktemp -d)
-          STAGE=$(mktemp -d)
-          NEW_DMG="$RUNNER_TEMP/customized-${{ matrix.target }}.dmg"
-
-          cleanup() {
-            hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || hdiutil detach "$MNT" -force >/dev/null 2>&1 || true
-            rm -rf "$MNT" "$STAGE" "$NEW_DMG"
-          }
-          trap cleanup EXIT
-
-          # Mount original DMG read-only and copy contents to a writable staging dir.
-          hdiutil attach "$DMG_PATH" -mountpoint "$MNT" -nobrowse -readonly -quiet
-          ditto "$MNT" "$STAGE"
-          hdiutil detach "$MNT" -quiet >/dev/null 2>&1 || hdiutil detach "$MNT" -force
-
-          # Give macOS a moment to fully release the mounted image before
-          # creating a replacement.
-          sleep 2
-
-          # Keep the /Applications symlink — standard macOS DMG behaviour.
-          # The app is ad-hoc signed and macOS 26.5 will prompt the user to
-          # approve it via System Settings → Privacy & Security → "Open Anyway"
-          # on first launch. This one-time Gatekeeper approval is the normal
-          # macOS workflow for unsigned apps.
-
-          # Copy in the launcher script that auto-handles quarantine + zombie cleanup.
-          if [ -f "$GITHUB_WORKSPACE/launch.command" ]; then
-            cp "$GITHUB_WORKSPACE/launch.command" "$STAGE/Launch.command"
-            chmod +x "$STAGE/Launch.command"
-          fi
-
-          # Add concise install instructions.
-          cat > "$STAGE/README.txt" << 'EOF'
-          Home Energy Manager — macOS Install Notes
-          ======================================
-
-          1. Drag Home Energy Manager.app into the Applications folder
-          2. Double-click Launch.command to start the app (auto-handles Gatekeeper)
-             Or open Terminal and run: xattr -d com.apple.quarantine /Applications/Home\ Energy\ Manager.app
-             Or right-click the app → Open → Open
-
-          If Gatekeeper still blocks it on first launch:
-          System Settings → Privacy & Security → click "Open Anyway"
-
-          For Intel Macs, use the x86_64 (Intel) release.
-          EOF
-
-          # Rebuild DMG from staging directory.
-          for attempt in 1 2 3 4 5; do
-            if hdiutil create -ov -srcfolder "$STAGE" -format UDZO \
-              -volname "Home Energy Manager" -fs HFS+ "$NEW_DMG"; then
-              break
-            fi
-            echo "hdiutil create failed on attempt $attempt; retrying..."
-            sleep 3
-          done
-
-          if [ ! -f "$NEW_DMG" ]; then
-            echo "Failed to create customized DMG"
-            exit 1
-          fi
-
-          mv "$NEW_DMG" "$DMG_PATH"
-          echo "DMG customized successfully"
-
-      - name: Prepare release assets
-        env:
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
-          VERSION: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          if command -v python3 >/dev/null 2>&1; then
-            PYTHON_BIN=python3
-          else
-            PYTHON_BIN=python
-          fi
-
-          "$PYTHON_BIN" << 'PY'
-          import os
-          import shutil
-          from pathlib import Path
-
-          target = os.environ["TARGET"]
-          platform = os.environ["PLATFORM"]
-          version = os.environ["VERSION"]
-          product = "Home-Energy-Manager"
-
-          bundle_dir = Path("src-tauri") / "target" / target / "release" / "bundle"
-          out_dir = Path("release-assets")
-          out_dir.mkdir(exist_ok=True)
-
-          def arch_label() -> str:
-              if "aarch64" in target:
-                  return "ARM64"
-              if "x86_64" in target:
-                  return "x86_64"
-              return target
-
-          def friendly_name(path: Path) -> str:
-              ext = path.suffix
-              ext_lower = ext.lower()
-              arch = arch_label()
-
-              if ext_lower == ".dmg":
-                  if "aarch64" in target:
-                      return f"macOS-Apple-Silicon-{product}-{version}.dmg"
-                  return f"macOS-Intel-{product}-{version}.dmg"
-              if ext_lower == ".msi":
-                  return f"Windows-MSI-{product}-{version}.msi"
-              if ext_lower == ".msix":
-                  return f"Windows-Store-MSIX-{product}-{version}.msix"
-
-              if ext_lower == ".deb":
-                  return f"Linux-Debian-{arch}-{product}-{version}.deb"
-              if ext_lower == ".rpm":
-                  return f"Linux-RPM-{arch}-{product}-{version}.rpm"
-              return f"{platform}-{arch}-{product}-{version}{ext}"
-
-          copied = []
-          for path in bundle_dir.rglob("*"):
-              if not path.is_file():
-                  continue
-              if path.suffix.lower() not in {".dmg", ".deb", ".rpm", ".msi", ".msix"}:
-                  continue
-              dest = out_dir / friendly_name(path)
-              if " " in dest.name:
-                  raise SystemExit(f"Release asset filename must not contain spaces: {dest.name}")
-              shutil.copy2(path, dest)
-              copied.append(dest)
-              print(f"Prepared release asset: {dest}")
-
-          if not copied:
-              raise SystemExit(f"No release assets found under {bundle_dir}")
-          PY
-
-      - name: Verify release assets
-        env:
-          TARGET: ${{ matrix.target }}
-          PLATFORM: ${{ matrix.platform }}
-          VERSION: ${{ github.ref_name }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          expected_version="${VERSION#v}"
-
-          if [ "$PLATFORM" = "macos-latest" ]; then
-            dmg=$(find release-assets -maxdepth 1 -name '*.dmg' -print -quit)
-            if [ -z "$dmg" ]; then
-              echo "No macOS DMG prepared"
-              exit 1
-            fi
-
-            mnt=$(mktemp -d)
-            cleanup() {
-              hdiutil detach "$mnt" -quiet >/dev/null 2>&1 || hdiutil detach "$mnt" -force >/dev/null 2>&1 || true
-              rm -rf "$mnt"
-            }
-            trap cleanup EXIT
-
-            hdiutil attach "$dmg" -mountpoint "$mnt" -nobrowse -readonly -quiet
-            app=$(find "$mnt" -maxdepth 2 -name '*.app' -print -quit)
-            if [ -z "$app" ]; then
-              echo "No .app found inside DMG"
-              exit 1
-            fi
-
-            plist_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-            if [ "$plist_version" != "$expected_version" ]; then
-              echo "DMG app version mismatch: expected $expected_version, got $plist_version"
-              exit 1
-            fi
-
-            if ! grep -R "$expected_version" "$app/Contents/Resources/dist" >/dev/null; then
-              echo "Bundled frontend does not contain expected version $expected_version"
-              exit 1
-            fi
-
-            # This marker comes from the responsive bottom-nav fix and catches
-            # accidental packaging of the older frontend bundle.
-            if ! grep -R "min-w-0 flex-1" "$app/Contents/Resources/dist" >/dev/null; then
-              echo "Bundled frontend is missing the responsive bottom-nav fix"
-              exit 1
-            fi
-
-            echo "Verified macOS DMG contains app/frontend version $expected_version"
-          fi
-
-      - name: Upload release assets (draft)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          name: "Home Energy Manager ${{ github.ref_name }}"
-          body: |
-            ## Which file should I download?
-
-            | File prefix | Platform |
-            |---|---|
-            | `macOS-Apple-Silicon-...dmg` | **macOS** — Apple Silicon (M1/M2/M3/M4) |
-            | `macOS-Intel-...dmg` | **macOS** — Intel |
-            | `Windows-MSI-...msi` | **Windows** — MSI installer |
-            | `Windows-Store-MSIX-...msix` | **Microsoft Store submission** — unsigned package, not for direct installation |
-            | `Linux-Debian-x86_64-...deb` | **Linux** — Debian/Ubuntu (x86_64) |
-            | `Linux-Debian-ARM64-...deb` | **Linux** — Debian/Ubuntu (ARM64, e.g. Raspberry Pi) |
-            | `Linux-RPM-x86_64-...rpm` | **Linux** — RHEL/Fedora/openSUSE (x86_64) |
-            | `Linux-RPM-ARM64-...rpm` | **Linux** — RHEL/Fedora/openSUSE (ARM64) |
-            | `Android-Chromebook-...apk` | **Chromebook** — Android APK (ARM64 & x86_64) |
-
-            > **Windows security notice**: Windows SmartScreen may warn that the MSI is from an unknown publisher because the app is not code-signed. The installer is scanned clean by VirusTotal. If your antivirus flags it as malware, please report a security vulnerability at <https://github.com/psylsph/home-energy-manager/issues>.
-
-            > **macOS users**: Drag the app to your Applications folder. On first launch Gatekeeper may block it — open System Settings → Privacy & Security → click "Open Anyway". Or right-click the app → Open. See README.txt inside the DMG for details.
-
-            ---
-
-            See [CHANGELOG.md](https://github.com/psylsph/home-energy-manager/blob/master/CHANGELOG.md) for details.
-          draft: true
-          prerelease: false
-          files: release-assets/*
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      runner: macos-latest
+      target: x86_64-apple-darwin
 
   build-android:
     needs: verify-versions
@@ -715,8 +364,11 @@ jobs:
   # made releases/latest flip to the new tag while the other installers
   # were still uploading (issue #291: updaters read "latest" in that
   # window and got 404s on the missing .deb). This job runs only after
-  # every build has uploaded, verifies every user-facing installer is on
-  # the draft, and only then makes the release public.
+  # every gated build has uploaded, verifies every gated installer is on the
+  # draft, and only then makes the release public. The macOS Intel build is
+  # deliberately not in `needs` (see build-macos-intel); its DMG is not
+  # required here either, so a stalled Intel runner can never hold the
+  # release back.
   publish-release:
     name: Publish release once every asset is uploaded
     needs: [build, build-android, merge-docker-manifest]
@@ -755,7 +407,9 @@ jobs:
 
             missing=""
             # The unsigned Windows Store MSIX is best-effort (continue-on-error
-            # upstream), so it is deliberately not required here.
+            # upstream), so it is deliberately not required here. Neither is
+            # the macOS Intel DMG: that build does not gate the release and
+            # attaches to the release whenever its runner turns up.
             for pattern in \
               "Android-Chromebook-*-${TAG}.apk" \
               "Linux-Debian-ARM64-Home-Energy-Manager-${TAG}.deb" \
@@ -763,7 +417,6 @@ jobs:
               "Linux-RPM-ARM64-Home-Energy-Manager-${TAG}.rpm" \
               "Linux-RPM-x86_64-Home-Energy-Manager-${TAG}.rpm" \
               "macOS-Apple-Silicon-Home-Energy-Manager-${TAG}.dmg" \
-              "macOS-Intel-Home-Energy-Manager-${TAG}.dmg" \
               "Windows-MSI-Home-Energy-Manager-${TAG}.msi"; do
               matched=no
               while IFS= read -r asset; do

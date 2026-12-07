@@ -206,7 +206,7 @@ Forgetting the Gateway negate inverts the battery arrow and the derived grid pow
 2. Re-pin the Proxmox bootstrap: `SCRIPT_REF` in `scripts/proxmox/create-lxc.sh` → `vX.Y.Z`, and `INSTALLER_SHA256` (digest of `git show vX.Y.Z:scripts/proxmox/install.sh`) when `install.sh` changed. `tests/scripts/proxmox-lxc.test.sh` fails if the pin trails.
 3. Add a `CHANGELOG.md` heading.
 4. Commit, then **immediately tag** `vX.Y.Z` matching the changelog heading; push both. The tag triggers `.github/workflows/build.yml`.
-5. Platform jobs upload to a **draft**; `publish-release` checks every installer before publishing (#291). If it fails, fix and re-run — don't publish by hand.
+5. Platform jobs upload to a **draft**; `publish-release` checks every installer before publishing (#291). The macOS Intel build is not gated: GitHub-hosted Intel capacity stalls for hours, so it attaches its DMG whenever it finishes. If `publish-release` fails, fix and re-run — don't publish by hand.
 
 ### Changelog style
 

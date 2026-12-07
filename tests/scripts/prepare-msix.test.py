@@ -114,7 +114,12 @@ class PrepareMsixTests(unittest.TestCase):
             self.assertEqual((restaged / "givenergy-local.exe").read_bytes(), b"exe")
 
     def test_release_workflow_builds_an_unsigned_store_package(self) -> None:
-        workflow = (REPO_ROOT / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+        # The per-platform steps live in the callable build-platform.yml the
+        # release workflow calls; the MSIX packaging runs there.
+        workflow = "\n".join(
+            (REPO_ROOT / ".github" / "workflows" / name).read_text(encoding="utf-8")
+            for name in ("build.yml", "build-platform.yml")
+        )
         self.assertIn("uses: microsoft/setup-WinAppCli@v0.1", workflow)
         self.assertIn("version: v0.4.0", workflow)
         self.assertGreaterEqual(workflow.count("continue-on-error: true"), 2)
