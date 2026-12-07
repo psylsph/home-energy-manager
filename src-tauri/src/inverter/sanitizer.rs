@@ -5779,17 +5779,6 @@ mod tests {
     #[test]
     fn a_gateways_fast_poll_carries_its_schedule_without_a_warning() {
         use tracing_subscriber::layer::SubscriberExt;
-        let ring = std::sync::Arc::new(crate::server::logs::LogRing::new(50));
-        let subscriber = tracing_subscriber::Registry::default()
-            .with(crate::server::logs::LogCaptureLayer::new(ring.clone()));
-        let _guard =
-            tracing::dispatcher::set_default(&tracing::dispatcher::Dispatch::new(subscriber));
-        let warned = |ring: &crate::server::logs::LogRing| {
-            ring.read_all()
-                .iter()
-                .filter(|l| l.contains("Extended schedule block missing"))
-                .count()
-        };
         let slot = crate::inverter::model::ScheduleSlot {
             enabled: true,
             start_hour: 2,
@@ -5797,6 +5786,35 @@ mod tests {
             end_hour: 3,
             end_minute: 0,
             target_soc: 80,
+        };
+        let ring = std::sync::Arc::new(crate::server::logs::LogRing::new(50));
+        let subscriber = tracing_subscriber::Registry::default()
+            .with(crate::server::logs::LogCaptureLayer::new(ring.clone()));
+        let dispatch = tracing::dispatcher::Dispatch::new(subscriber);
+        // A concurrently running test can hit this callsite under the no-op
+        // global subscriber after `Dispatch::new` but before `set_default`
+        // below, caching its interest as "never". Reproduce that ordering
+        // deterministically; the rebuild after `set_default` must undo it.
+        let mut prev = InverterSnapshot {
+            device_type: DeviceType::Gen3Hybrid,
+            ..Default::default()
+        };
+        prev.charge_slots[2] = slot.clone();
+        let mut snap = InverterSnapshot {
+            device_type: DeviceType::Gen3Hybrid,
+            ..Default::default()
+        };
+        carry_forward_optional_block_values(&mut snap, Some(&prev), true, false, true, true);
+
+        let _guard = tracing::dispatcher::set_default(&dispatch);
+        // Re-evaluate the cache so this thread's subscriber actually sees the
+        // event despite the registration above.
+        tracing::callsite::rebuild_interest_cache();
+        let warned = |ring: &crate::server::logs::LogRing| {
+            ring.read_all()
+                .iter()
+                .filter(|l| l.contains("Extended schedule block missing"))
+                .count()
         };
         for (device_type, parallel, expected_warnings) in
             [(DeviceType::Gateway, 2, 0), (DeviceType::Gen3Hybrid, 0, 1)]
