@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.30.2] - 2026-12-07
+
+### Changed
+
+- **The libraries used to build and test HEM are up to date.** Routine patch updates to the build toolchain and one supporting library; nothing changes in the app itself.
+
 ## [1.30.1] - 2026-12-06
 
 ### Fixed
