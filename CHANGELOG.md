@@ -2,7 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [1.31.0] - 2026-12-11
+
+### Fixed
+
+- **Pausing the battery no longer charges it.** On inverters with the native discharge pause, the Load Discharge Limiter now stops discharge without raising the minimum SOC, so the slow trickle into the battery while it is meant to be held stops. Older models hold the battery at its current SOC instead of 100%. The temperature limiter pauses the same way, and so does the dashboard Pause button on inverters with the native pause; there it stays on until you press Resume, even across a restart. Turning the limiter off releases the pause at once, and HEM no longer shows its own pause as your Timed Discharge. (#529)
+- **The Intelligent Octopus Go hold and the Charge Cap share the same pause.** On every inverter with the native pause, not just the All-in-Ones, the smart-charge hold now stops discharge without raising the minimum SOC, and so does choosing Eco Paused through the API. The Charge Cap and a discharge pause now run side by side: when the hold ends or you press Resume, the cap carries on stopping the battery charging.
 
 ## [1.30.2] - 2026-12-07
 
