@@ -80,8 +80,8 @@ use crate::inverter::state_machines::{
 pub use crate::inverter::state_machines::{
     AdaptiveChargeState, AutoWinterConfig, AutoWinterSaved, AutoWinterState, DischargeFloorConfig,
     DischargeFloorState, DispatchHoldNative, DispatchHoldRetry, DispatchHoldState,
-    LoadLimiterConfig, LoadLimiterSaved, LoadLimiterState, PriceSlot, TemperatureLimiterConfig,
-    TemperatureLimiterState,
+    LoadLimiterConfig, LoadLimiterSaved, LoadLimiterState, NativePauseHold, PriceSlot,
+    TemperatureLimiterConfig, TemperatureLimiterState,
 };
 use crate::modbus::client::GatewayPollScope;
 use crate::modbus::client::ModbusClient;
@@ -568,11 +568,20 @@ pub struct AppState {
     pub temperature_limiter_state: Arc<Mutex<TemperatureLimiterState>>,
     /// Intelligent Octopus Go dispatch hold runtime state (issue #394).
     pub dispatch_hold_state: Arc<Mutex<DispatchHoldState>>,
-    /// Whether the inverter is taking the dispatch hold's pause (issue #431).
+    /// Whether the inverter is taking the reserve-path dispatch hold's pause
+    /// (issue #431). The AIO hold's native pause uses `native_pause_retry`.
     pub dispatch_hold_retry: Arc<Mutex<DispatchHoldRetry>>,
-    /// HR 318-320 an AIO dispatch hold has to put back (issue #431);
-    /// mirrors `Settings::dispatch_hold_native`.
-    pub dispatch_hold_native: Arc<Mutex<Option<DispatchHoldNative>>>,
+    /// Whether the inverter is taking the shared native record's pause or
+    /// restore (issue #529). Separate from the reserve hold's: both can run
+    /// at once off the AIO (review, 10 Dec, #1).
+    pub native_pause_retry: Arc<Mutex<crate::inverter::native_pause::NativePauseRetry>>,
+    /// The dashboard Pause owns the shared native pause until Resume (issue
+    /// #529, phase 3); mirrors `Settings::manual_pause_active`.
+    pub manual_pause: Arc<Mutex<bool>>,
+    /// The shared native HR 318-320 capture the load limiter, dispatch hold
+    /// and (later) the charge cap own together (issues #431 and #529);
+    /// mirrors `Settings::native_pause_hold`.
+    pub native_pause_hold: Arc<Mutex<Option<NativePauseHold>>>,
     /// The battery top-up during a smart charge (issue #434); its run
     /// mirrors `Settings::dispatch_charge_run`.
     pub dispatch_charge: Arc<Mutex<crate::inverter::dispatch_charge::DispatchChargeShared>>,
@@ -850,7 +859,9 @@ impl AppState {
             temperature_limiter_state: Arc::new(Mutex::new(TemperatureLimiterState::default())),
             dispatch_hold_state: Arc::new(Mutex::new(DispatchHoldState::default())),
             dispatch_hold_retry: Arc::new(Mutex::new(DispatchHoldRetry::default())),
-            dispatch_hold_native: Arc::new(Mutex::new(None)),
+            native_pause_retry: Arc::new(Mutex::new(Default::default())),
+            manual_pause: Arc::new(Mutex::new(false)),
+            native_pause_hold: Arc::new(Mutex::new(None)),
             dispatch_charge: Arc::new(Mutex::new(Default::default())),
             plan_rate: Arc::new(Mutex::new(Default::default())),
             calibration_run: Arc::new(Mutex::new(None)),
@@ -2728,6 +2739,16 @@ async fn current_discharge_control_owner(state: &Arc<AppState>) -> Option<Discha
     let force_charge = state.force_charge_revert.lock().await.is_some();
     let force_discharge = state.force_discharge_revert.lock().await.is_some();
     let native_pause = state.pause_mode_revert.lock().await.is_some();
+    // Only a record whose pause blocks discharge (holding or being restored)
+    // claims control; the charge cap's mode 1 never did (issue #529, phase 4).
+    let shared_native_hold = state
+        .native_pause_hold
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|hold| {
+            hold.applied_mode & crate::inverter::native_pause::PAUSE_DISCHARGE != 0
+        });
     let load_paused = state.load_limiter_state.lock().await.is_actively_pausing();
     let temperature_paused = state
         .temperature_limiter_state
@@ -2775,7 +2796,9 @@ async fn current_discharge_control_owner(state: &Arc<AppState>) -> Option<Discha
     if force_charge || force_discharge {
         arbiter.request(DischargeControlOwner::ManualForce);
     }
-    if native_pause {
+    if native_pause || shared_native_hold {
+        // The authenticated pause and the shared native record both own HR 318
+        // until their restoration reads back. Keep automations behind them.
         arbiter.request(DischargeControlOwner::ExplicitPause);
     }
     if timed_export_active {
@@ -2851,12 +2874,115 @@ fn pause_limiters_owner(limiter_involved: bool) -> DischargeControlOwner {
     }
 }
 
+/// The arbiter owner for this poll's pause-owner writes, one rule for the
+/// preview and [`arbitrate_pause_limiter_writes`]: the preview once claimed
+/// Safety for the dashboard Pause's own batch, which the real arbitration
+/// then sent as ExplicitPause and lost to that claim, so the Pause never
+/// reached the inverter (#529 phase 3). The charge cap's writes claim no
+/// discharge control and are left out.
+fn pause_writes_owner(
+    writes: &[(&'static str, Vec<RegisterWrite>)],
+    limiter_active: bool,
+) -> DischargeControlOwner {
+    use crate::inverter::state_machines::{NATIVE_CHARGE_CAP_LABEL, NATIVE_MANUAL_PAUSE_LABEL};
+    let labels: Vec<_> = writes
+        .iter()
+        .map(|(label, _)| *label)
+        .filter(|label| *label != NATIVE_CHARGE_CAP_LABEL)
+        .collect();
+    let limiter_involved = limiter_active
+        || labels
+            .iter()
+            .any(|label| *label != DISPATCH_HOLD_LABEL && *label != NATIVE_MANUAL_PAUSE_LABEL);
+    // The dashboard Pause alone is the user's explicit pause, below the hold
+    // and Manual Force (phase 3).
+    if !limiter_involved
+        && !labels.is_empty()
+        && labels
+            .iter()
+            .all(|label| *label == NATIVE_MANUAL_PAUSE_LABEL)
+    {
+        DischargeControlOwner::ExplicitPause
+    } else {
+        pause_limiters_owner(limiter_involved)
+    }
+}
+
+/// HR 318-320 that Force Discharge or the calibration cycle has lifted and
+/// will put back. A native pause starting meanwhile owes those registers back,
+/// not the temporary ones (code review, 11 Dec, #4). Force's baseline stays
+/// until its restore confirms; the after-restart fallback restore has none
+/// and never writes HR 318. Taken before the limiter locks.
+async fn hr318_borrow(state: &AppState) -> Option<(u16, u16, u16)> {
+    if let Some(run) = state.calibration_run.lock().await.as_ref() {
+        return hr318_from_writes(&run.restore_writes, |w| (w.address, w.value));
+    }
+    let revert = state.force_discharge_revert.lock().await;
+    let revert = revert.as_ref()?;
+    let mode = revert
+        .battery_pause_mode_raw
+        .filter(|_| crate::server::api::force_discharge_pause_mode_supported(revert))?;
+    Some((
+        mode,
+        revert.battery_pause_slot_start_raw.unwrap_or(0),
+        revert.battery_pause_slot_end_raw.unwrap_or(0),
+    ))
+}
+
+/// HR 318-320 as a restore batch writes them, when it writes HR 318.
+fn hr318_from_writes<W>(writes: &[W], parts: impl Fn(&W) -> (u16, u16)) -> Option<(u16, u16, u16)> {
+    use crate::modbus::registers::{
+        HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+    };
+    let value = |address| {
+        writes
+            .iter()
+            .map(&parts)
+            .filter(|(a, _)| *a == address)
+            .map(|(_, v)| v)
+            .last()
+    };
+    Some((
+        value(HR_BATTERY_PAUSE_MODE)?,
+        value(HR_BATTERY_PAUSE_SLOT_1_START).unwrap_or(0),
+        value(HR_BATTERY_PAUSE_SLOT_1_END).unwrap_or(0),
+    ))
+}
+
+/// Whether to alert that the native pause is failing. The cap's charge-only
+/// pause sends no such alert (the battery discharging says nothing about it),
+/// so it must not use up the once-per-pause flag either: a discharge owner
+/// joining the same record would then never alert (code review, 11 Dec, 2nd
+/// round, #3).
+fn take_native_failing_alert(
+    retry: &mut crate::inverter::native_pause::NativePauseRetry,
+    source: &str,
+    battery_power_w: i32,
+) -> bool {
+    source != "charge_cap" && retry.take_notification_while_discharging(battery_power_w)
+}
+
 /// Run a dry-run evaluation (the arbiter preview of the pause owners) without
 /// its log lines: the real evaluation later in the poll logs the same events,
 /// and the Logs page showed every hold start and failure twice (seventh code
 /// review #7).
 fn quietly<T>(dry_run: impl FnOnce() -> T) -> T {
     tracing::subscriber::with_default(tracing::subscriber::NoSubscriber::default(), dry_run)
+}
+
+/// The dispatch hold's pause isn't being taken: its reserve pause off the
+/// AIO, or on the AIO the native record while it is the hold's.
+pub(crate) async fn dispatch_hold_failing(state: &AppState) -> bool {
+    if state.dispatch_hold_retry.lock().await.failing() {
+        return true;
+    }
+    let hold_owns_record = state
+        .native_pause_hold
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|hold| hold.dispatch_hold);
+    hold_owns_record && state.native_pause_retry.lock().await.failing()
 }
 
 /// The AIO hold's new capture couldn't be saved, so its pause mustn't go out
@@ -2867,42 +2993,83 @@ fn quietly<T>(dry_run: impl FnOnce() -> T) -> T {
 fn dispatch_capture_not_saved(
     state: &mut DispatchHoldState,
     retry: &mut DispatchHoldRetry,
-    native: &mut Option<crate::inverter::state_machines::DispatchHoldNative>,
+    native: &mut Option<NativePauseHold>,
     before: (
         DispatchHoldState,
         DispatchHoldRetry,
-        Option<crate::inverter::state_machines::DispatchHoldNative>,
+        Option<NativePauseHold>,
     ),
     writes: &mut Vec<(&'static str, Vec<RegisterWrite>)>,
     now: i64,
 ) {
     (*state, *retry, *native) = before;
     retry.pause_unread(now);
-    writes.retain(|(label, _)| *label != DISPATCH_HOLD_LABEL);
+    // Every batch that touches HR 318-320 came from the record that wasn't
+    // saved, whichever owner's label it carries (the Charge Cap's was once
+    // missed from a list here: review, 10 Dec, #1). The reserve path's
+    // "Load limiter" writes don't depend on the record, and the load state
+    // that sent them isn't rolled back: dropping them could lose a restore.
+    use crate::modbus::registers::{
+        HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+    };
+    writes.retain(|(label, batch)| {
+        *label != DISPATCH_HOLD_LABEL
+            && !batch.iter().any(|w| {
+                matches!(
+                    w.address,
+                    HR_BATTERY_PAUSE_MODE
+                        | HR_BATTERY_PAUSE_SLOT_1_START
+                        | HR_BATTERY_PAUSE_SLOT_1_END
+                )
+            })
+    });
 }
 
 /// Claim the arbiter for this poll's pause-owner writes and return the ones
 /// to send. Writes a higher owner keeps from going out were never sent, so
 /// the dispatch hold's retry bookkeeping goes back to `retry_before`: they
-/// must not count as attempts the inverter refused.
+/// must not count as attempts the inverter refused. The native record goes
+/// back too when its HR 318-320 writes are held: saved and stamped, it said
+/// HEM was pausing while Force Discharge or calibration ran (code review, 11
+/// Dec, 3rd round, #6). Called before the record is saved.
 fn arbitrate_pause_limiter_writes(
     arbiter: &mut DischargeControlArbiter,
     writes: Vec<(&'static str, Vec<RegisterWrite>)>,
     limiter_involved: bool,
-    retry: &mut DispatchHoldRetry,
-    retry_before: &DispatchHoldRetry,
+    (retry, retry_before): (&mut DispatchHoldRetry, &DispatchHoldRetry),
+    (native_retry, native_retry_before): (&mut DispatchHoldRetry, &DispatchHoldRetry),
+    (native_hold, native_hold_before): (&mut Option<NativePauseHold>, &Option<NativePauseHold>),
 ) -> Vec<(&'static str, Vec<RegisterWrite>)> {
     if writes.is_empty() {
         return writes;
     }
-    let limiter_involved = limiter_involved
-        || writes
+    use crate::inverter::state_machines::NATIVE_CHARGE_CAP_LABEL;
+    // The charge cap's writes stop charging only: they claim no discharge
+    // control, as before they moved onto the record (issue #529, phase 4).
+    if !limiter_involved
+        && writes
             .iter()
-            .any(|(label, _)| *label != DISPATCH_HOLD_LABEL);
-    if arbiter.request(pause_limiters_owner(limiter_involved)) {
+            .all(|(label, _)| *label == NATIVE_CHARGE_CAP_LABEL)
+    {
+        return writes;
+    }
+    if arbiter.request(pause_writes_owner(&writes, limiter_involved)) {
         writes
     } else {
+        use crate::modbus::registers::{
+            HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+        };
         *retry = retry_before.clone();
+        *native_retry = native_retry_before.clone();
+        let record_held = writes.iter().flat_map(|(_, batch)| batch).any(|w| {
+            matches!(
+                w.address,
+                HR_BATTERY_PAUSE_MODE | HR_BATTERY_PAUSE_SLOT_1_START | HR_BATTERY_PAUSE_SLOT_1_END
+            )
+        });
+        if record_held {
+            *native_hold = native_hold_before.clone();
+        }
         Vec::new()
     }
 }
@@ -3193,7 +3360,7 @@ async fn run_dispatch_charge(
         (dispatch, dispatches.holding_for_restart(now))
     };
     let hold_holding = *state.dispatch_hold_state.lock().await == DispatchHoldState::Holding;
-    let hold_failing = state.dispatch_hold_retry.lock().await.failing();
+    let hold_failing = dispatch_hold_failing(state).await;
     let manual_force = state.force_charge_revert.lock().await.is_some()
         || state.force_charge_restoration.lock().await.is_some();
     let safety = state.load_limiter_state.lock().await.is_actively_pausing()
@@ -5158,10 +5325,22 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                     let mut preview_dispatch_state = dispatch_state;
                                     let mut preview_dispatch_retry =
                                         state.dispatch_hold_retry.lock().await.clone();
-                                    let mut preview_dispatch_native =
-                                        state.dispatch_hold_native.lock().await.clone();
+                                    let mut preview_native_retry =
+                                        state.native_pause_retry.lock().await.clone();
+                                    let mut preview_native_hold =
+                                        state.native_pause_hold.lock().await.clone();
                                     let mut preview_saved =
                                         state.load_limiter_saved.lock().await.clone();
+                                    let external_pause =
+                                        state.pause_mode_revert.lock().await.is_some();
+                                    let preview_manual_pause = *state.manual_pause.lock().await;
+                                    // Last poll's wish: the cap decides later in this
+                                    // poll, and leaving it out would preview its
+                                    // pause being released.
+                                    let preview_charge =
+                                        state.charge_cap.lock().await.runtime.request;
+                                    let preview_borrowed_prior = hr318_borrow(&state).await;
+                                    let mut preview_charge_blocked = false;
                                     let preview_writes = quietly(|| {
                                         evaluate_pause_limiters(
                                             &snapshot,
@@ -5172,8 +5351,14 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                                 load_state: &mut preview_load_state,
                                                 dispatch_state: &mut preview_dispatch_state,
                                                 dispatch_retry: &mut preview_dispatch_retry,
-                                                dispatch_native: &mut preview_dispatch_native,
+                                                native_retry: &mut preview_native_retry,
+                                                native_hold: &mut preview_native_hold,
                                                 saved: &mut preview_saved,
+                                                manual_pause: preview_manual_pause,
+                                                external_pause,
+                                                charge: preview_charge,
+                                                charge_blocked: &mut preview_charge_blocked,
+                                                borrowed_prior: preview_borrowed_prior,
                                             },
                                             in_dispatch,
                                             poll_settings.poll_interval,
@@ -5181,15 +5366,21 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             false,
                                         )
                                     });
-                                    let limiter_involved = preview_load_state
+                                    // The cap's own writes stop charging only and
+                                    // claim no discharge control.
+                                    let preview_writes: Vec<_> = preview_writes
+                                        .into_iter()
+                                        .filter(|(label, _)| {
+                                            *label
+                                                != crate::inverter::state_machines::NATIVE_CHARGE_CAP_LABEL
+                                        })
+                                        .collect();
+                                    let limiter_active = preview_load_state
                                         .is_actively_pausing()
-                                        || preview_temperature_state.is_actively_pausing()
-                                        || preview_writes
-                                            .iter()
-                                            .any(|(label, _)| *label != DISPATCH_HOLD_LABEL);
+                                        || preview_temperature_state.is_actively_pausing();
                                     (reaches_battery
                                         && (already_pausing || !preview_writes.is_empty()))
-                                    .then(|| pause_limiters_owner(limiter_involved))
+                                    .then(|| pause_writes_owner(&preview_writes, limiter_active))
                                 };
                                 if let Some(owner) = safety_demand {
                                     discharge_arbiter.request(owner);
@@ -5303,10 +5494,12 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                 }
 
                                 // ---- Charge cap (issue #426) ----
-                                // Pauses charging (HR 318 mode 1) at the cap and
-                                // lets go below the resume level, or whenever a
-                                // charge slot, Force Charge or calibration wants
-                                // the battery charging. Never over another pause.
+                                // Decides whether to pause charging (HR 318 mode
+                                // 1) at the cap and let go below the resume level,
+                                // or whenever a charge slot, Force Charge or
+                                // calibration wants the battery charging. The
+                                // shared native-pause record applies it with the
+                                // limiters below (issue #529, phase 4).
                                 {
                                     // Read fresh, after this poll's reverts, and one
                                     // lock at a time.
@@ -5316,8 +5509,6 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         state.force_discharge_revert.lock().await.is_some();
                                     let pause_revert =
                                         state.pause_mode_revert.lock().await.is_some();
-                                    let dispatch_native =
-                                        state.dispatch_hold_native.lock().await.is_some();
                                     let context = crate::inverter::charge_cap::context_for(
                                         &snapshot,
                                         inverter_minute,
@@ -5325,25 +5516,11 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         force_charge,
                                         force_discharge,
                                         pause_revert,
-                                        dispatch_native,
                                     );
-                                    let writes = crate::inverter::charge_cap::advance(
+                                    crate::inverter::charge_cap::advance(
                                         &state, &snapshot, context,
                                     )
                                     .await;
-                                    if !writes.is_empty() {
-                                        write_registers_fail_fast_with_gap(
-                                            &mut client,
-                                            &writes,
-                                            "Charge cap",
-                                            write_gap,
-                                        )
-                                        .await;
-                                        // Code review #9: the dispatch hold runs
-                                        // later this poll and must not capture
-                                        // HR 318 from before this write.
-                                        pause_registers_written_by(&mut snapshot, &writes);
-                                    }
                                 }
 
                                 // ---- Timed Export state machine ----
@@ -6116,6 +6293,12 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                 // releases only its own ownership, and the final owner to clear
                                 // performs the Eco restore.
                                 if reaches_battery {
+                                    // Taken before the limiter locks, one lock at a
+                                    // time: the cap's own lock is never held with them.
+                                    let charge_request =
+                                        state.charge_cap.lock().await.runtime.request;
+                                    let borrowed_prior = hr318_borrow(&state).await;
+                                    let mut charge_blocked = false;
                                     let load_config = state.load_limiter_config.lock().await;
                                     let mut load_state = state.load_limiter_state.lock().await;
                                     let temperature_config =
@@ -6126,13 +6309,19 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         state.dispatch_hold_state.lock().await;
                                     let mut dispatch_retry =
                                         state.dispatch_hold_retry.lock().await;
-                                    let mut dispatch_native =
-                                        state.dispatch_hold_native.lock().await;
+                                    let mut native_retry =
+                                        state.native_pause_retry.lock().await;
+                                    let mut native_hold = state.native_pause_hold.lock().await;
                                     let mut shared_saved = state.load_limiter_saved.lock().await;
+                                    // Resume clears it under the same locks.
+                                    let manual_pause = *state.manual_pause.lock().await;
 
                                     let dispatch_retry_before = dispatch_retry.clone();
+                                    let native_retry_before = native_retry.clone();
                                     let dispatch_state_before = dispatch_state.clone();
-                                    let dispatch_native_before = dispatch_native.clone();
+                                    let native_hold_before = native_hold.clone();
+                                    let external_pause =
+                                        state.pause_mode_revert.lock().await.is_some();
                                     let limiter_writes = evaluate_pause_limiters(
                                         &snapshot,
                                         PauseLimiters {
@@ -6142,8 +6331,14 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             load_state: &mut load_state,
                                             dispatch_state: &mut dispatch_state,
                                             dispatch_retry: &mut dispatch_retry,
-                                            dispatch_native: &mut dispatch_native,
+                                            native_retry: &mut native_retry,
+                                            native_hold: &mut native_hold,
                                             saved: &mut shared_saved,
+                                            manual_pause,
+                                            external_pause,
+                                            charge: charge_request,
+                                            charge_blocked: &mut charge_blocked,
+                                            borrowed_prior,
                                         },
                                         in_dispatch,
                                         poll_settings.poll_interval,
@@ -6152,39 +6347,67 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                     );
 
                                     // Taken now, before any rollback below can undo it.
-                                    let hold_gave_up = dispatch_retry.take_gave_up();
+                                    // The reserve hold's give-up is the car's; the
+                                    // native record's names its own owner.
+                                    let reserve_gave_up = dispatch_retry
+                                        .take_gave_up()
+                                        .map(|detail| (detail, Some("dispatch_hold".to_string())));
+                                    let _ = dispatch_retry.take_gave_up_source();
+                                    let native_gave_up = native_retry.take_gave_up().map(|detail| {
+                                        (detail, native_retry.take_gave_up_source())
+                                    });
 
                                     // A new AIO capture must be on disk before its pause
                                     // is written, so a restart can always put HR 318-320
                                     // back (issue #431). If it can't be saved, nothing
                                     // changes and the hold tries again next poll.
-                                    let mut limiter_writes = limiter_writes;
-                                    if dispatch_native.is_some()
-                                        && *dispatch_native != dispatch_native_before
-                                    {
-                                        let capture = dispatch_native.clone();
+                                    // Arbitrate first: a record whose writes a higher
+                                    // owner holds is put back, not saved.
+                                    let limiter_involved = load_state.is_actively_pausing()
+                                        || temperature_state.is_actively_pausing();
+                                    let mut limiter_writes = arbitrate_pause_limiter_writes(
+                                        &mut discharge_arbiter,
+                                        limiter_writes,
+                                        limiter_involved,
+                                        (&mut dispatch_retry, &dispatch_retry_before),
+                                        (&mut native_retry, &native_retry_before),
+                                        (&mut native_hold, &native_hold_before),
+                                    );
+                                    if *native_hold != native_hold_before {
+                                        let capture = native_hold.clone();
+                                        // Only the dispatch hold's own pause marks
+                                        // the hold active for a restart; a limiter's
+                                        // native pause is not the hold's.
+                                        let hold_active = capture
+                                            .as_ref()
+                                            .is_some_and(|hold| hold.owners != 0 && hold.dispatch_hold);
                                         let saved_capture =
                                             settings_update_blocking(move |s| {
-                                                s.dispatch_hold_native = capture;
-                                                s.dispatch_hold_active_persisted = true;
+                                                s.native_pause_hold = capture;
+                                                if hold_active {
+                                                    s.dispatch_hold_active_persisted = true;
+                                                }
                                             })
                                             .await;
                                         if let Err(e) = saved_capture {
                                             tracing::warn!(
-                                                "Dispatch hold: couldn't save the battery pause settings, not pausing: {e}"
+                                                "Native pause: couldn't save the battery pause settings, not pausing: {e}"
                                             );
                                             dispatch_capture_not_saved(
                                                 &mut dispatch_state,
-                                                &mut dispatch_retry,
-                                                &mut dispatch_native,
+                                                &mut native_retry,
+                                                &mut native_hold,
                                                 (
                                                     dispatch_state_before,
-                                                    dispatch_retry_before.clone(),
-                                                    dispatch_native_before,
+                                                    native_retry_before.clone(),
+                                                    native_hold_before,
                                                 ),
                                                 &mut limiter_writes,
                                                 snapshot.timestamp,
                                             );
+                                            // The hold's state went back with the
+                                            // record; its own retry goes with it.
+                                            *dispatch_retry = dispatch_retry_before.clone();
                                         }
                                     }
 
@@ -6201,32 +6424,83 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             &dispatch_state,
                                             inverter_minute,
                                         );
-                                    let persist_saved = shared_saved.clone();
-                                    let persist_native = dispatch_native.clone();
-                                    let limiter_involved = load_state.is_actively_pausing()
-                                        || temperature_state.is_actively_pausing();
-                                    let limiter_writes = arbitrate_pause_limiter_writes(
-                                        &mut discharge_arbiter,
-                                        limiter_writes,
-                                        limiter_involved,
-                                        &mut dispatch_retry,
-                                        &dispatch_retry_before,
+                                    crate::inverter::state_machines::stamp_native_pause_fields(
+                                        &mut snapshot,
+                                        native_hold.as_ref(),
+                                        load_state.is_actively_pausing(),
+                                        temperature_state.is_actively_pausing(),
+                                        dispatch_state.is_actively_pausing(),
+                                        manual_pause,
                                     );
-                                    let notify_hold_failing = dispatch_retry
+                                    crate::inverter::charge_cap::after_record(
+                                        &mut *state.charge_cap.lock().await,
+                                        native_hold.as_ref(),
+                                        &snapshot,
+                                        charge_blocked,
+                                    );
+                                    let persist_saved = shared_saved.clone();
+                                    let persist_native = native_hold.clone();
+                                    let notify_reserve_hold_failing = dispatch_retry
                                         .take_notification_while_discharging(
                                             snapshot.battery_power,
                                         );
+                                    // Name the owner whose native pause is failing,
+                                    // not the car (code review #10); the reserve
+                                    // hold's failures are always the car's.
+                                    let native_failing_source = if native_hold
+                                        .as_ref()
+                                        .is_some_and(|hold| hold.dispatch_hold)
+                                    {
+                                        "dispatch_hold"
+                                    } else if load_state.is_actively_pausing() {
+                                        "load_limiter"
+                                    } else if temperature_state.is_actively_pausing() {
+                                        "temperature_limiter"
+                                    } else if manual_pause {
+                                        "manual_pause"
+                                    } else if native_hold.as_ref().is_some_and(|hold| {
+                                        // The cap's charge-only pause, or its
+                                        // restore still running.
+                                        hold.owners & crate::inverter::native_pause::OWNER_DISCHARGE
+                                            == 0
+                                            && hold.applied_mode
+                                                == crate::inverter::charge_cap::PAUSE_CHARGE
+                                    }) {
+                                        "charge_cap"
+                                    } else {
+                                        "native_pause"
+                                    };
+                                    let notify_native_failing = take_native_failing_alert(
+                                        &mut native_retry,
+                                        native_failing_source,
+                                        snapshot.battery_power,
+                                    );
 
-                                    if let Some(detail) = hold_gave_up {
-                                        // The restore after a smart charge wasn't
-                                        // taken in 15 minutes and HEM has let go:
-                                        // say what to put back (resent if it
-                                        // can't be delivered, for an hour).
+                                    for (detail, source) in
+                                        reserve_gave_up.into_iter().chain(native_gave_up)
+                                    {
+                                        // The restore wasn't taken in 15 minutes and
+                                        // HEM has let go: say what to put back
+                                        // (resent if it can't be delivered, for an
+                                        // hour).
                                         let state = state.clone();
                                         tokio::spawn(async move {
-                                            let text = crate::alerts::build_dispatch_hold_gave_up_message(
-                                                &detail,
-                                            );
+                                            let text = if matches!(
+                                                source.as_deref(),
+                                                Some("load_limiter")
+                                                    | Some("temperature_limiter")
+                                                    | Some("manual_pause")
+                                                    | Some("charge_cap")
+                                                    | Some("native_pause")
+                                            ) {
+                                                crate::alerts::build_native_pause_gave_up_message(
+                                                    &detail,
+                                                )
+                                            } else {
+                                                crate::alerts::build_dispatch_hold_gave_up_message(
+                                                    &detail,
+                                                )
+                                            };
                                             crate::alerts::deliver_hold_failing_alert(
                                                 || {
                                                     crate::alerts::send_text_notification(
@@ -6241,14 +6515,22 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         });
                                     }
 
-                                    if notify_hold_failing {
+                                    for (notify, source, native) in [
+                                        (notify_reserve_hold_failing, "dispatch_hold", false),
+                                        (notify_native_failing, native_failing_source, true),
+                                    ] {
+                                        // The cap's pause stops charging, and the
+                                        // battery discharging says nothing about it.
+                                        if !notify || source == "charge_cap" {
+                                            continue;
+                                        }
                                         // Delivery can take seconds; never hold up the poll.
                                         let state = state.clone();
-                                        // A failed delivery is resent while the hold
+                                        // A failed delivery is resent while the pause
                                         // is still failing (second code review #8).
                                         tokio::spawn(async move {
                                             let text =
-                                                crate::alerts::build_dispatch_hold_failing_message();
+                                                crate::alerts::build_hold_failing_message(Some(source));
                                             crate::alerts::deliver_hold_failing_alert(
                                                 || {
                                                     crate::alerts::send_text_notification(
@@ -6258,7 +6540,11 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                                     )
                                                 },
                                                 || async {
-                                                    state.dispatch_hold_retry.lock().await.failing()
+                                                    if native {
+                                                        state.native_pause_retry.lock().await.failing()
+                                                    } else {
+                                                        state.dispatch_hold_retry.lock().await.failing()
+                                                    }
                                                 },
                                             )
                                             .await;
@@ -6279,9 +6565,9 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                                 != temperature_limiter_active
                                             || s.dispatch_hold_active_persisted
                                                 != dispatch_hold_active
-                                            || s.dispatch_hold_native != persist_native;
+                                            || s.native_pause_hold != persist_native;
                                         if changed {
-                                            s.dispatch_hold_native = persist_native;
+                                            s.native_pause_hold = persist_native;
                                             s.load_limiter_saved_reserve = persisted_reserve;
                                             s.load_limiter_active_persisted = load_limiter_active;
                                             s.temperature_limiter_active_persisted =
@@ -6307,7 +6593,8 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                     drop(temperature_state);
                                     drop(dispatch_state);
                                     drop(dispatch_retry);
-                                    drop(dispatch_native);
+                                    drop(native_retry);
+                                    drop(native_hold);
                                     drop(shared_saved);
 
                                     {
@@ -7547,6 +7834,42 @@ mod tests {
         assert_eq!(state, DispatchHoldState::Idle);
     }
     use super::*;
+
+    #[test]
+    fn the_caps_failing_pause_leaves_the_alert_for_a_discharge_owner() {
+        let mut retry = crate::inverter::native_pause::NativePauseRetry {
+            failing: true,
+            ..Default::default()
+        };
+        assert!(!take_native_failing_alert(&mut retry, "charge_cap", 1500));
+        assert!(take_native_failing_alert(&mut retry, "load_limiter", 1500));
+        assert!(
+            !take_native_failing_alert(&mut retry, "load_limiter", 1500),
+            "once"
+        );
+    }
+
+    #[test]
+    fn a_calibration_restore_names_the_pause_it_puts_back() {
+        use crate::modbus::registers::{
+            HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+        };
+        let w = |address, value| (address, value);
+        let writes = [
+            w(HR_BATTERY_PAUSE_MODE, 2),
+            w(HR_BATTERY_PAUSE_SLOT_1_START, 1900),
+            w(HR_BATTERY_PAUSE_SLOT_1_END, 1600),
+            w(110, 20),
+        ];
+        assert_eq!(hr318_from_writes(&writes, |w| *w), Some((2, 1900, 1600)));
+        // Mode-only models restore HR 318 alone.
+        assert_eq!(
+            hr318_from_writes(&[w(HR_BATTERY_PAUSE_MODE, 0)], |w| *w),
+            Some((0, 0, 0))
+        );
+        // A restore that never touches HR 318 owes nothing.
+        assert_eq!(hr318_from_writes(&[w(110, 20)], |w| *w), None);
+    }
 
     const FIXED_NOW_MS: i64 = 1_700_000_000_000;
     use crate::inverter::model::{DeviceType, MeterData};
@@ -9638,9 +9961,8 @@ mod tests {
     fn a_capture_that_cannot_be_saved_reports_the_hold_failing_if_it_lasts() {
         // Sixth code review #1: every poll rolled the hold back, retry and
         // all, so with settings.json unwritable it never paused or said so.
-        use crate::inverter::state_machines::{
-            check_native_dispatch_hold, DispatchHoldRetry, DispatchHoldState,
-        };
+        use crate::inverter::native_pause::{apply, NativePauseRequest, OWNER_DISCHARGE};
+        use crate::inverter::state_machines::{DispatchHoldRetry, DispatchHoldState};
         let snap = |t: i64| InverterSnapshot {
             timestamp: t,
             battery_mode: BatteryMode::Eco,
@@ -9658,17 +9980,20 @@ mod tests {
         for t in [0, 30, 150, 299, 300] {
             let at = 1_800_000_000 + t;
             let before = (state.clone(), retry.clone(), native.clone());
-            let writes = check_native_dispatch_hold(
+            let outcome = apply(
                 &snap(at),
-                true,
-                &mut state,
-                &mut retry,
                 &mut native,
-                false,
-                false,
-            )
-            .expect("the hold would pause");
-            let mut labelled = vec![(DISPATCH_HOLD_LABEL, writes)];
+                &mut retry,
+                NativePauseRequest {
+                    owners: OWNER_DISCHARGE,
+                    start_allowed: true,
+                    ..Default::default()
+                },
+                at,
+            );
+            assert!(!outcome.writes.is_empty(), "the hold would pause at {t}");
+            state = DispatchHoldState::Holding;
+            let mut labelled = vec![(DISPATCH_HOLD_LABEL, outcome.writes)];
             dispatch_capture_not_saved(
                 &mut state,
                 &mut retry,
@@ -9683,6 +10008,53 @@ mod tests {
             assert_eq!(retry.cannot_start(), t >= 300, "{t} s");
         }
         assert!(retry.take_notification());
+    }
+
+    #[test]
+    fn a_failed_record_save_keeps_the_reserve_path_load_limiter_writes() {
+        // The load state that sent a reserve-path write isn't rolled back, so
+        // dropping its write with the native batch could lose a restore.
+        use crate::inverter::state_machines::{
+            DispatchHoldRetry, DispatchHoldState, NATIVE_CHARGE_CAP_LABEL,
+            NATIVE_LOAD_LIMITER_LABEL,
+        };
+        let restore = vec![RegisterWrite {
+            address: crate::modbus::registers::HR_BATTERY_SOC_RESERVE,
+            value: 20,
+        }];
+        let native = vec![RegisterWrite {
+            address: crate::modbus::registers::HR_BATTERY_PAUSE_MODE,
+            value: 2,
+        }];
+        let cap = vec![
+            RegisterWrite {
+                address: crate::modbus::registers::HR_BATTERY_PAUSE_SLOT_1_END,
+                value: 2359,
+            },
+            RegisterWrite {
+                address: crate::modbus::registers::HR_BATTERY_PAUSE_MODE,
+                value: 1,
+            },
+        ];
+        let mut labelled = vec![
+            ("Load limiter", restore.clone()),
+            (NATIVE_LOAD_LIMITER_LABEL, native),
+            (DISPATCH_HOLD_LABEL, restore.clone()),
+            // Review, 10 Dec, #1: the cap's pause went out with no record.
+            (NATIVE_CHARGE_CAP_LABEL, cap),
+        ];
+        let mut state = DispatchHoldState::Idle;
+        let mut retry = DispatchHoldRetry::default();
+        let mut hold = None;
+        dispatch_capture_not_saved(
+            &mut state,
+            &mut retry,
+            &mut hold,
+            (DispatchHoldState::Idle, DispatchHoldRetry::default(), None),
+            &mut labelled,
+            1_800_000_000,
+        );
+        assert_eq!(labelled, vec![("Load limiter", restore)]);
     }
 
     #[test]
@@ -12641,6 +13013,183 @@ mod tests {
     }
 
     #[test]
+    fn the_dashboard_pause_alone_claims_the_arbiter_as_an_explicit_pause() {
+        // Phase 3: the user's own pause ranks as ExplicitPause, below Manual
+        // Force and the hold; only a limiter makes the native batch Safety.
+        use super::{arbitrate_pause_limiter_writes, DispatchHoldRetry};
+        use crate::inverter::encoder::RegisterWrite;
+        use crate::inverter::state_machines::{
+            DischargeControlArbiter, DischargeControlOwner, NATIVE_MANUAL_PAUSE_LABEL,
+        };
+
+        let batch = || {
+            vec![(
+                NATIVE_MANUAL_PAUSE_LABEL,
+                vec![RegisterWrite {
+                    address: 318,
+                    value: 2,
+                }],
+            )]
+        };
+        let none = DispatchHoldRetry::default;
+        let mut arbiter = DischargeControlArbiter::default();
+        let sent = arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            batch(),
+            false,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut None, &None),
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            arbiter.selected_owner(),
+            Some(DischargeControlOwner::ExplicitPause)
+        );
+
+        let mut arbiter = DischargeControlArbiter::default();
+        arbiter.request(DischargeControlOwner::ManualForce);
+        let sent = arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            batch(),
+            false,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut None, &None),
+        );
+        assert!(sent.is_empty(), "Manual Force outranks the user's pause");
+
+        let mut arbiter = DischargeControlArbiter::default();
+        arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            batch(),
+            true,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut None, &None),
+        );
+        assert_eq!(
+            arbiter.selected_owner(),
+            Some(DischargeControlOwner::Safety)
+        );
+    }
+
+    #[test]
+    fn the_previews_claim_lets_the_dashboard_pause_through() {
+        // e2e, 10 Dec: the preview claimed Safety for the Pause's own batch
+        // and the real arbitration (ExplicitPause) lost to it every poll, so
+        // the native Pause never reached the inverter.
+        use crate::inverter::state_machines::{NATIVE_CHARGE_CAP_LABEL, NATIVE_MANUAL_PAUSE_LABEL};
+        let write = || {
+            vec![RegisterWrite {
+                address: 318,
+                value: 2,
+            }]
+        };
+        let none = DispatchHoldRetry::default;
+        for batch in [
+            vec![(NATIVE_MANUAL_PAUSE_LABEL, write())],
+            vec![
+                (NATIVE_CHARGE_CAP_LABEL, write()),
+                (NATIVE_MANUAL_PAUSE_LABEL, write()),
+            ],
+        ] {
+            let mut arbiter = DischargeControlArbiter::default();
+            let preview: Vec<_> = batch
+                .iter()
+                .filter(|(label, _)| *label != NATIVE_CHARGE_CAP_LABEL)
+                .cloned()
+                .collect();
+            arbiter.request(pause_writes_owner(&preview, false));
+            let sent = arbitrate_pause_limiter_writes(
+                &mut arbiter,
+                batch.clone(),
+                false,
+                (&mut none(), &none()),
+                (&mut none(), &none()),
+                (&mut None, &None),
+            );
+            assert_eq!(sent.len(), batch.len(), "{batch:?}");
+        }
+    }
+
+    #[test]
+    fn a_native_pause_held_behind_force_leaves_no_record_behind() {
+        // Code review (11 Dec, 3rd) #6: the record was saved and stamped as
+        // HEM's pause though Force Discharge kept its writes from going out.
+        // The limiters are Safety and outrank Force; the dashboard Pause and
+        // the dispatch hold don't.
+        use super::{arbitrate_pause_limiter_writes, DispatchHoldRetry};
+        use crate::inverter::encoder::RegisterWrite;
+        use crate::inverter::native_pause::{NativePauseHold, OWNER_DISCHARGE};
+        use crate::inverter::state_machines::{
+            DischargeControlArbiter, DischargeControlOwner, NATIVE_MANUAL_PAUSE_LABEL,
+        };
+
+        let started = NativePauseHold {
+            inverter_serial: "AC-1".into(),
+            device_type_code: String::new(),
+            firmware_version: String::new(),
+            prior_mode: 0,
+            prior_start: 0,
+            prior_end: 0,
+            owners: OWNER_DISCHARGE,
+            applied_mode: 2,
+            applied_start: 0,
+            applied_end: 0,
+            mode_only: true,
+            unreadable: false,
+            dispatch_hold: false,
+            discharge_held: true,
+        };
+        let none = DispatchHoldRetry::default;
+        let write = |address| RegisterWrite { address, value: 2 };
+
+        // Its HR 318 write is held: the record goes back to none.
+        let mut arbiter = DischargeControlArbiter::default();
+        arbiter.request(DischargeControlOwner::ManualForce);
+        let mut record = Some(started.clone());
+        let sent = arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            vec![(NATIVE_MANUAL_PAUSE_LABEL, vec![write(318)])],
+            false,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut record, &None),
+        );
+        assert!(sent.is_empty());
+        assert_eq!(record, None);
+
+        // A held reserve write never touched the record: it stands.
+        let mut arbiter = DischargeControlArbiter::default();
+        arbiter.request(DischargeControlOwner::Calibration);
+        let mut record = Some(started.clone());
+        arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            vec![(super::DISPATCH_HOLD_LABEL, vec![write(110)])],
+            false,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut record, &None),
+        );
+        assert_eq!(record, Some(started.clone()));
+
+        // Sent: the record stands.
+        let mut arbiter = DischargeControlArbiter::default();
+        let mut record = Some(started.clone());
+        let sent = arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            vec![(NATIVE_MANUAL_PAUSE_LABEL, vec![write(318)])],
+            false,
+            (&mut none(), &none()),
+            (&mut none(), &none()),
+            (&mut record, &None),
+        );
+        assert_eq!(sent.len(), 1);
+        assert_eq!(record, Some(started));
+    }
+
+    #[test]
     fn dispatch_pause_writes_dropped_for_force_charge_are_not_counted_as_attempts() {
         // While Force Charge outranks the hold, the hold's pause is never
         // sent, so it must not end up reported as refused by the inverter.
@@ -12666,18 +13215,26 @@ mod tests {
             unread_since: None,
             restore_started: None,
             gave_up: None,
+            gave_up_source: None,
         };
         let mut arbiter = DischargeControlArbiter::default();
         arbiter.request(DischargeControlOwner::ManualForce);
+        let mut native_retry = DispatchHoldRetry {
+            unconfirmed: 1,
+            ..Default::default()
+        };
+        let native_before = DispatchHoldRetry::default();
         let sent = arbitrate_pause_limiter_writes(
             &mut arbiter,
             writes.clone(),
             false,
-            &mut retry,
-            &before,
+            (&mut retry, &before),
+            (&mut native_retry, &native_before),
+            (&mut None, &None),
         );
         assert!(sent.is_empty());
         assert_eq!(retry, before, "the dropped attempt is undone");
+        assert_eq!(native_retry, native_before, "on the native record too");
 
         // With nothing outranking it, the writes go and the attempt stands.
         let mut arbiter = DischargeControlArbiter::default();
@@ -12687,7 +13244,15 @@ mod tests {
             ..Default::default()
         };
         let mut retry = attempted.clone();
-        let sent = arbitrate_pause_limiter_writes(&mut arbiter, writes, false, &mut retry, &before);
+        let mut native_retry = DispatchHoldRetry::default();
+        let sent = arbitrate_pause_limiter_writes(
+            &mut arbiter,
+            writes,
+            false,
+            (&mut retry, &before),
+            (&mut native_retry, &DispatchHoldRetry::default()),
+            (&mut None, &None),
+        );
         assert_eq!(sent.len(), 1);
         assert_eq!(retry, attempted);
         assert_eq!(
@@ -13251,7 +13816,7 @@ mod tests {
             };
             *state.latest_snapshot.lock().await = Some(snapshot.clone());
             *state.cosy_active.lock().await = true;
-            let plan = crate::inverter::calibration::build_plan(&snapshot).expect("plan");
+            let plan = crate::inverter::calibration::build_plan(&snapshot, None).expect("plan");
             *state.calibration_run.lock().await = Some(crate::inverter::calibration::new_run(
                 &snapshot, plan, 120, 0,
             ));

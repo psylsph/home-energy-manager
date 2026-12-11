@@ -864,6 +864,33 @@ pub async fn run_dispatches_loop(state: Arc<AppState>) {
 // HTTP handlers
 // ---------------------------------------------------------------------------
 
+/// An AIO hold that has had no usable reading to save, so never started.
+/// Off the AIO that is the reserve hold's retry; on it, the native record's,
+/// which the limiters and the dashboard Pause share: it is the hold's only
+/// while a smart charge is running (review 10 Dec, 3rd round, #5).
+async fn dispatch_hold_cannot_start(state: &AppState) -> bool {
+    if state.dispatch_hold_retry.lock().await.cannot_start() {
+        return true;
+    }
+    let native_model = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|snap| {
+            crate::inverter::state_machines::uses_native_dispatch_pause(
+                snap.device_type,
+                snap.firmware_version.parse().unwrap_or(0),
+            )
+        });
+    if !native_model || !state.native_pause_retry.lock().await.cannot_start() {
+        return false;
+    }
+    let now = Utc::now();
+    let dispatches = state.octopus_dispatches.lock().await;
+    dispatches.hold_now(now) || dispatches.holding_for_restart(now)
+}
+
 /// GET /api/octopus/dispatches
 pub async fn get_dispatches(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     let settings = Settings::load_async().await;
@@ -879,12 +906,9 @@ pub async fn get_dispatches(State(state): State<Arc<AppState>>) -> (StatusCode, 
     let holding = hold_state == crate::inverter::poll::DispatchHoldState::Holding;
     // The inverter isn't taking the pause (issue #431), or an AIO hold has
     // had no usable reading to save and so never started.
-    let hold_failing = {
-        let retry = state.dispatch_hold_retry.lock().await;
-        (holding && retry.failing())
-            || (hold_state == crate::inverter::poll::DispatchHoldState::Idle
-                && retry.cannot_start())
-    };
+    let hold_failing = (holding && crate::inverter::poll::dispatch_hold_failing(&state).await)
+        || (hold_state == crate::inverter::poll::DispatchHoldState::Idle
+            && dispatch_hold_cannot_start(&state).await);
     // A smart charge the hold leaves alone because a charge slot is charging
     // the battery, as the last poll decided.
     let hold_charge_slot = !holding
@@ -2540,6 +2564,46 @@ mod tests {
             let (_, Json(body)) = get_dispatches(State(state.clone())).await;
             assert_eq!(body["hold_failing"], true);
             assert_eq!(body["holding"], false);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_aio_limiter_that_cannot_start_is_not_blamed_on_the_car_hold() {
+        // Review (10 Dec, 3rd round) #5: the native retry is shared with the
+        // limiters and the dashboard Pause, so with no smart charge running
+        // its "cannot start" is theirs, not the hold's.
+        use crate::inverter::native_pause::NativePauseRetry;
+        use crate::inverter::poll::DispatchHoldState;
+        with_isolated_config_dir_async(|| async {
+            let state = Arc::new(AppState::new());
+            *state.latest_snapshot.lock().await = Some(crate::inverter::model::InverterSnapshot {
+                device_type: crate::inverter::model::DeviceType::AllInOne6kW,
+                ..Default::default()
+            });
+            *state.dispatch_hold_state.lock().await = DispatchHoldState::Idle;
+            *state.native_pause_retry.lock().await = NativePauseRetry {
+                failing: true,
+                unread_since: Some(1_800_000_000),
+                ..Default::default()
+            };
+            let (_, Json(body)) = get_dispatches(State(state.clone())).await;
+            assert_eq!(body["hold_failing"], false);
+
+            // With a smart charge running the hold is one of those waiting.
+            let now = Utc::now();
+            *state.octopus_dispatches.lock().await = DispatchesState {
+                checked_at: Some(now),
+                dispatches: vec![Dispatch {
+                    start: now - chrono::Duration::minutes(10),
+                    end: now + chrono::Duration::minutes(20),
+                    kind: Some("SMART".to_string()),
+                    energy_added_kwh: None,
+                }],
+                ..Default::default()
+            };
+            let (_, Json(body)) = get_dispatches(State(state.clone())).await;
+            assert_eq!(body["hold_failing"], true);
         })
         .await;
     }

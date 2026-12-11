@@ -272,9 +272,12 @@ async fn initialize_app_state(
     // A dispatch hold active at shutdown restores Eco unless a fresh dispatch
     // list shows the charge is still running. The list does not exist yet, so
     // keep the hold until the first dispatch check has finished.
-    // An AIO's native pause is put back from the HR 318-320 saved before it
-    // was written (issue #431).
-    *state.dispatch_hold_native.lock().await = app_settings.dispatch_hold_native.clone();
+    // A shared native pause is put back from the HR 318-320 saved before it
+    // was written (issues #431 and #529). Older AIO captures were migrated
+    // into this record by `Settings::load`.
+    *state.native_pause_hold.lock().await = app_settings.native_pause_hold.clone();
+    // A dashboard Pause on the native record carries on after a restart.
+    *state.manual_pause.lock().await = app_settings.manual_pause_active;
     // A battery top-up running at shutdown (issue #434) carries on or is put
     // back by the first poll; its baseline is on disk.
     state.dispatch_charge.lock().await.run = app_settings.dispatch_charge_run.clone();
@@ -309,7 +312,10 @@ async fn initialize_app_state(
     {
         let mut cap = state.charge_cap.lock().await;
         cap.config = app_settings.charge_cap.clone();
-        cap.hold = app_settings.charge_cap_hold.clone();
+        cap.record_holds = app_settings
+            .native_pause_hold
+            .as_ref()
+            .is_some_and(|hold| hold.owners & crate::inverter::native_pause::OWNER_CHARGE != 0);
     }
 
     // Restore the shared limiter reserve so the exact previous
@@ -1567,7 +1573,7 @@ mod tests {
         // Issue #431: the AIO's native pause is restored from the record
         // saved before the first pause write.
         with_isolated_config_dir_async(|| async {
-            let record = crate::inverter::poll::DispatchHoldNative {
+            let record = crate::inverter::native_pause::DispatchHoldNative {
                 inverter_serial: "AIO-1".into(),
                 device_type_code: "8001".into(),
                 prior_mode: 1,
@@ -1576,13 +1582,17 @@ mod tests {
             };
             let mut s = Settings::load();
             s.dispatch_hold_active_persisted = true;
+            // The pre-#529 field migrates into the shared record on load.
             s.dispatch_hold_native = Some(record.clone());
             s.save().expect("settings save");
 
             let state = initialize_app_state(Settings::load(), Arc::new(LogRing::new(64)))
                 .await
                 .expect("state");
-            assert_eq!(*state.dispatch_hold_native.lock().await, Some(record));
+            assert_eq!(
+                *state.native_pause_hold.lock().await,
+                Some(crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(&record))
+            );
             assert_eq!(
                 *state.dispatch_hold_state.lock().await,
                 crate::inverter::poll::DispatchHoldState::Releasing
@@ -1648,7 +1658,7 @@ mod tests {
                 inverter_serial: "SN1".to_string(),
                 ..Default::default()
             };
-            let plan = crate::inverter::calibration::build_plan(&snapshot).expect("plan");
+            let plan = crate::inverter::calibration::build_plan(&snapshot, None).expect("plan");
             let mut run = crate::inverter::calibration::new_run(&snapshot, plan, 120, 1_000);
             run.phase = crate::inverter::calibration::CalibrationPhase::Charging;
             let mut s = Settings::load();

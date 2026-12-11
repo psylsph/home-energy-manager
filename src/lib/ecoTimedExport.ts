@@ -273,10 +273,12 @@ export function inverterMinuteOfDay(snapshot: InverterSnapshot | null | undefine
  * window), HR318 does not block discharge. A misconfigured pause slot
  * (disabled or zero-length) blocks nothing.
  *
- * Exception — legacy AC-coupled AC3 (device code 0x3001): its Gen1
+ * Exception — mode-only models (Gen1 and the AC-coupled AC3/Mk2): their
  * firmware ignores or rejects the HR319/320 window registers, so an armed
  * mode 2/3 pause blocks discharge for as long as the mode is set, with no
- * usable window. Mirrors the backend's `hr318_blocks_discharge`.
+ * usable window. The backend stamps `battery_pause_mode_only` from the same
+ * `DeviceType::pause_register_support` capability (issue #529). Mirrors the
+ * backend's `hr318_blocks_discharge`.
  */
 export function hr318BlocksDischarge(
     snapshot: InverterSnapshot,
@@ -284,14 +286,26 @@ export function hr318BlocksDischarge(
 ): boolean {
     const mode = snapshot.battery_pause_mode;
     if (mode !== 2 && mode !== 3) return false;
-    // AC3 Gen1 (0x3001; the backend maps 0x30xx to AC3 except 0x3002) is
-    // mode-only: the armed mode blocks regardless of the pause slot.
+    // Mode-only: the armed mode blocks regardless of the pause slot.
+    if (snapshot.battery_pause_mode_only) return true;
+    // Fallback for a snapshot from before the capability flag (rolling
+    // upgrade): AC3 Gen1 0x30xx except 0x3002 is mode-only.
     const code = snapshot.device_type_code;
-    if (code && code.startsWith('30') && code !== '3002') return true;
+    if (
+      snapshot.battery_pause_mode_only === undefined
+      && code
+      && code.startsWith('30')
+      && code !== '3002'
+    ) {
+      return true;
+    }
     const slot = snapshot.battery_pause_slot;
     if (!slot || !slot.enabled) return false;
     const start = slot.start_hour * 60 + slot.start_minute;
-    const end = slot.end_hour * 60 + slot.end_minute;
+    // 23:59 is the latest end the registers hold, so HEM's all-day
+    // 00:00-23:59 window runs to midnight. A user's own window keeps its end.
+    const rawEnd = slot.end_hour * 60 + slot.end_minute;
+    const end = start === 0 && rawEnd === 23 * 60 + 59 ? 24 * 60 : rawEnd;
     if (start === end) return false; // zero-length window
     if (start < end) {
         return minuteOfDay >= start && minuteOfDay < end;

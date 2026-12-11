@@ -1837,10 +1837,19 @@ pub struct Settings {
     /// Persisted active flag so a restart mid-dispatch restores Eco.
     #[serde(default)]
     pub dispatch_hold_active_persisted: bool,
-    /// The HR 318-320 an AIO dispatch hold has to put back (issue #431),
-    /// saved before its first pause write.
+    /// The shared native HR 318-320 a pause owner has to put back (issues #431
+    /// and #529), saved before the first pause write. `dispatch_hold_native`
+    /// is the pre-#529 AIO-only shape, migrated below on load.
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub native_pause_hold: Option<crate::inverter::native_pause::NativePauseHold>,
+    /// The dashboard Pause holds the shared native pause (issue #529, phase
+    /// 3) until Resume. Kept across restarts so the pause outlives them.
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub manual_pause_active: bool,
+    /// The pre-#529 AIO dispatch-hold capture. Read once and migrated into
+    /// `native_pause_hold`; dropped on the next save.
     #[serde(default)]
-    pub dispatch_hold_native: Option<crate::inverter::state_machines::DispatchHoldNative>,
+    pub dispatch_hold_native: Option<crate::inverter::native_pause::DispatchHoldNative>,
     /// Top the battery up while the hold covers a smart charge (issue #434).
     /// Only acts while `octopus_dispatch_hold` is on.
     #[serde(default)]
@@ -1887,8 +1896,8 @@ pub struct Settings {
     /// Stop charging at a chosen SOC and resume below a lower one.
     #[serde(default)]
     pub charge_cap: crate::inverter::charge_cap::ChargeCapConfig,
-    /// Present while a pause the cap started may still be on the inverter;
-    /// owned by the poll loop, written before the cap's first pause write.
+    /// The charge cap's own capture from before issue #529 phase 4. Only read,
+    /// as a migration input: on load it moves into `native_pause_hold`.
     #[serde(default, deserialize_with = "deserialize_or_default")]
     pub charge_cap_hold: Option<crate::inverter::charge_cap::ChargeCapHold>,
 
@@ -2421,6 +2430,8 @@ impl Default for Settings {
             octopus_sessions_join_attempted: Vec::new(),
             octopus_dispatch_hold: false,
             dispatch_hold_active_persisted: false,
+            native_pause_hold: None,
+            manual_pause_active: false,
             dispatch_hold_native: None,
             octopus_dispatch_charge: false,
             status_show_car_charging: false,
@@ -2698,6 +2709,7 @@ impl Settings {
                 Ok(mut settings) => {
                     tracing::debug!("Loaded settings from {}", path.display());
                     settings.normalise_auto_winter_thresholds(&AUTO_WINTER_THRESHOLDS_LOGGED);
+                    settings.migrate_legacy_pause_records();
                     settings
                 }
                 Err(e) => {
@@ -2715,6 +2727,39 @@ impl Settings {
                 // save (e.g. when the user configures a host/IP in Settings).
                 Self::default()
             }
+        }
+    }
+
+    /// Move a pre-#529 AIO dispatch-hold capture into the shared native-pause
+    /// record. The old field is cleared so the next save drops it; a record
+    /// already present wins, so this is safe to run on every load.
+    fn migrate_legacy_pause_records(&mut self) {
+        if self.native_pause_hold.is_none() {
+            if let Some(legacy) = self.dispatch_hold_native.take() {
+                tracing::info!(
+                    serial = %legacy.inverter_serial,
+                    "Migrating the AIO dispatch-hold pause capture to the shared native-pause record"
+                );
+                self.native_pause_hold = Some(
+                    crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(&legacy),
+                );
+            }
+        } else {
+            // A newer record is authoritative; discard the old shape so it
+            // can't be restored by accident on a later load.
+            self.dispatch_hold_native = None;
+        }
+        // The charge cap's own capture becomes the record's charge owner
+        // (issue #529, phase 4).
+        if let Some(cap) = self.charge_cap_hold.take() {
+            tracing::info!(
+                serial = %cap.inverter_serial,
+                "Migrating the charge cap's pause capture to the shared native-pause record"
+            );
+            self.native_pause_hold = crate::inverter::native_pause::merge_charge_cap_capture(
+                self.native_pause_hold.take(),
+                cap,
+            );
         }
     }
 
@@ -3003,7 +3048,7 @@ mod tests {
     }
 
     #[test]
-    fn charge_cap_defaults_off_and_survives_a_save() {
+    fn charge_cap_defaults_off_and_an_old_capture_migrates_on_load() {
         let s = Settings::default();
         assert!(!s.charge_cap.enabled);
         assert_eq!(s.charge_cap_hold, None);
@@ -3023,7 +3068,13 @@ mod tests {
             s.save().expect("save");
             let loaded = Settings::load();
             assert_eq!(loaded.charge_cap, s.charge_cap);
-            assert_eq!(loaded.charge_cap_hold, s.charge_cap_hold);
+            // The old capture becomes the shared record's charge owner.
+            assert_eq!(loaded.charge_cap_hold, None);
+            let record = loaded.native_pause_hold.expect("migrated");
+            assert_eq!(record.inverter_serial, "SA1234");
+            assert_eq!(record.owners, crate::inverter::native_pause::OWNER_CHARGE);
+            assert_eq!(record.prior(), (0, 1600, 1900));
+            assert_eq!(record.applied(), (1, 0, 2359));
         });
     }
 
@@ -3339,6 +3390,8 @@ mod tests {
             octopus_sessions_join_attempted: Vec::new(),
             octopus_dispatch_hold: false,
             dispatch_hold_active_persisted: false,
+            native_pause_hold: None,
+            manual_pause_active: false,
             dispatch_hold_native: None,
             octopus_dispatch_charge: false,
             status_show_car_charging: false,
@@ -4217,6 +4270,8 @@ mod tests {
             octopus_sessions_join_attempted: Vec::new(),
             octopus_dispatch_hold: false,
             dispatch_hold_active_persisted: false,
+            native_pause_hold: None,
+            manual_pause_active: false,
             dispatch_hold_native: None,
             octopus_dispatch_charge: false,
             status_show_car_charging: false,

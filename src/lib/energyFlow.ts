@@ -48,6 +48,7 @@ import { deviceHasBatteryControls } from './deviceCapabilities';
 import { capLineSoc } from './chargeCap';
 import { gridMeterCurrentA, GRID_CT_AUTO } from './meters';
 import { evcNodeLabel } from './evcLabel';
+import { batteryDisplayState } from './batteryStatus';
 
 /**
  * Resolve the *visual* endpoint pair of a flow. The charge/ export spokes
@@ -198,6 +199,7 @@ export function batteryModeDisplayLabel(
   chargeSlots: ScheduleSlot[] | undefined,
   dischargeSlots: ScheduleSlot[] | undefined,
   now: Date = new Date(),
+  pauseOwner?: string,
 ): string {
   if (cosyActive) return 'Cosy';
   if (cosyEnabled && (mode === 'eco' || mode === 'eco_paused')) return 'Cosy';
@@ -212,6 +214,9 @@ export function batteryModeDisplayLabel(
     ].filter((state): state is string => state !== null);
     return `${modeLabel} (${activeStates.join(' & ')})`;
   }
+  // A native HR 318 pause leaves the mode as Eco. Say so, rather than letting
+  // the node read "Eco" as if the battery were free to discharge (issue #529).
+  if (pauseOwner) return `${modeLabel} (Paused)`;
   return rawModeLabel;
 }
 
@@ -337,6 +342,9 @@ export function buildEnergyFlows(
 
   // A Gateway's mode registers are its own copy, not the AIO's (issue #428),
   // so they say nothing about what the battery is doing: leave the mode out.
+  const batteryDisplay = batteryDisplayState(s, { now });
+  const batteryPaused = batteryDisplay.state === 'paused';
+  const dischargePaused = batteryDisplay.dischargePaused;
   const modeLabel = !deviceHasBatteryControls(s.device_type_code) ? undefined : batteryModeDisplayLabel(
     s.battery_mode,
     s.cosy_active,
@@ -346,6 +354,7 @@ export function buildEnergyFlows(
     s.charge_slots,
     s.discharge_slots,
     now,
+    dischargePaused ? batteryDisplay.ownerLabel : undefined,
   );
   const batteryColor = socColor(s.soc);
 
@@ -795,7 +804,9 @@ export function buildEnergyFlows(
       ringPercent: s.soc,
       capPercent: capLineSoc(s) ?? undefined,
       active: isCharging || isDischarging,
-      status: isCharging ? 'Charging' : isDischarging ? 'Discharging' : 'Idle',
+      status: batteryPaused
+        ? 'Paused'
+        : isCharging ? 'Charging' : isDischarging ? 'Discharging' : 'Idle',
     },
     {
       id: 'inverter',

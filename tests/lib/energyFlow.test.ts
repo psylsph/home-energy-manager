@@ -1664,6 +1664,34 @@ describe('nodeStatus', () => {
     expect(statusOf(s, 'grid')).toBe('Importing');
   });
 
+  it('reads Paused and marks the mode for a native pause (issue #529)', () => {
+    const s = snap({
+      battery_power: 56,
+      battery_state: 'idle',
+      native_pause_owners: ['load_limiter'],
+      discharge_pause_source: 'load_limiter',
+    });
+    expect(statusOf(s, 'battery')).toBe('Paused');
+    const vm = buildEnergyFlows(s, { noiseThresholdW: 20, now: NOON });
+    expect(vm.nodes.find((n) => n.id === 'battery')!.mode).toBe('Eco (Paused)');
+  });
+
+  it('reads Charging under a native discharge pause while a charge slot charges', () => {
+    // HR 318 mode 2 holds discharge only: a charge slot during an Octopus
+    // hold still charges, so the node shows it while the mode keeps the pause.
+    const s = snap({
+      battery_power: -3000,
+      battery_state: 'charging',
+      grid_power: -3200,
+      home_power: 200,
+      native_pause_owners: ['dispatch_hold'],
+      discharge_pause_source: 'dispatch_hold',
+    });
+    expect(statusOf(s, 'battery')).toBe('Charging');
+    const vm = buildEnergyFlows(s, { noiseThresholdW: 20, now: NOON });
+    expect(vm.nodes.find((n) => n.id === 'battery')!.mode).toBe('Eco (Paused)');
+  });
+
   it('reads Discharging while the battery powers the home', () => {
     const s = snap({ battery_power: 2000, battery_state: 'discharging', home_power: 2000 });
     expect(statusOf(s, 'battery')).toBe('Discharging');

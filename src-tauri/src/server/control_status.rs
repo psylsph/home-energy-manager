@@ -450,6 +450,15 @@ fn build_status(
     };
     value["mode"] = json!(mode);
     value["activity"] = json!(activity);
+    // `mode` stays register-derived for compatibility: HEM's shared native
+    // pause leaves it as Eco. Name the pause separately (issue #529).
+    value["discharge_pause"] = json!({
+        // One predicate with the runtime card (review, 10 Dec, #9); the
+        // HR 318 window part uses this status's own clock handling.
+        "active": discharge_paused || s.discharge_paused_by_owner(),
+        "source": s.discharge_pause_source,
+        "owners": s.native_pause_owners,
+    });
     if known_device {
         value["schedules"] = json!({"charge":charge,"export":export,"demand_discharge":demand});
     }
@@ -1561,6 +1570,45 @@ mod tests {
                 "active"
             );
         }
+    }
+
+    #[test]
+    fn a_native_pause_keeps_the_register_mode_and_names_its_owner() {
+        // Issue #529: HEM's shared native pause leaves the registers in Eco,
+        // so the status must report the pause separately rather than making a
+        // client infer it from a 100% reserve or a changed mode.
+        let v = status(&InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            native_pause_owners: vec!["load_limiter".into()],
+            discharge_pause_source: Some("load_limiter".into()),
+            ..snapshot()
+        });
+        assert_eq!(v["mode"], "eco");
+        assert_eq!(v["discharge_pause"]["active"], true);
+        assert_eq!(v["discharge_pause"]["source"], "load_limiter");
+        assert_eq!(v["discharge_pause"]["owners"][0], "load_limiter");
+    }
+
+    #[test]
+    fn a_reserve_path_pause_is_reported_active_and_the_charge_cap_is_not() {
+        // Review (10 Dec) #9: the fallback pause (reserve = SOC) decodes as
+        // Eco with no native owner, so `active` read false while `source`
+        // named the limiter.
+        let v = status(&InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            discharge_pause_source: Some("load_limiter".into()),
+            ..snapshot()
+        });
+        assert_eq!(v["discharge_pause"]["active"], true);
+
+        // The charge cap pauses charging, not discharge.
+        let v = status(&InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            native_pause_owners: vec!["charge_cap".into()],
+            discharge_pause_source: Some("charge_cap".into()),
+            ..snapshot()
+        });
+        assert_eq!(v["discharge_pause"]["active"], false);
     }
 
     #[test]

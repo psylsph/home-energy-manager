@@ -436,7 +436,10 @@ gap needs.
 The **Load Discharge Limiter** on the Control page watches your home load and
 pauses battery discharge when it stays above a threshold, then restores normal
 Eco when the load falls back. This is the setting to use if something like a car
-charger pulls the battery down whenever it starts.
+charger pulls the battery down whenever it starts. On inverters with the
+native discharge pause it uses that, so holding the battery no longer charges
+it; on older models it holds the battery at its current SOC instead of raising
+the minimum SOC to 100%.
 
 Put the **Load Threshold** above your ordinary house load but below what the
 large load draws, and set the **Activation Window** to the hours you care about.
@@ -451,9 +454,11 @@ For a 7.4 kW charger during peak-rate hours, for example:
   before discharge pauses, and below it before discharge resumes. The default
   **5 minutes** suits most homes.
 
-Switch **Enable** on, set those values, then **Save**. While the limiter is
+Switch **Enable** on (that saves straight away), set those values, then **Save**. While the limiter is
 holding the battery down the house runs on grid — what you want when the large
-load is on a cheap rate, but worth knowing if it isn't.
+load is on a cheap rate, but worth knowing if it isn't. Switching **Enable**
+off releases the pause straight away; if another HEM feature is still holding
+the battery, the card says which one.
 
 Two things it needs:
 

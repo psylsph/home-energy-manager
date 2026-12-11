@@ -254,6 +254,93 @@ describe('<ControlPage/> — Timed Discharge device gating', () => {
     expect(ecoButton!.className).not.toContain('battery');
   });
 
+  it('disables Timed Discharge with a reason while HEM holds its native pause', async () => {
+    useInverterStore.setState({
+      snapshot: makeSnapshot({
+        device_type_code: '8001',
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: emptySlot({
+          enabled: true,
+          end_hour: 23,
+          end_minute: 59,
+        }),
+        native_pause_owners: ['load_limiter'],
+        discharge_pause_source: 'load_limiter',
+      }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    render(<ControlPage />);
+
+    const section = await batteryModeSection();
+    const button = within(section).getByRole('button', { name: /Timed Discharge/ });
+    expect(button).toBeDisabled();
+    expect(
+      within(section).getByText(/Discharge is being held by the Load Limiter/),
+    ).toBeDefined();
+    // The editor is replaced by the explanation, so it cannot cancel HEM's
+    // pause from the Timed Discharge control.
+    expect(screen.getAllByText(/Discharge is being held by the Load Limiter/).length)
+      .toBeGreaterThan(1);
+  });
+
+  it("keeps Timed Discharge available while only the charge cap is on HEM's pause record", async () => {
+    // Issue #529 phase 4: the cap shares HR 318's record but pauses charging
+    // only, so it never holds discharge or blocks the user's Timed Discharge.
+    useInverterStore.setState({
+      snapshot: makeSnapshot({
+        device_type_code: '8001',
+        battery_mode: 'eco',
+        battery_pause_mode: 1,
+        battery_pause_slot: emptySlot({
+          enabled: true,
+          end_hour: 23,
+          end_minute: 59,
+        }),
+        native_pause_owners: ['charge_cap'],
+        discharge_pause_source: 'charge_pause',
+      }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    render(<ControlPage />);
+
+    const section = await batteryModeSection();
+    const button = within(section).getByRole('button', { name: /Timed Discharge/ });
+    expect(button).not.toBeDisabled();
+    expect(screen.queryByText(/Discharge is being held by/)).toBeNull();
+  });
+
+  it('keeps Timed Discharge unavailable while HEM is putting its pause back', async () => {
+    // Review, 10 Dec, #8: the record has no owners while it restores, but
+    // its pause is still on the inverter and the backend refuses the save.
+    useInverterStore.setState({
+      snapshot: makeSnapshot({
+        device_type_code: '8001',
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: emptySlot({
+          enabled: true,
+          end_hour: 23,
+          end_minute: 59,
+        }),
+        native_pause_owners: [],
+        discharge_pause_source: 'native_pause',
+      }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    render(<ControlPage />);
+
+    const section = await batteryModeSection();
+    const button = within(section).getByRole('button', { name: /Timed Discharge/ });
+    expect(button).toBeDisabled();
+    // HR 318 still reads mode 2, but it is HEM's pause, not the user's.
+    expect(button).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getAllByText(/Discharge is being held by the battery pause/).length).toBeGreaterThan(0);
+  });
+
   describe('a pause that cannot be read back (issue #433)', () => {
     const NOTE = "HEM can't read the pause right now, so this may be out of date.";
 

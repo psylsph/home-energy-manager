@@ -37,7 +37,7 @@ fn view(shared: &ChargeCapShared, supported: Option<bool>) -> Value {
         "state": state.api_name(),
         "supported": supported.unwrap_or(false),
         "connected": supported.is_some(),
-        "holding": shared.hold.is_some(),
+        "holding": shared.record_holds,
         "min_cap_soc": MIN_CAP_SOC,
         "max_cap_soc": MAX_CAP_SOC,
         "min_resume_soc": MIN_RESUME_SOC,
@@ -133,7 +133,7 @@ pub async fn set_charge_cap(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::inverter::charge_cap::{ChargeCapHold, ChargeCapState};
+    use crate::inverter::charge_cap::ChargeCapState;
     use crate::inverter::model::{DeviceType, InverterSnapshot};
     use crate::test_util::with_isolated_config_dir_async;
 
@@ -311,13 +311,7 @@ mod tests {
                 let mut cap = state.charge_cap.lock().await;
                 cap.config.enabled = true;
                 cap.runtime.state = ChargeCapState::Holding;
-                cap.hold = Some(ChargeCapHold {
-                    inverter_serial: "SA1234".into(),
-                    device_type_code: "8001".into(),
-                    prior_slot_start: 0,
-                    prior_slot_end: 0,
-                    mode_only: false,
-                });
+                cap.record_holds = true;
             }
             let (code, body) = post(
                 &state,
@@ -328,8 +322,8 @@ mod tests {
             assert_eq!(body["holding"], true, "the pause is still on the inverter");
             assert_eq!(body["state"], "releasing", "not \"holding\" once it's off");
             assert!(
-                state.charge_cap.lock().await.hold.is_some(),
-                "only the poll loop drops the record"
+                state.charge_cap.lock().await.record_holds,
+                "only the poll loop lets the record go"
             );
         })
         .await;

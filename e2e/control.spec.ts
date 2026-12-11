@@ -127,6 +127,49 @@ async function waitForSnapshotValue(
  * 3 seconds (covering up to ~6 writes × 1.5s retry delay each).
  * This prevents cross-contamination where a previous test's deferred
  * writes arrive in the middle of the next test. */
+/**
+ * The mock is a Gen 3, which pauses natively (issue #529): the Pause sets
+ * HEM's flag and the next poll writes HR 319-320 (all day) then HR 318 = 2.
+ * The reserve is never raised, so the battery isn't topped up while paused.
+ * Resume afterwards so later tests start from an unpaused inverter.
+ */
+async function expectNativePause(
+  baseUrl: string,
+  peekWrites: () => Promise<RegisterWrite[]>,
+  drainWrites: () => Promise<RegisterWrite[]>,
+) {
+  const writes = await waitForWrite(peekWrites, drainWrites, 318, 2, 30_000);
+  expect(findWrite(writes, 319)?.value, JSON.stringify(writes)).toBe(0);
+  expect(findWrite(writes, 320)?.value).toBe(2359);
+  expect(findWrite(writes, 318)?.value).toBe(2);
+  expect(findWrite(writes, 110)).toBeUndefined(); // the reserve stays put
+  expect(findWrite(writes, 96)).toBeUndefined(); // charge left untouched
+
+  const resume = await fetch(`${baseUrl}/api/control/unpause`, { method: 'POST' });
+  expect(resume.ok).toBe(true);
+  await waitForWrite(peekWrites, drainWrites, 318, 0, 30_000);
+  await clearWrites(drainWrites);
+}
+
+/** Pause is accepted with no reserve raised, and Resume clears it again. */
+async function expectPauseAcceptedAndResumed(
+  baseUrl: string,
+  peekWrites: () => Promise<RegisterWrite[]>,
+  drainWrites: () => Promise<RegisterWrite[]>,
+) {
+  const writes = await waitForWrites(peekWrites, drainWrites, 1, 5_000);
+  expect(findWrite(writes, 110)).toBeUndefined();
+  const resume = await fetch(`${baseUrl}/api/control/unpause`, { method: 'POST' });
+  expect(resume.ok).toBe(true);
+  // The next poll stamps the snapshot.
+  await expect
+    .poll(async () => (await (await fetch(`${baseUrl}/api/snapshot`)).json()).data.manual_pause_requested, {
+      timeout: 20_000,
+    })
+    .toBe(false);
+  await clearWrites(drainWrites);
+}
+
 async function clearWrites(drainModbusWrites: () => Promise<RegisterWrite[]>) {
   const deadline = Date.now() + 30_000;
   while (Date.now() < deadline) {
@@ -275,8 +318,9 @@ test.describe('Quick Actions', () => {
     await waitForWrites(peekModbusWrites, drainModbusWrites, 8, 25_000);
   });
 
-  test('Pause Discharge should send the Eco Paused Modbus writes', async ({
+  test('Pause Discharge should send the native pause writes', async ({
     page,
+    baseUrl,
     drainModbusWrites,
     peekModbusWrites,
   }) => {
@@ -286,16 +330,7 @@ test.describe('Quick Actions', () => {
     await page.locator('text=Control').click();
     await page.getByRole('button', { name: /Pause Discharge/ }).click();
 
-    // PauseBattery = 3 writes: HR 27=1 (eco), HR 59=0 (disable discharge),
-    // HR 110=100 (SOC reserve = paused). Charge enable and schedules are
-    // deliberately left untouched.
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 3, 20_000);
-    expect(writes.length).toBeGreaterThanOrEqual(3);
-
-    expect(findWrite(writes, 27)!.value).toBe(1);    // eco mode
-    expect(findWrite(writes, 59)!.value).toBe(0);    // disable discharge
-    expect(findWrite(writes, 110)!.value).toBe(100); // SOC reserve = paused
-    expect(findWrite(writes, 96)).toBeUndefined();   // charge left untouched
+    await expectNativePause(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 
   test('Sync Clock should send time registers', async ({
@@ -879,7 +914,7 @@ test.describe('API Control Endpoints', () => {
     await waitForWrites(peekModbusWrites, drainModbusWrites, 11, 30_000);
   });
 
-  test('POST /api/control/pause enters Eco Paused (HR 27=1, 59=0, 110=100)', async ({
+  test('POST /api/control/pause holds the native pause (HR 319-320 all day, HR 318=2)', async ({
     baseUrl,
     drainModbusWrites,
     peekModbusWrites,
@@ -892,15 +927,7 @@ test.describe('API Control Endpoints', () => {
     });
     expect((await resp.json()).ok).toBe(true);
 
-    // PauseBattery now writes the minimal Eco Paused contract: eco mode,
-    // discharge off, SOC reserve=100 = 3 writes (~5s at 1.5s each). Charge
-    // enable and schedules are deliberately left untouched.
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 3, 25_000);
-
-    expect(findWrite(writes, 27)!.value).toBe(1);     // eco mode
-    expect(findWrite(writes, 59)!.value).toBe(0);     // disable discharge
-    expect(findWrite(writes, 110)!.value).toBe(100);  // SOC reserve=100 to pause
-    expect(findWrite(writes, 96)).toBeUndefined();    // charge left untouched
+    await expectNativePause(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 
   test('POST /api/control/sync-clock sends time registers', async ({
@@ -1087,8 +1114,9 @@ test.describe('Quick Actions - extended', () => {
     await waitForWrites(peekModbusWrites, drainModbusWrites, 7, 25_000);
   });
 
-  test('Pause Discharge should write HR110=100 and enter Eco Paused', async ({
+  test('Pause Discharge pauses natively and never raises the reserve', async ({
     page,
+    baseUrl,
     drainModbusWrites,
     peekModbusWrites,
   }) => {
@@ -1098,15 +1126,7 @@ test.describe('Quick Actions - extended', () => {
     await page.locator('text=Control').click();
     await page.getByRole('button', { name: /Pause Discharge/ }).click();
 
-    // Pause = eco mode + discharge off + SOC reserve=100 = 3 writes (~5s).
-    // Charge enable and schedules are deliberately left untouched.
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 3, 30_000);
-    expect(writes.length).toBeGreaterThanOrEqual(3);
-
-    expect(findWrite(writes, 27)!.value).toBe(1);     // eco mode
-    expect(findWrite(writes, 59)!.value).toBe(0);     // disable discharge
-    expect(findWrite(writes, 110)!.value).toBe(100);  // SOC reserve=100
-    expect(findWrite(writes, 96)).toBeUndefined();    // charge left untouched
+    await expectNativePause(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 });
 
@@ -1626,8 +1646,13 @@ test.describe('Inverter Types', () => {
     });
     expect((await resp.json()).ok).toBe(true);
 
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 2, 15_000);
-    expect(writes.length).toBeGreaterThanOrEqual(2);
+    // The published model stays the Gen 3 detected at start (see the note
+    // below), but each poll decodes HR 0 afresh, so the pause registers this
+    // model would read aren't polled and no pause can land: a state no real
+    // inverter reaches. Check the API only; the per-model routing (native,
+    // or the reserve where HEM doesn't pause natively) is unit-tested in
+    // server/api.rs and inverter/state_machines.rs.
+    await expectPauseAcceptedAndResumed(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 
   test('AC Coupled (HR0=0x3001): charge rate uses HR313', async ({
@@ -1702,8 +1727,13 @@ test.describe('Inverter Types', () => {
     });
     expect((await resp.json()).ok).toBe(true);
 
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 1, 15_000);
-    expect(writes.length).toBeGreaterThanOrEqual(1);
+    // The published model stays the Gen 3 detected at start (see the note
+    // below), but each poll decodes HR 0 afresh, so the pause registers this
+    // model would read aren't polled and no pause can land: a state no real
+    // inverter reaches. Check the API only; the per-model routing (native,
+    // or the reserve where HEM doesn't pause natively) is unit-tested in
+    // server/api.rs and inverter/state_machines.rs.
+    await expectPauseAcceptedAndResumed(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 
   test('Three Phase (HR0=0x4001): charge rate returns ok', async ({
@@ -1771,8 +1801,13 @@ test.describe('Inverter Types', () => {
     });
     expect((await resp.json()).ok).toBe(true);
 
-    const writes = await waitForWrites(peekModbusWrites, drainModbusWrites, 1, 15_000);
-    expect(writes.length).toBeGreaterThanOrEqual(1);
+    // The published model stays the Gen 3 detected at start (see the note
+    // below), but each poll decodes HR 0 afresh, so the pause registers this
+    // model would read aren't polled and no pause can land: a state no real
+    // inverter reaches. Check the API only; the per-model routing (native,
+    // or the reserve where HEM doesn't pause natively) is unit-tested in
+    // server/api.rs and inverter/state_machines.rs.
+    await expectPauseAcceptedAndResumed(baseUrl, peekModbusWrites, drainModbusWrites);
   });
 
   // ---------------------------------------------------------------------------

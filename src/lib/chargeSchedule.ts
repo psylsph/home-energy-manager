@@ -7,6 +7,7 @@
  * browser clock when the snapshot has no readable `inverter_time`.
  */
 import type { InverterSnapshot, ScheduleSlot } from './types';
+import { hemHoldsPauseRegisters } from './batteryStatus';
 import { formatHHMM, isInMergedWindow, mergeScheduleWindows, telemetryConfirmsExport } from './ecoTimedExport';
 
 export interface ChargeWindow {
@@ -73,6 +74,7 @@ type ScheduleSnapshot = Pick<
   InverterSnapshot,
   | 'charge_slots' | 'enable_charge' | 'discharge_slots' | 'enable_discharge' | 'battery_mode'
   | 'max_charge_slots' | 'max_discharge_slots' | 'battery_pause_mode' | 'battery_pause_slot'
+  | 'native_pause_owners' | 'discharge_pause_source'
 >;
 
 /**
@@ -115,7 +117,12 @@ function sources(snapshot: ScheduleSnapshot, timedExport: TimedExportSchedule | 
   if (timedExport?.schedule_enabled) {
     list.splice(1, 0, { kind: 'export', slots: capped(timedExport.slots, snapshot.max_discharge_slots), armed: true });
   }
-  if (snapshot.battery_pause_mode === 2 && snapshot.battery_pause_slot) {
+  // HEM's shared native pause also arms HR318 mode 2, with an all-day window.
+  // It is not the user's Timed Discharge, so it must not appear here as a
+  // discharge schedule (issue #529). `discharge_pause_source` is absent on
+  // older backends; the owners list covers the current one.
+  const userTimedDischarge = !hemHoldsPauseRegisters(snapshot);
+  if (snapshot.battery_pause_mode === 2 && snapshot.battery_pause_slot && userTimedDischarge) {
     list.push({ kind: 'discharge', slots: [snapshot.battery_pause_slot], armed: true });
   }
   return list;

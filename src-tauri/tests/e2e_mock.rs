@@ -3379,3 +3379,114 @@ async fn upcoming_write_is_not_promised_from_a_half_written_latch() {
     // From 01:40 to 01:30 the next day.
     assert_eq!(body["data"]["applies_in_minutes"], json!(1430), "{body}");
 }
+
+// ====================================================================
+// Issue #529 — shared native discharge pause
+// ====================================================================
+
+#[tokio::test]
+async fn a_native_load_limiter_pause_is_exposed_and_disabling_it_releases_hr318() {
+    use givenergy_local::inverter::native_pause::{NativePauseHold, OWNER_DISCHARGE};
+    use givenergy_local::inverter::poll::LoadLimiterState;
+    use givenergy_local::modbus::registers::{
+        HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+        HR_BATTERY_SOC_RESERVE,
+    };
+
+    let (isolated, state) = fresh_router_with_state().await;
+    seed_eco_snapshot(&state, vec![], 0).await;
+    {
+        let mut guard = state.latest_snapshot.lock().await;
+        let snapshot = guard.as_mut().unwrap();
+        snapshot.battery_pause_mode = 2;
+        snapshot.native_pause_owners = vec!["load_limiter".into()];
+        snapshot.discharge_pause_source = Some("load_limiter".into());
+        snapshot.load_limiter_active = true;
+        snapshot.battery_pause_slot = givenergy_local::inverter::model::ScheduleSlot {
+            enabled: true,
+            start_hour: 0,
+            start_minute: 0,
+            end_hour: 23,
+            end_minute: 59,
+            target_soc: 100,
+        };
+    }
+    state.load_limiter_config.lock().await.enabled = true;
+    *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+    *state.native_pause_hold.lock().await = Some(NativePauseHold {
+        inverter_serial: "CE289".into(),
+        device_type_code: "2001".into(),
+        firmware_version: "318".into(),
+        prior_mode: 0,
+        prior_start: 0,
+        prior_end: 0,
+        owners: OWNER_DISCHARGE,
+        applied_mode: 2,
+        applied_start: 0,
+        applied_end: 2359,
+        mode_only: false,
+        unreadable: false,
+        dispatch_hold: false,
+        discharge_held: false,
+    });
+
+    let (status, body) = get_json(&isolated.router, "/api/snapshot").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["native_pause_owners"][0], "load_limiter");
+    assert_eq!(body["data"]["discharge_pause_source"], "load_limiter");
+
+    let (status, body) = post_json_accepting_writes(
+        &isolated.router,
+        &state,
+        "/api/load-limiter",
+        &json!({ "enabled": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_lowercase()
+            .contains("discharge resumed"),
+        "{body}"
+    );
+    let writes: Vec<_> = state
+        .pending_writes
+        .lock()
+        .await
+        .iter()
+        .flat_map(|batch| batch.writes.clone())
+        .collect();
+    assert!(
+        writes
+            .iter()
+            .any(|write| write.address == HR_BATTERY_PAUSE_MODE && write.value == 0),
+        "{writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .any(|write| write.address == HR_BATTERY_PAUSE_SLOT_1_START)
+            && writes
+                .iter()
+                .any(|write| write.address == HR_BATTERY_PAUSE_SLOT_1_END),
+        "the captured window comes back too: {writes:?}"
+    );
+    assert!(
+        writes
+            .iter()
+            .all(|write| write.address != HR_BATTERY_SOC_RESERVE),
+        "a native release never writes the reserve: {writes:?}"
+    );
+    assert_eq!(
+        state
+            .native_pause_hold
+            .lock()
+            .await
+            .as_ref()
+            .map(|hold| hold.owners),
+        Some(0),
+        "kept until a fresh read confirms the restore"
+    );
+}

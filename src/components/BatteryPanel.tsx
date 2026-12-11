@@ -2,6 +2,7 @@ import { memo } from 'react';
 import type { InverterSnapshot } from '../lib/types';
 import { formatPower, formatPercent, formatVoltage, formatCurrent, formatTemp, formatEnergy, finiteAbs } from '../lib/format';
 import { batteryModeDisplayLabel } from '../lib/energyFlow';
+import { batteryDisplayState } from '../lib/batteryStatus';
 import BatteryGauge from './BatteryGauge';
 import { deviceHasBatteryControls } from '../lib/deviceCapabilities';
 import { capLineSoc } from '../lib/chargeCap';
@@ -15,6 +16,7 @@ function stateLabel(state: string): string {
     case 'charging': return 'Charging';
     case 'discharging': return 'Discharging';
     case 'idle': return 'Idle';
+    case 'paused': return 'Paused';
     default: return state;
   }
 }
@@ -23,11 +25,21 @@ function stateColor(state: string): string {
   switch (state) {
     case 'charging': return '#22C55E';
     case 'discharging': return '#F59E0B';
+    case 'paused': return '#F59E0B';
     default: return '#8B949E';
   }
 }
 
 function BatteryPanelInner({ snapshot: s }: Props) {
+  // The sign-only `battery_state` says "Charging" during the reserve pause's
+  // ~290 W top-up and "Idle" during the native pause's residual. A pause wins
+  // over it, with the owner in the badge's title (issue #529).
+  const display = batteryDisplayState(s);
+  const badgeTitle = !display.dischargePaused || !display.ownerLabel
+    ? stateLabel(display.state)
+    : display.state === 'paused'
+      ? `Paused — ${display.ownerLabel}`
+      : `${stateLabel(display.state)} — discharge paused by ${display.ownerLabel}`;
   const modeLabel = batteryModeDisplayLabel(
     s.battery_mode, s.cosy_active, s.cosy_enabled,
     s.enable_charge, s.enable_discharge,
@@ -49,12 +61,13 @@ function BatteryPanelInner({ snapshot: s }: Props) {
           <h2 className="text-text-primary text-lg font-semibold">Battery</h2>
           <span
             className="text-xs font-semibold px-2.5 py-1 rounded-full"
+            title={badgeTitle}
             style={{
-              backgroundColor: stateColor(s.battery_state) + '20',
-              color: stateColor(s.battery_state),
+              backgroundColor: stateColor(display.state) + '20',
+              color: stateColor(display.state),
             }}
           >
-            {stateLabel(s.battery_state)}
+            {stateLabel(display.state)}
           </span>
         </div>
         <div className="grid grid-cols-[max-content_1fr] gap-x-6 gap-y-1.5 text-sm">

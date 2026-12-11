@@ -192,6 +192,14 @@ export interface InverterSnapshot {
   battery_pause_slot?: ScheduleSlot;
   /** The pause registers keep failing to read (the poll loop backed off), so the pause values shown are the last good ones. */
   battery_pause_read_failing?: boolean;
+  /** HR318 alone works here (Gen1/AC3): HR319/320 are ignored, so mode 2/3 blocks all day. */
+  battery_pause_mode_only?: boolean;
+  /** HEM features holding the shared native HR318 pause (issue #529): charge_cap, load_limiter, temperature_limiter, dispatch_hold, native_pause. */
+  native_pause_owners?: string[];
+  /** The pause in force and why (issue #529): an owner name, reserve, timed_discharge, charge_pause or native_pause. */
+  discharge_pause_source?: string | null;
+  /** The dashboard Pause is saved, whether or not the native record holds it yet (#529). */
+  manual_pause_requested?: boolean;
 
   // -- Gateway-specific (absent on every other device; optional for backward compat) --
   parallel_aio_count?: number;

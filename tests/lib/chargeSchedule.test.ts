@@ -199,6 +199,59 @@ describe('batteryEvent', () => {
     expect(batteryEvent({ ...s, battery_pause_slot: undefined } as Snap, null, at(2))).toBeNull();
   });
 
+  it("does not show HEM's native pause as a discharge schedule (issue #529)", () => {
+    // The shared native pause also arms HR318 mode 2 with an all-day window.
+    // It is not the user's Timed Discharge, so it must not appear here.
+    const s = snap({
+      charge_slots: [],
+      battery_pause_mode: 2,
+      battery_pause_slot: slot(0, 0, 23, 59),
+      native_pause_owners: ['load_limiter'],
+      discharge_pause_source: 'load_limiter',
+    } as Partial<Snap>);
+    expect(batteryEvent(s, null, at(2))).toBeNull();
+  });
+
+  it("still shows the user's Timed Discharge over the charge cap's waiting pause (issue #529)", () => {
+    // The cap shares HEM's HR 318 record but pauses charging only: its owner
+    // never makes the user's mode 2 window HEM's.
+    const s = snap({
+      charge_slots: [],
+      battery_pause_mode: 2,
+      battery_pause_slot: slot(3, 0, 4, 0),
+      native_pause_owners: ['charge_cap'],
+      discharge_pause_source: 'timed_discharge',
+    } as Partial<Snap>);
+    expect(batteryEvent(s, null, at(2))).toMatchObject({ kind: 'discharge', start: '03:00', end: '04:00' });
+  });
+
+  it("shows the user's Timed Discharge under a reserve pause another owner holds", () => {
+    // A reserve pause never touches HR 318, so mode 2 there is still theirs.
+    for (const source of ['reserve', 'load_limiter', 'dispatch_hold']) {
+      const s = snap({
+        charge_slots: [],
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(3, 0, 4, 0),
+        native_pause_owners: [],
+        discharge_pause_source: source,
+      } as Partial<Snap>);
+      expect(batteryEvent(s, null, at(2)), source).toMatchObject({ kind: 'discharge', start: '03:00' });
+    }
+  });
+
+  it("hides HEM's own HR 318 pause, held or being put back", () => {
+    for (const [owners, source] of [[['load_limiter'], 'load_limiter'], [[], 'native_pause']] as const) {
+      const s = snap({
+        charge_slots: [],
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(3, 0, 4, 0),
+        native_pause_owners: [...owners],
+        discharge_pause_source: source,
+      } as Partial<Snap>);
+      expect(batteryEvent(s, null, at(2)), source).toBeNull();
+    }
+  });
+
   it('shows a manual export running now even while the Timed Export schedule waits for later', () => {
     // Force Discharge (or calibration / Agile) arms a discharge slot from now.
     const s = snap({ discharge_slots: [slot(10, 0, 11, 0)], enable_discharge: true, battery_mode: 'timed_export' });

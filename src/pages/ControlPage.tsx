@@ -84,6 +84,12 @@ import {
   type TimedExportPresentationState,
   type TimedExportButtonVariant,
 } from '../lib/ecoTimedExport';
+import {
+  batteryDisplayState,
+  dischargePauseOwners,
+  hemHoldsPauseRegisters,
+  pauseSourceLabel,
+} from '../lib/batteryStatus';
 
 /**
  * Front-end charging-mode dropdown values. Maps 1:1 to the backend
@@ -327,6 +333,10 @@ function timedDischargeMatchesReadback(
   desired: ScheduleSlot,
 ): boolean {
   if (!snapshot) return false;
+  // HEM's shared native pause is mode 2 with an all-day window. It is not the
+  // user's Timed Discharge, so it can neither confirm the user's save nor be
+  // mistaken for it (issue #529).
+  if (hemHoldsPauseRegisters(snapshot)) return false;
   const pauseSlot = snapshot.battery_pause_slot;
   if (!desired.enabled) {
     return snapshot.battery_pause_mode !== 2
@@ -2080,6 +2090,9 @@ function LoadLimiterSection({ refreshKey = 0 }: { refreshKey?: number }) {
   const [loaded, setLoaded] = useState(false);
   const [loadFailed, setLoadFailed] = useState(false);
   const [saveFeedback, setSaveFeedback] = useState<'saved' | 'error' | null>(null);
+  // What the immediate release returned when the toggle was switched off:
+  // "discharge resumed", or which other owner keeps it paused (R4, #529).
+  const [releaseMessage, setReleaseMessage] = useState<string | null>(null);
 
   useEffect(() => {
     (async () => {
@@ -2104,19 +2117,53 @@ function LoadLimiterSection({ refreshKey = 0 }: { refreshKey?: number }) {
     })();
   }, [refreshKey]);
 
-  const handleSave = async () => {
+  const draftConfig = (next: boolean) => ({
+    enabled: next,
+    threshold_w: thresholdW,
+    trigger_delay_minutes: triggerDelay,
+    start_hour: startHour,
+    start_minute: startMinute,
+    end_hour: endHour,
+    end_minute: endMinute,
+  });
+
+  // The toggle saves itself in both directions (#529 review). Off is the
+  // safety release and posts only `enabled`, so it never waits on the form;
+  // on saves the form, whose fields are hidden (and so unchanged) while off.
+  const handleToggle = async (next: boolean) => {
+    setEnabled(next);
+    setReleaseMessage(null);
+    if (!loaded) return;
     setSaving(true);
     setSaveFeedback(null);
     try {
-      await apiPost('/api/load-limiter', {
-        enabled,
-        threshold_w: thresholdW,
-        trigger_delay_minutes: triggerDelay,
-        start_hour: startHour,
-        start_minute: startMinute,
-        end_hour: endHour,
-        end_minute: endMinute,
-      });
+      const response = await apiPost<{ ok: boolean; message?: string }>(
+        '/api/load-limiter',
+        next ? draftConfig(true) : { enabled: false },
+      );
+      if (!next) {
+        setReleaseMessage(response?.message ?? 'Load limiter disabled; discharge resumed');
+      }
+      setSaveFeedback('saved');
+    } catch (error) {
+      setEnabled(!next);
+      setSaveFeedback('error');
+      setReleaseMessage(
+        error instanceof Error
+          ? error.message
+          : `Could not ${next ? 'enable' : 'disable'} the Load Discharge Limiter.`,
+      );
+    }
+    setSaving(false);
+    setTimeout(() => setSaveFeedback(null), 2000);
+  };
+
+  const handleSave = async () => {
+    setSaving(true);
+    setSaveFeedback(null);
+    setReleaseMessage(null);
+    try {
+      await apiPost('/api/load-limiter', draftConfig(enabled));
       setSaveFeedback('saved');
     } catch {
       setSaveFeedback('error');
@@ -2135,16 +2182,18 @@ function LoadLimiterSection({ refreshKey = 0 }: { refreshKey?: number }) {
   const isLimiterOperating = mode === 'eco' || mode === 'eco_paused';
   const homePower = snapshot?.home_power ?? 0;
   const loadLimiterActive = snapshot?.load_limiter_active ?? false;
+  const nativeLoadPause = (snapshot?.native_pause_owners ?? []).includes('load_limiter');
 
   // Derive human-readable state. The primary signal is `load_limiter_active`:
   // while the limiter is in its Paused/PausedFromRestart state, the GUI
   // reflects that. The `enabled && isLimiterOperating` gate is only
   // consulted for the "Monitoring…" state, which means the limiter is
-  // armed and watching for the next threshold crossing.
+  // armed and watching for the next threshold crossing. On a native-pause
+  // model the battery stays in Eco, so the native owner names the pause.
   let stateLabel = 'Idle';
   if (loadLimiterActive) {
     const belowThreshold = homePower <= thresholdW;
-    stateLabel = belowThreshold ? 'Recovering…' : 'Paused';
+    stateLabel = belowThreshold ? 'Recovering…' : nativeLoadPause ? 'Paused (Native)' : 'Paused';
   } else if (enabled && isLimiterOperating && homePower > thresholdW && homePower !== 0) {
     stateLabel = 'Monitoring…';
   }
@@ -2179,7 +2228,11 @@ function LoadLimiterSection({ refreshKey = 0 }: { refreshKey?: number }) {
               Automatically pause battery discharge when home load is high
             </p>
           </div>
-          <Toggle checked={enabled} onChange={setEnabled} ariaLabel="Enable Load Discharge Limiter" />
+          <Toggle
+            checked={enabled}
+            onChange={handleToggle}
+            ariaLabel="Enable Load Discharge Limiter"
+          />
         </div>
 
         {enabled && (
@@ -2277,6 +2330,9 @@ function LoadLimiterSection({ refreshKey = 0 }: { refreshKey?: number }) {
 
         {loadFailed && (
           <p className="text-amber-300 text-xs">{LOAD_FAILED_NOTE}</p>
+        )}
+        {releaseMessage && (
+          <p className="text-text-secondary text-xs" role="status">{releaseMessage}</p>
         )}
         <button
           onClick={handleSave}
@@ -2719,7 +2775,29 @@ export default function ControlPage() {
   // The Intelligent Octopus Go hold pauses discharge during a smart charge
   // (issue #394). Resume turns it off, like the limiters.
   const dispatchHoldActive = snapshot?.dispatch_hold_active ?? false;
-  const automatedPauseActive = loadLimiterActive || temperatureLimiterActive || dispatchHoldActive;
+  // HEM's shared native HR318 pause leaves `battery_mode` as Eco, so the
+  // automation flags alone cannot tell the page that discharge is held
+  // (issue #529). The backend names the owners.
+  const nativePauseOwners = snapshot?.native_pause_owners ?? [];
+  // The charge cap shares the record but pauses charging only: it neither
+  // holds discharge nor blocks Timed Discharge (phase 4).
+  const nativeDischargeOwners = snapshot ? dischargePauseOwners(snapshot) : [];
+  const nativePauseOwnerLabel = nativeDischargeOwners[0]
+    ? pauseSourceLabel(nativeDischargeOwners[0])
+    : null;
+  // The dashboard Pause on the native record (phase 3) is the user's own, not
+  // an automation: Resume ends it without disabling anything. The charge
+  // cap's owner pauses charging only.
+  // A saved Pause can wait for the inverter (the external pause, a stale
+  // HR 318 read); it is still the user's, so Resume cancels it.
+  const manualPauseHeld = nativePauseOwners.includes('manual_pause');
+  const manualPauseWaiting = (snapshot?.manual_pause_requested ?? false) && !manualPauseHeld;
+  const manualPauseActive = manualPauseHeld || manualPauseWaiting;
+  const automatedNativePause = nativePauseOwners.some(
+    (owner) => owner !== 'manual_pause' && owner !== 'charge_cap',
+  );
+  const automatedPauseActive =
+    loadLimiterActive || temperatureLimiterActive || dispatchHoldActive || automatedNativePause;
   const ecoEnabled = snapshot?.battery_power_mode != null
     ? snapshot.battery_power_mode === 1
     : currentMode === 'eco' || currentMode === 'eco_paused' || currentMode === 'timed_demand';
@@ -2735,8 +2813,14 @@ export default function ControlPage() {
     : (snapshot?.enable_discharge ?? false) && (snapshot?.battery_power_mode == null || snapshot.battery_power_mode === 0);
   const hasConfiguredTimedExportSlot = hasConfiguredSlot(snapshot?.discharge_slots)
     || hasConfiguredSlot(timedExportSchedule?.slots);
-  const snapshotTimedDischargeEnabled = snapshot?.battery_pause_mode === 2;
-  const timedDischargeEnabled = timedDischargeOverride ?? snapshotTimedDischargeEnabled;
+  // HEM's native pause also arms HR318 mode 2 with an all-day window; it is
+  // not the user's Timed Discharge (issue #529), while it is held or being
+  // put back (review, 10 Dec, #8).
+  const timedDischargeHeldByHem = snapshot ? hemHoldsPauseRegisters(snapshot) : false;
+  const snapshotTimedDischargeEnabled =
+    snapshot?.battery_pause_mode === 2 && !timedDischargeHeldByHem;
+  const timedDischargeEnabled =
+    !timedDischargeHeldByHem && (timedDischargeOverride ?? snapshotTimedDischargeEnabled);
   const batteryModeApplying = batteryModePending != null;
   // Issue #289: enabling the schedule with a *future* window intentionally
   // leaves HR27=1 (Eco baseline) until the window opens, so the enable
@@ -2773,7 +2857,11 @@ export default function ControlPage() {
             && (batteryModePending.enabled || ecoEnabled)
           : snapshotTimedDischargeEnabled === batteryModePending.enabled
   );
-  const pauseDischargeActive = currentMode === 'eco_paused' || automatedPauseActive;
+  const pauseDischargeActive =
+    currentMode === 'eco_paused' || automatedPauseActive || manualPauseActive;
+  const batteryDisplay = snapshot
+    ? batteryDisplayState(snapshot, { minuteOfDay: currentInverterMinute, now: nowForWindows })
+    : null;
 
   // Issue #289: Derive Eco and Timed Export presentation states.
   // Force-discharge ownership outranks Timed Export: when an export-shaped
@@ -2870,9 +2958,9 @@ export default function ControlPage() {
   const hasLiveControlSnapshot = snapshot != null && connectionState === 'connected';
   const pauseDischargeConfirmed = hasLiveControlSnapshot && (
     pauseDischargePending === 'pause'
-      ? currentMode === 'eco_paused'
+      ? currentMode === 'eco_paused' || manualPauseActive || automatedNativePause
       : pauseDischargePending === 'resume'
-        ? currentMode !== 'eco_paused' && !automatedPauseActive
+        ? currentMode !== 'eco_paused' && !automatedPauseActive && !manualPauseActive
         : false
   );
 
@@ -3295,6 +3383,14 @@ export default function ControlPage() {
 
   const handleTimedDischargeToggle = async () => {
     if (batteryModeApplying) return;
+    if (timedDischargeHeldByHem) {
+      // The toggle is disabled, so this is a safety net for keyboard/programmatic
+      // activation: never cancel HEM's own pause from the Timed Discharge control.
+      setBatteryModeError(
+        `Discharge is being held by the ${nativePauseOwnerLabel ?? 'battery pause'}. Timed Discharge is unavailable until it resumes.`,
+      );
+      return;
+    }
     const enabled = !timedDischargeEnabled;
     setBatteryModePending({ kind: 'timed_discharge', enabled });
     setBatteryModeError(null);
@@ -3715,7 +3811,7 @@ export default function ControlPage() {
                         : loadLimiterActive && temperatureLimiterActive
                           ? 'Disable Limiters & Resume Discharge'
                           : 'Disable Limiter & Resume Discharge'
-                      : currentMode === 'eco_paused' ? 'Resume Discharge' : 'Pause Discharge'}
+                      : currentMode === 'eco_paused' || manualPauseActive ? 'Resume Discharge' : 'Pause Discharge'}
               </span>
             </button>
           </div>
@@ -3725,6 +3821,11 @@ export default function ControlPage() {
             path="/api/control/sync-clock"
           />
         </div>
+        {manualPauseWaiting && pauseDischargePending == null && (
+          <p className="text-text-secondary text-xs" role="status">
+            Your pause is saved and starts as soon as the inverter can take it.
+          </p>
+        )}
         {dispatchHoldActive && (
           <p className="text-text-secondary text-xs" role="status" aria-label="Dispatch hold">
             The Intelligent Octopus Go hold has paused battery discharge while your car smart-charges.
@@ -3808,8 +3909,11 @@ export default function ControlPage() {
             <button
               type="button"
               onClick={handleTimedDischargeToggle}
-              disabled={batteryModeApplying}
+              disabled={batteryModeApplying || timedDischargeHeldByHem}
               aria-pressed={timedDischargeEnabled}
+              title={timedDischargeHeldByHem
+                ? `Discharge is being held by the ${nativePauseOwnerLabel ?? 'battery pause'}`
+                : undefined}
               className={`px-3 py-3 rounded-lg border text-xs font-medium transition flex flex-col items-start gap-1 ${timedDischargeEnabled
                   ? 'bg-accent/20 border-accent text-accent'
                   : 'bg-bg-surface border-transparent hover:border-accent/40 text-text-secondary'
@@ -3850,6 +3954,12 @@ export default function ControlPage() {
         {supportsTimedDischarge && snapshot?.battery_pause_read_failing && (
           <p className="text-warning text-xs" role="status">
             HEM can&apos;t read the pause right now, so Timed Discharge may be out of date.
+          </p>
+        )}
+        {timedDischargeHeldByHem && (
+          <p className="text-text-secondary text-xs" role="status">
+            Discharge is being held by the {nativePauseOwnerLabel ?? 'battery pause'}. Timed
+            Discharge is unavailable until it resumes.
           </p>
         )}
         {!timedExportEnabled && !hasConfiguredTimedExportSlot && (
@@ -3893,7 +4003,9 @@ export default function ControlPage() {
                timedExportState === 'exiting' ? formatTimedExportState(timedExportState) :
                timedExportState === 'blocked_by_pause' ? formatTimedExportState(timedExportState) :
                timedExportState === 'error' ? formatTimedExportState(timedExportState) :
-               ecoState === 'active' ? 'Eco — Covering Home Demand' :
+               batteryDisplay?.dischargePaused
+                 ? `Discharge paused — ${batteryDisplay.ownerLabel}`
+                 : ecoState === 'active' ? 'Eco — Covering Home Demand' :
                snapshot?.battery_state === 'charging' ? 'Charging' :
                snapshot?.battery_state === 'discharging' ? 'Demand Discharge' :
                'Eco'}
@@ -4050,15 +4162,22 @@ export default function ControlPage() {
               HEM can&apos;t read the pause right now, so this may be out of date.
             </p>
           )}
-          <ScheduleSlotEditor
-            slotIndex={0}
-            slot={timedDischargeSlot}
-            onSave={handleSlotSave}
-            showTargetSoc={false}
-            apiPath="/api/control/timed-discharge"
-            masterArmed={timedDischargeEnabled}
-            mode={scheduleModeForSlots}
-          />
+          {timedDischargeHeldByHem ? (
+            <p className="text-text-secondary text-xs" role="status">
+              Discharge is being held by the {nativePauseOwnerLabel ?? 'battery pause'}. The
+              Timed Discharge window is unavailable until it resumes.
+            </p>
+          ) : (
+            <ScheduleSlotEditor
+              slotIndex={0}
+              slot={timedDischargeSlot}
+              onSave={handleSlotSave}
+              showTargetSoc={false}
+              apiPath="/api/control/timed-discharge"
+              masterArmed={timedDischargeEnabled}
+              mode={scheduleModeForSlots}
+            />
+          )}
         </section>
       )}
 

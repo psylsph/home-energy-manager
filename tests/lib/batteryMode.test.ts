@@ -464,3 +464,89 @@ describe('deriveBatteryModeRows', () => {
     expect(r.description).toBe('Armed · Exporting Now');
   });
 });
+
+describe('batteryMode — HEM native pause vs Timed Discharge (issue #529)', () => {
+  it('does not show HEM\u2019s native pause as the user\u2019s Timed Discharge', () => {
+    const now = new Date(2026, 11, 9, 20, 0, 0);
+    const rows = deriveBatteryModeRows(
+      makeSnapshot({
+        battery_power_mode: 1,
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(0, 0, 23, 59),
+        native_pause_owners: ['load_limiter'],
+        discharge_pause_source: 'load_limiter',
+      }),
+      now,
+    );
+    expect(findRow(rows, 'eco').description).toContain('discharge paused');
+    expect(findRow(rows, 'eco').description).toContain('Load Limiter');
+    expect(findRow(rows, 'timed_discharge').state).toBe('off');
+  });
+
+  it('shows the user\u2019s Timed Discharge with the charge cap on the record', () => {
+    const now = new Date(2026, 11, 9, 20, 0, 0);
+    const rows = deriveBatteryModeRows(
+      makeSnapshot({
+        battery_power_mode: 1,
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(19, 0, 16, 0),
+        native_pause_owners: ['charge_cap'],
+        discharge_pause_source: 'timed_discharge',
+      }),
+      now,
+    );
+    expect(findRow(rows, 'timed_discharge').state).not.toBe('off');
+  });
+
+  it('shows the user\u2019s Timed Discharge under a reserve pause another app left', () => {
+    // A reserve pause never touches HR 318, so mode 2 there is still theirs.
+    const now = new Date(2026, 11, 9, 20, 0, 0);
+    for (const source of ['reserve', 'load_limiter']) {
+      const rows = deriveBatteryModeRows(
+        makeSnapshot({
+          battery_power_mode: 1,
+          battery_mode: 'eco_paused',
+          battery_pause_mode: 2,
+          battery_pause_slot: slot(19, 0, 16, 0),
+          native_pause_owners: [],
+          discharge_pause_source: source,
+        }),
+        now,
+      );
+      expect(findRow(rows, 'timed_discharge').state, source).not.toBe('off');
+    }
+  });
+
+  it('does not show HEM\u2019s pause being put back as the user\u2019s Timed Discharge', () => {
+    const now = new Date(2026, 11, 9, 20, 0, 0);
+    const rows = deriveBatteryModeRows(
+      makeSnapshot({
+        battery_power_mode: 1,
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(0, 0, 23, 59),
+        native_pause_owners: [],
+        discharge_pause_source: 'native_pause',
+      }),
+      now,
+    );
+    expect(findRow(rows, 'timed_discharge').state).toBe('off');
+  });
+
+  it('still shows the user\u2019s own Timed Discharge', () => {
+    const now = new Date(2026, 11, 9, 20, 0, 0);
+    const rows = deriveBatteryModeRows(
+      makeSnapshot({
+        battery_power_mode: 1,
+        battery_mode: 'eco',
+        battery_pause_mode: 2,
+        battery_pause_slot: slot(19, 0, 16, 0),
+        discharge_pause_source: 'timed_discharge',
+      }),
+      now,
+    );
+    expect(findRow(rows, 'timed_discharge').state).not.toBe('off');
+  });
+});

@@ -1477,8 +1477,56 @@ async fn capture_force_discharge_revert(
     state: &Arc<AppState>,
     device_type: DeviceType,
 ) -> Option<ForceDischargeRevert> {
+    let hold = live_native_pause_hold(state).await;
     let snap = state.latest_snapshot.lock().await;
-    force_discharge_revert_from_snapshot(snap.as_ref()?, device_type)
+    let mut revert = force_discharge_revert_from_snapshot(snap.as_ref()?, device_type)?;
+    rebase_force_discharge_pause(&mut revert, hold.as_ref());
+    Some(revert)
+}
+
+/// Point a Force Discharge baseline's HR 318-320 at what HEM's native pause
+/// replaced, when the captured registers are that pause (code review, 11
+/// Dec, #3). See [`crate::inverter::native_pause::baseline_pause_registers`].
+pub(crate) fn rebase_force_discharge_pause(
+    revert: &mut ForceDischargeRevert,
+    hold: Option<&crate::inverter::native_pause::NativePauseHold>,
+) {
+    let Some(mode) = revert.battery_pause_mode_raw else {
+        return;
+    };
+    let read = (
+        mode,
+        revert.battery_pause_slot_start_raw.unwrap_or(0),
+        revert.battery_pause_slot_end_raw.unwrap_or(0),
+    );
+    let (mode, start, end) = crate::inverter::native_pause::baseline_pause_registers(
+        hold,
+        &revert.inverter_serial,
+        read,
+    );
+    if (mode, start, end) == read {
+        return;
+    }
+    revert.battery_pause_mode_raw = Some(mode);
+    revert.battery_pause_mode = u8::try_from(mode).unwrap_or(0);
+    if revert.battery_pause_slot_start_raw.is_some() {
+        revert.battery_pause_slot_start_raw = Some(start);
+    }
+    if revert.battery_pause_slot_end_raw.is_some() {
+        revert.battery_pause_slot_end_raw = Some(end);
+    }
+    let decode = crate::modbus::registers::decode_hhmm;
+    if let (Some(from), Some(to)) = (decode(start), decode(end)) {
+        revert.battery_pause_slot.enabled = mode != 0 && from != to;
+        (
+            revert.battery_pause_slot.start_hour,
+            revert.battery_pause_slot.start_minute,
+        ) = from;
+        (
+            revert.battery_pause_slot.end_hour,
+            revert.battery_pause_slot.end_minute,
+        ) = to;
+    }
 }
 
 /// The Force Discharge restore baseline for `snap`, or `None` without a known
@@ -3247,6 +3295,27 @@ fn parse_and_validate_tariff(
 // Control endpoints
 // ---------------------------------------------------------------------------
 
+/// End the dashboard Pause (the selector's native Eco Paused) for a mode
+/// change that has been accepted. Saved first, so a failure changes nothing.
+async fn end_selector_pause(state: &Arc<AppState>) -> Result<(), (StatusCode, Json<Value>)> {
+    if !*state.manual_pause.lock().await {
+        return Ok(());
+    }
+    if let Err(error) = crate::settings::Settings::update_async(|settings| {
+        settings.manual_pause_active = false;
+    })
+    .await
+    {
+        tracing::warn!("Mode: couldn't save the end of the native pause: {error}");
+        return Err(error_response(
+            "The mode change could not be saved; please try again.",
+        ));
+    }
+    *state.manual_pause.lock().await = false;
+    state.write_notify.notify_one();
+    Ok(())
+}
+
 /// POST /api/control/mode — set battery operating mode.
 ///
 /// Body: `{"mode": "eco"}` or `{"mode": "timed_export"}`, etc.
@@ -3278,6 +3347,16 @@ pub async fn set_mode(
             );
         }
     }
+    // Eco Paused is the Pause button plus Eco: where HR 318 works it holds the
+    // native pause and never raises the reserve (#529 phase 5), and still
+    // leaves the inverter in plain Eco like every Eco-family selection, so
+    // Resume returns to Eco rather than an old timed mode (code review, 11
+    // Dec, 3rd round, #4).
+    let native_eco_paused = mode_str == "eco_paused"
+        && pauses_natively(
+            latest_device_type(&state).await,
+            latest_arm_fw(&state).await,
+        );
     // An omitted `soc_reserve` must preserve the snapshot's configured
     // reserve rather than silently resetting it to the 4% default — the same
     // omit-default clobber class as the 0.74.10 charge-slot `target_soc` fix.
@@ -3321,6 +3400,23 @@ pub async fn set_mode(
         None
     };
 
+    // Choosing Eco, Timed Demand or Timed Export ends the native Eco Paused,
+    // as it always ended the reserve one (review, 10 Dec, #2), but only once
+    // the inverter has taken the new mode: a rejected or invalid change keeps
+    // the Pause (code review, 11 Dec, 2nd round #4 and 3rd round #3). Export
+    // Paused is a pause too, so the native pause stays until Resume or a mode
+    // that isn't one. The limiters and the dispatch hold are left alone: only
+    // Resume switches them off.
+    let ends_selector_pause =
+        matches!(mode_str, "eco" | "timed_demand") && *state.manual_pause.lock().await;
+
+    if native_eco_paused {
+        let (code, reply) = pause_battery(State(state.clone())).await;
+        if !code.is_success() {
+            return (code, reply);
+        }
+    }
+
     // Issue #289 / code-review finding: `mode=timed_export` must not bypass
     // the HEM-managed schedule. The raw `SetTimedExportMode` command writes
     // HR27=0/HR59=1 immediately and leaves them armed — recreating the
@@ -3334,7 +3430,13 @@ pub async fn set_mode(
         if let Some(soc) = body["soc_reserve"].as_u64() {
             managed_body["soc_reserve"] = serde_json::json!(soc);
         }
-        return set_timed_export(State(state), Json(managed_body)).await;
+        let (code, Json(reply)) = set_timed_export(State(state.clone()), Json(managed_body)).await;
+        if code.is_success() && reply["ok"] == true {
+            if let Err(response) = end_selector_pause(&state).await {
+                return response;
+            }
+        }
+        return (code, Json(reply));
     }
 
     // Serialise the legacy mode routes against every other Timed Export
@@ -3371,6 +3473,7 @@ pub async fn set_mode(
 
     let cmd = match mode_str {
         "eco" => ControlCommand::SetEcoMode { soc_reserve },
+        "eco_paused" if native_eco_paused => ControlCommand::SetEcoMode { soc_reserve },
         "eco_paused" => ControlCommand::PauseBattery,
         "timed_demand" => ControlCommand::SetTimedDemandMode { soc_reserve },
         "timed_export" => ControlCommand::SetTimedExportMode { soc_reserve },
@@ -3380,6 +3483,10 @@ pub async fn set_mode(
 
     match cmd.encode() {
         Ok(mut writes) => {
+            if native_eco_paused {
+                // HR 318 pauses; the reserve stays where the user set it.
+                writes.retain(|w| w.address != crate::modbus::registers::HR_BATTERY_SOC_RESERVE);
+            }
             tracing::info!("Mode command encoded: {:?}", writes);
 
             // Captured backup (if any) for the response payload. Captured
@@ -3520,6 +3627,11 @@ pub async fn set_mode(
                                 "Failed to clear discharge-slot backup after set_mode restore: {e}"
                             );
                         }
+                        if ends_selector_pause {
+                            if let Err(response) = end_selector_pause(&state).await {
+                                return response;
+                            }
+                        }
                         ok_response_with_backup(
                             &format!("Mode set to {mode_str}"),
                             captured_backup.as_deref(),
@@ -3538,6 +3650,33 @@ pub async fn set_mode(
                         )
                     }
                 }
+            } else if ends_selector_pause {
+                let (rx, budget) = queue_writes_with_completion_budget(
+                    &state,
+                    writes,
+                    WriteBatchPolicy::ContinueOnError,
+                    Some(owner),
+                )
+                .await;
+                if let Err(msg) = await_write_outcome_with_timeout(rx, budget).await {
+                    tracing::warn!("set_mode({mode_str}) rejected under the Pause: {msg}");
+                    return (
+                        StatusCode::BAD_GATEWAY,
+                        Json(json!({
+                            "ok": false,
+                            "error": format!(
+                                "Mode could not be set to {mode_str} ({msg}). Discharge stays paused; please try again."
+                            )
+                        })),
+                    );
+                }
+                if let Err(response) = end_selector_pause(&state).await {
+                    return response;
+                }
+                ok_response_with_backup(
+                    &format!("Mode set to {mode_str}"),
+                    captured_backup.as_deref(),
+                )
             } else {
                 queue_writes_with_policy(
                     &state,
@@ -4539,6 +4678,56 @@ pub async fn set_timed_discharge(
         return (
             StatusCode::CONFLICT,
             Json(json!({"ok": false, "error": message})),
+        );
+    }
+
+    // HEM's own shared native pause also owns HR 318 (issue #529). Timed
+    // Discharge must not overwrite it: the user's window is captured in the
+    // record and restored when the pause ends. Refuse rather than let the
+    // control silently cancel a limiter's safety pause.
+    // The charge cap's charge-only pause stands aside for Timed Discharge as
+    // it always has: the record lets it go once mode 2 replaces it (phase 4).
+    let native_owners = live_native_pause_hold(&state)
+        .await
+        .filter(|hold| {
+            hold.owners & crate::inverter::native_pause::OWNER_DISCHARGE != 0
+                || hold.applied_mode & crate::inverter::native_pause::PAUSE_DISCHARGE != 0
+        })
+        .map(|hold| hold.owners);
+    if native_owners == Some(0) {
+        // The restore is still retrying until a fresh read shows the old
+        // registers; it would write them over this change (code review #8).
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "HEM is still putting back its battery pause; try Timed Discharge again in a minute",
+            })),
+        );
+    }
+    if native_owners.is_some() {
+        let owner = if state.load_limiter_state.lock().await.is_actively_pausing() {
+            "the Load Discharge Limiter"
+        } else if state
+            .temperature_limiter_state
+            .lock()
+            .await
+            .is_actively_pausing()
+        {
+            "the temperature limiter"
+        } else if state.dispatch_hold_state.lock().await.is_actively_pausing() {
+            "the Intelligent Octopus Go hold"
+        } else if *state.manual_pause.lock().await {
+            "your Pause"
+        } else {
+            "HEM's battery pause"
+        };
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": format!("Battery discharge is being held by {owner}; Timed Discharge can't change it until that pause ends"),
+            })),
         );
     }
 
@@ -5800,6 +5989,28 @@ pub async fn set_export_limit(
 pub(crate) const DISPATCH_HOLD_RESTORING: &str = "The Intelligent Octopus Go hold is still putting the battery settings back after a smart charge; try again in a few minutes";
 pub(crate) const DISPATCH_HOLD_ACTIVE: &str = "The Intelligent Octopus Go hold is pausing the battery while your car smart-charges; turn the hold off on the Octopus page first";
 
+/// HEM's native pause record, when it belongs to the inverter connected now.
+///
+/// The poll drops a capture from another inverter after a few readings and
+/// never writes it back, so it must not block a control meanwhile (#529
+/// review). With no snapshot serial to compare yet, the record is kept.
+async fn live_native_pause_hold(
+    state: &AppState,
+) -> Option<crate::inverter::native_pause::NativePauseHold> {
+    let serial = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .map(|snapshot| snapshot.inverter_serial.clone())
+        .filter(|serial| !serial.is_empty());
+    state.native_pause_hold.lock().await.clone().filter(|hold| {
+        serial
+            .as_deref()
+            .is_none_or(|serial| serial == hold.inverter_serial)
+    })
+}
+
 /// Why a discharge command (Force Discharge, Pause, Timed Discharge, the
 /// external pause) can't run now: `(code, message)`. While the hold holds it
 /// would fight the hold. Until the hold's restore reads back, the inverter
@@ -5814,22 +6025,34 @@ pub(crate) async fn dispatch_hold_baseline_refusal(
     match hold {
         DispatchHoldState::Holding => Some(("dispatch_hold_active", DISPATCH_HOLD_ACTIVE)),
         DispatchHoldState::Releasing => Some(("dispatch_hold_restoring", DISPATCH_HOLD_RESTORING)),
-        // An AIO capture not yet restored (after Resume or a restart, until
-        // the next poll moves to Releasing) still means HR 318-320 carry the
-        // hold's pause (fifth code review #1).
-        DispatchHoldState::Idle if state.dispatch_hold_native.lock().await.is_some() => {
-            Some(("dispatch_hold_restoring", DISPATCH_HOLD_RESTORING))
-        }
-        DispatchHoldState::Idle => None,
+        // A dispatch-hold capture not yet restored (after Resume or a
+        // restart, until the next poll moves to Releasing) still means HR
+        // 318-320 carry the hold's pause (fifth code review #1). A native
+        // record owned only by the load/temperature limiter must not block a
+        // Force action: those limiters are handled by the arbiter and the
+        // reassert path (issue #529).
+        DispatchHoldState::Idle => live_native_pause_hold(state)
+            .await
+            .is_some_and(|hold| hold.dispatch_hold)
+            .then_some(("dispatch_hold_restoring", DISPATCH_HOLD_RESTORING)),
     }
 }
 
-/// POST /api/control/pause — pause battery discharge using Eco Paused.
+/// Whether the dashboard Pause (and the mode selector's Eco Paused) holds the
+/// shared native pause rather than the reserve = 100 fallback (#529).
+fn pauses_natively(device_type: DeviceType, arm_fw: u16) -> bool {
+    device_type.pauses_battery_natively(arm_fw) && device_type.battery_controls_reach_battery()
+}
+
+/// POST /api/control/pause — pause battery discharge until Resume.
 ///
-/// Eco Paused is the standard Eco/self-consumption mode with discharge
-/// disabled and the SOC reserve set to 100%. Solar and scheduled grid charging
-/// remain available. Keep this deliberately small: it should not clear the
-/// user's charge/discharge schedules or other slots.
+/// Where HR 318 works, the dashboard Pause owns the shared native pause
+/// (mode 2 with an all-day window, the reserve untouched, #529). Elsewhere it
+/// raises the reserve to 100 with discharge off (the limiters' fallback holds
+/// the SOC instead; this one is the user's and may top up). Solar and
+/// scheduled grid charging remain available either way. Keep this
+/// deliberately small: it should not clear the user's charge/discharge
+/// schedules or other slots.
 pub async fn pause_battery(State(state): State<Arc<AppState>>) -> (StatusCode, Json<Value>) {
     if crate::server::calibration::calibration_running(&state).await {
         return (
@@ -5843,6 +6066,11 @@ pub async fn pause_battery(State(state): State<Arc<AppState>>) -> (StatusCode, J
             Json(json!({"ok": false, "error": message})),
         );
     }
+    // Pause is the user's own and must outlast any limiter's pause, so it is
+    // always queued, even while a limiter holds HR 318: answering "already
+    // paused" took no ownership and discharge resumed when the limiter let
+    // go (review, 10 Dec, #3). Where HR 318 works it owns the shared native
+    // record; the reserve = 100 pause is only for models without it.
     // Refuse to pause while clearly offline. Writes queued while Disconnected
     // would sit idle until the next reconnect (and likely time out the
     // frontend's confirmation), so surface a precise error immediately
@@ -5857,6 +6085,38 @@ pub async fn pause_battery(State(state): State<Arc<AppState>>) -> (StatusCode, J
         );
     }
     let device_type = latest_device_type(&state).await;
+    // On a model with HR 318 the dashboard Pause owns the shared native pause
+    // (issue #529, phase 3): the reserve stays where the user set it, so the
+    // battery isn't topped up to 100% while paused. The poll loop captures,
+    // writes and confirms it; it stays until Resume. The flag is saved first
+    // so a restart keeps the pause.
+    let arm_fw = latest_arm_fw(&state).await;
+    if pauses_natively(device_type, arm_fw) {
+        if let Err(error) = crate::settings::Settings::update_async(|settings| {
+            settings.manual_pause_active = true;
+        })
+        .await
+        {
+            tracing::warn!("Pause: couldn't save the native pause: {error}");
+            return error_response("Pause discharge could not be saved; please try again.");
+        }
+        *state.manual_pause.lock().await = true;
+        state.write_notify.notify_one();
+        tracing::info!("PauseBattery: holding the native pause (HR 318)");
+        return ok_response("Battery paused");
+    }
+    // While another owner (a limiter or the dispatch hold) holds a saved
+    // baseline, the live reserve may be that owner's own pause value (the
+    // fallback writes the SOC), and the saved one is the user's: keep it
+    // (code review #6). With no baseline saved there is nothing of theirs to
+    // lose, so capture as before; a native pause never moved the reserve.
+    let other_pause_owner = state.load_limiter_state.lock().await.is_actively_pausing()
+        || state
+            .temperature_limiter_state
+            .lock()
+            .await
+            .is_actively_pausing()
+        || state.dispatch_hold_state.lock().await.is_actively_pausing();
     let reserve_before_pause = state
         .latest_snapshot
         .lock()
@@ -5866,15 +6126,18 @@ pub async fn pause_battery(State(state): State<Arc<AppState>>) -> (StatusCode, J
         .filter(|reserve| (4..100).contains(reserve));
     if let Some(reserve) = reserve_before_pause {
         let mut saved = state.load_limiter_saved.lock().await;
-        *saved = Some(crate::inverter::poll::LoadLimiterSaved { reserve });
+        if !(other_pause_owner && saved.is_some()) {
+            *saved = Some(crate::inverter::poll::LoadLimiterSaved { reserve });
+            drop(saved);
 
-        // Transactional save (review #1 follow-up): single-field update.
-        if let Err(e) = crate::settings::Settings::update_async(move |s| {
-            s.load_limiter_saved_reserve = Some(reserve);
-        })
-        .await
-        {
-            tracing::warn!("Failed to persist pause reserve for manual unpause: {e}");
+            // Transactional save (review #1 follow-up): single-field update.
+            if let Err(e) = crate::settings::Settings::update_async(move |s| {
+                s.load_limiter_saved_reserve = Some(reserve);
+            })
+            .await
+            {
+                tracing::warn!("Failed to persist pause reserve for manual unpause: {e}");
+            }
         }
     }
 
@@ -5950,28 +6213,119 @@ pub async fn unpause_battery(State(state): State<Arc<AppState>>) -> (StatusCode,
         && crate::settings::Settings::load_async()
             .await
             .octopus_dispatch_hold;
+    // A capture from another inverter is never written to (issue #529).
+    let (snapshot_serial, snapshot_eco_paused) = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .map(|snapshot| {
+            (
+                Some(snapshot.inverter_serial.clone()),
+                snapshot.battery_mode == crate::inverter::model::BatteryMode::EcoPaused,
+            )
+        })
+        .unwrap_or((None, false));
+    let waits_for = native_release_waits_for(&state).await;
     // Follow the poll loop's load config → load state → temperature config →
-    // temperature state → shared saved reserve lock order.
+    // temperature state → dispatch native → shared saved reserve lock order.
     let (
         restore_reserve,
+        turn_off_dispatch_hold,
+        native_restore,
         disabled_load_limiter,
         disabled_temperature_limiter,
         disabled_dispatch_hold,
-        native_hold,
+        native_foreign,
+        native_unread,
     ) = {
         let mut load_config = state.load_limiter_config.lock().await;
         let mut load_state = state.load_limiter_state.lock().await;
         let mut temperature_config = state.temperature_limiter_config.lock().await;
         let mut temperature_state = state.temperature_limiter_state.lock().await;
         let mut dispatch_state = state.dispatch_hold_state.lock().await;
-        // An AIO's dispatch hold pauses with HR 318, not the reserve (issue
-        // #431). Read under the locks the poll loop saves it under, so a
-        // hold that starts while Resume waits for them is seen.
-        let native_hold = state.dispatch_hold_native.lock().await.is_some();
-        let mut saved = state.load_limiter_saved.lock().await;
+        // A native pause (the AIO hold, or the shared load-limiter pause) owns
+        // HR 318, not the reserve (issues #431 and #529). Read it under the
+        // locks the poll loop saves it under, so a hold starting while Resume
+        // waits for them is seen.
+        let mut native_hold = state.native_pause_hold.lock().await;
+        let saved = state.load_limiter_saved.lock().await;
+        let mut manual_pause = state.manual_pause.lock().await;
         let disabled_load_limiter = load_state.is_actively_pausing();
         let disabled_temperature_limiter = temperature_state.is_actively_pausing();
         let disabled_dispatch_hold = dispatch_state.is_actively_pausing();
+        // The opt-in goes off only when the hold would otherwise start again.
+        let turn_off_dispatch_hold = dispatch_running && (disabled_dispatch_hold || hold_opted_in);
+        // Only a reserve pause HEM raised has a reserve to put back: the
+        // saved baseline, or 4 under a reserve-100 pause. A native pause (or
+        // a native-path limiter with no record) never touched the reserve, so
+        // writing one would replace the user's own (code review #4). If both
+        // a reserve and a native pause exist, restore both.
+        let restore_reserve = saved
+            .as_ref()
+            .map(|s| s.reserve)
+            .or(snapshot_eco_paused.then_some(4))
+            .map(|reserve| reserve.clamp(4, 99));
+        // With no read yet the record is HEM's until shown otherwise.
+        let serial_known = snapshot_serial.as_deref().is_some_and(|s| !s.is_empty());
+        let native_foreign = serial_known
+            && native_hold.as_ref().is_some_and(|hold| {
+                snapshot_serial.as_deref() != Some(hold.inverter_serial.as_str())
+            });
+        // Resume ends the discharge side only: the charge cap's pause on the
+        // same record stays, and HR 318 goes back to charge-only (#529 phase
+        // 4). A restore already running is sent again.
+        let mut native_next = native_hold.clone();
+        // Unread: left as it is (it may yet prove another inverter's); the
+        // poll ends it once a read shows whose it is, the owners being gone.
+        let native_unread = !serial_known && native_hold.is_some();
+        let native_restore = native_next
+            .as_mut()
+            .filter(|_| !native_foreign && serial_known)
+            .and_then(|hold| {
+                use crate::inverter::native_pause::{
+                    release_owners, restore_writes, OWNER_DISCHARGE,
+                };
+                if hold.owners & OWNER_DISCHARGE != 0 {
+                    hold.dispatch_hold = false;
+                    Some(release_owners(hold, OWNER_DISCHARGE))
+                } else if hold.owners == 0 {
+                    Some(restore_writes(hold))
+                } else {
+                    None
+                }
+            });
+
+        // Save first, under the locks the poll saves the record under, and
+        // change nothing in memory unless it lands: a Resume that only lived
+        // in memory came back as a Pause after a restart (code review, 11
+        // Dec, #6). The multi-field reset happens under the settings lock so
+        // a concurrent writer can't resurrect any of the flags.
+        let native_record_for_save = native_next.clone();
+        if let Err(e) = crate::settings::Settings::update_async(move |settings| {
+            if disabled_load_limiter {
+                settings.load_limiter_enabled = false;
+            }
+            if disabled_temperature_limiter {
+                settings.temperature_limiter_enabled = false;
+            }
+            if turn_off_dispatch_hold {
+                settings.octopus_dispatch_hold = false;
+            }
+            settings.load_limiter_active_persisted = false;
+            settings.temperature_limiter_active_persisted = false;
+            settings.dispatch_hold_active_persisted = false;
+            settings.manual_pause_active = false;
+            settings.native_pause_hold = native_record_for_save;
+        })
+        .await
+        {
+            tracing::warn!("Resume: couldn't save the end of the pause: {e}");
+            return error_response("Resume discharge could not be saved; please try again.");
+        }
+
+        // The dashboard Pause's native owner (phase 3) ends here too.
+        *manual_pause = false;
         if disabled_load_limiter {
             load_config.enabled = false;
         }
@@ -5981,40 +6335,28 @@ pub async fn unpause_battery(State(state): State<Arc<AppState>>) -> (StatusCode,
         *load_state = crate::inverter::poll::LoadLimiterState::Idle;
         *temperature_state = crate::inverter::poll::TemperatureLimiterState::Idle;
         *dispatch_state = crate::inverter::poll::DispatchHoldState::Idle;
-        let restore_reserve = saved.take().map(|s| s.reserve).unwrap_or(4).clamp(4, 99);
+        // The saved reserve stays until the restore is taken (below): a
+        // rejected Resume can then be pressed again, and the reserve-at-SOC
+        // pause left behind is never taken for the user's own (code review,
+        // 11 Dec, 2nd round, #5).
+        *native_hold = native_next;
         (
             restore_reserve,
+            turn_off_dispatch_hold,
+            native_restore,
             disabled_load_limiter,
             disabled_temperature_limiter,
             disabled_dispatch_hold,
-            native_hold,
+            native_foreign,
+            native_unread,
         )
     };
-    // The opt-in goes off only when the hold would otherwise start again.
-    let turn_off_dispatch_hold = dispatch_running && (disabled_dispatch_hold || hold_opted_in);
 
-    // Transactional save (review #1 follow-up): the multi-field reset
-    // happens under the settings lock so a concurrent writer can't
-    // resurrect any of the flags between our read and our save.
-    if let Err(e) = crate::settings::Settings::update_async(move |settings| {
-        if disabled_load_limiter {
-            settings.load_limiter_enabled = false;
-        }
-        if disabled_temperature_limiter {
-            settings.temperature_limiter_enabled = false;
-        }
-        if turn_off_dispatch_hold {
-            settings.octopus_dispatch_hold = false;
-        }
-        settings.load_limiter_active_persisted = false;
-        settings.temperature_limiter_active_persisted = false;
-        settings.dispatch_hold_active_persisted = false;
-        settings.load_limiter_saved_reserve = None;
-    })
-    .await
-    {
-        tracing::warn!("Failed to persist load limiter reset during manual unpause: {e}");
-    }
+    // The record is released and saved above; the poll writes its restore
+    // once HR 318 is free (code review, 11 Dec, 3rd round, #1).
+    let native_waits = waits_for.filter(|_| native_restore.is_some() || native_unread);
+    let native_restore = native_restore.filter(|_| native_waits.is_none());
+
     if turn_off_dispatch_hold {
         // Forget the list so nothing holds on it and a later switch-on starts
         // from a fresh read. Only now, with the setting saved: the woken loop
@@ -6023,39 +6365,81 @@ pub async fn unpause_battery(State(state): State<Arc<AppState>>) -> (StatusCode,
         state.octopus_dispatches_wake.notify_one();
     }
 
-    // Only the AIO's native hold was pausing: HEM never raised the reserve,
-    // so writing one back would replace the user's own, whatever the hold's
-    // state (sixth code review #6). The next poll puts HR 318-320 back (and
-    // gives up after 15 minutes if the inverter won't take it).
-    if native_hold && !disabled_load_limiter && !disabled_temperature_limiter {
-        tracing::info!(
-            turn_off_dispatch_hold,
-            "UnpauseBattery: releasing the AIO dispatch hold"
-        );
-        return ok_response(if turn_off_dispatch_hold {
-            "Dispatch hold turned off; the battery can discharge again within one poll"
-        } else {
-            "Dispatch hold released; the battery can discharge again within one poll"
-        });
+    // Only a native pause was holding: HEM never raised the reserve, so writing
+    // one back would replace the user's own, whatever the hold's state (sixth
+    // code review #6). Queue the exact HR 318-320 restore now; the record stays
+    // until a fresh read confirms it, and the poll loop retries/gives up.
+    if let Some(ref native_writes) = native_restore {
+        if restore_reserve.is_none() {
+            tracing::info!(
+                turn_off_dispatch_hold,
+                "UnpauseBattery: releasing the native pause"
+            );
+            let (rx, budget) = queue_owned_writes_with_completion(
+                &state,
+                native_writes.clone(),
+                DischargeControlOwner::ExplicitPause,
+            )
+            .await;
+            if let Err(msg) = await_write_outcome_with_timeout(rx, budget).await {
+                tracing::warn!("Native pause restore rejected: {msg}");
+                return error_response(&format!(
+                    "Resume discharge could not restore the native pause ({msg}); it will be retried."
+                ));
+            }
+            return ok_response(if turn_off_dispatch_hold {
+                "Dispatch hold turned off; the battery can discharge again"
+            } else {
+                "Battery unpaused"
+            });
+        }
     }
 
     let mut writes = Vec::new();
-    for cmd in [
-        ControlCommand::SetBatteryPowerMode { mode: 1 },
-        ControlCommand::SetEnableDischarge { enabled: false },
-    ] {
-        match cmd.encode() {
+    if let Some(restore_reserve) = restore_reserve {
+        for cmd in [
+            ControlCommand::SetBatteryPowerMode { mode: 1 },
+            ControlCommand::SetEnableDischarge { enabled: false },
+        ] {
+            match cmd.encode() {
+                Ok(mut w) => writes.append(&mut w),
+                Err(e) => return error_response(&format!("Validation error: {}", e)),
+            }
+        }
+        match reserve_writes_for_device(device_type, restore_reserve) {
             Ok(mut w) => writes.append(&mut w),
             Err(e) => return error_response(&format!("Validation error: {}", e)),
         }
     }
-    match reserve_writes_for_device(device_type, restore_reserve) {
-        Ok(mut w) => writes.append(&mut w),
-        Err(e) => return error_response(&format!("Validation error: {}", e)),
+    if let Some(native_writes) = native_restore {
+        writes.extend(native_writes);
+    }
+    if writes.is_empty() && native_foreign {
+        return ok_response(
+            "Battery unpaused; the saved pause belongs to a different inverter and was left alone",
+        );
+    }
+    if let (true, Some(waits_for)) = (writes.is_empty(), native_waits) {
+        return ok_response(&format!("Battery unpaused; discharge resumes {waits_for}"));
+    }
+    if writes.is_empty() {
+        tracing::info!(
+            disabled_load_limiter,
+            disabled_temperature_limiter,
+            disabled_dispatch_hold,
+            "UnpauseBattery: no HEM pause on the registers to put back"
+        );
+        return ok_response(if turn_off_dispatch_hold {
+            "Dispatch hold turned off; the battery can discharge again"
+        } else if disabled_load_limiter || disabled_temperature_limiter {
+            "Active limiter(s) disabled; no battery pause to put back"
+        } else {
+            "Battery unpaused"
+        });
     }
 
     tracing::info!(
-        restore_reserve,
+        ?restore_reserve,
         disabled_load_limiter,
         disabled_temperature_limiter,
         disabled_dispatch_hold,
@@ -6066,16 +6450,27 @@ pub async fn unpause_battery(State(state): State<Arc<AppState>>) -> (StatusCode,
         queue_owned_writes_with_completion(&state, writes, DischargeControlOwner::ExplicitPause)
             .await;
     match await_write_outcome_with_timeout(rx, budget).await {
-        Ok(()) => {}
+        Ok(()) => {
+            if restore_reserve.is_some() {
+                *state.load_limiter_saved.lock().await = None;
+                if let Err(error) = crate::settings::Settings::update_async(|settings| {
+                    settings.load_limiter_saved_reserve = None;
+                })
+                .await
+                {
+                    tracing::warn!("Resume: couldn't clear the restored reserve: {error}");
+                }
+            }
+        }
         Err(msg) => {
             tracing::warn!("Resume discharge rejected: {msg}");
             let detail = if disabled_load_limiter
                 || disabled_temperature_limiter
                 || disabled_dispatch_hold
             {
-                format!(" The active limiter(s) or dispatch hold were turned off, but the inverter rejected the reserve restore ({msg}); please try again.")
+                format!(" The active limiter(s) or dispatch hold were turned off, but the inverter rejected the restore ({msg}); please try again.")
             } else {
-                format!(" The inverter rejected the reserve restore ({msg}); please try again.")
+                format!(" The inverter rejected the restore ({msg}); please try again.")
             };
             return error_response(&format!(
                 "Resume discharge could not be fully applied.{detail}"
@@ -6094,13 +6489,13 @@ pub async fn unpause_battery(State(state): State<Arc<AppState>>) -> (StatusCode,
         };
         turned_off.push(if turned_off.is_empty() { first } else { later });
     }
+    let detail = restore_reserve
+        .map(|reserve| format!("reserve restored to {reserve}%"))
+        .unwrap_or_else(|| "native pause restored".to_string());
     let message = if turned_off.is_empty() {
-        format!("Battery unpaused (reserve restored to {restore_reserve}%)")
+        format!("Battery unpaused ({detail})")
     } else {
-        format!(
-            "{} and battery unpaused (reserve restored to {restore_reserve}%)",
-            turned_off.join(", ")
-        )
+        format!("{} and battery unpaused ({detail})", turned_off.join(", "))
     };
     ok_response(&message)
 }
@@ -8855,6 +9250,244 @@ pub async fn get_load_limiter(State(state): State<Arc<AppState>>) -> (StatusCode
     )
 }
 
+/// Why a request mustn't write the native pause's HR 318 restore itself right
+/// now, as the end of a "… resumes once …" message. Another controller owns
+/// HR 318 (the poll leaves the record alone under the external pause, and the
+/// arbiter holds its writes behind calibration and Force Discharge), or no
+/// read yet says which inverter the record belongs to. The request still
+/// releases and saves the record; the poll restores once this clears (code
+/// review, 11 Dec, 3rd round, #1 and #7).
+async fn native_release_waits_for(state: &Arc<AppState>) -> Option<&'static str> {
+    if state.pause_mode_revert.lock().await.is_some() {
+        return Some("once the external pause ends");
+    }
+    if state.calibration_run.lock().await.is_some() {
+        return Some("once calibration finishes");
+    }
+    if state.force_discharge_revert.lock().await.is_some() {
+        return Some("once Force Discharge finishes");
+    }
+    let serial_known = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|snapshot| !snapshot.inverter_serial.is_empty());
+    (!serial_known).then_some("once the inverter has been read")
+}
+
+/// Release the load limiter's pause now (R4, issue #529).
+///
+/// Turning the limiter off must not wait for the poll's recovery countdown,
+/// the load to drop or the activation window to end. This clears the
+/// limiter's native owner (or queues the reserve restore on an unsupported
+/// model) and waits briefly for the write outcome. If another owner still
+/// holds the pause, nothing is written and the message says which one.
+async fn release_load_limiter_now(
+    state: &Arc<AppState>,
+    device_type: DeviceType,
+) -> Result<String, String> {
+    use crate::inverter::native_pause::{NativePauseHold, OWNER_DISCHARGE};
+    use crate::inverter::state_machines::discharge_pause_writes;
+
+    let was_active = {
+        let mut load_state = state.load_limiter_state.lock().await;
+        let active = load_state.is_actively_pausing();
+        *load_state = crate::inverter::poll::LoadLimiterState::Idle;
+        active
+    };
+    if !was_active {
+        return Ok("Load limiter disabled".to_string());
+    }
+
+    let (snapshot_serial, snapshot_eco_paused) = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .map(|snapshot| {
+            (
+                Some(snapshot.inverter_serial.clone()),
+                snapshot.battery_mode == crate::inverter::model::BatteryMode::EcoPaused,
+            )
+        })
+        .unwrap_or((None, false));
+    let temperature_active = state
+        .temperature_limiter_state
+        .lock()
+        .await
+        .is_actively_pausing();
+    let dispatch_active = state.dispatch_hold_state.lock().await.is_actively_pausing();
+    let manual_pause = *state.manual_pause.lock().await;
+    let waits_for = native_release_waits_for(state).await;
+
+    let mut blocked_by: Option<&'static str> = None;
+    let mut native_writes = Vec::new();
+    let mut native_hold_changed = false;
+    let mut native_hold_record: Option<NativePauseHold> = None;
+    let mut native_hold_before: Option<NativePauseHold> = None;
+    let mut foreign_capture = false;
+    let mut unread_capture = false;
+    {
+        let mut hold = state.native_pause_hold.lock().await;
+        if let Some(capture) = hold.as_mut() {
+            if capture.owners & OWNER_DISCHARGE != 0 {
+                let serial_known = snapshot_serial.as_deref().is_some_and(|s| !s.is_empty());
+                if !serial_known {
+                    // Left as it is until a read shows whose it is; the poll
+                    // ends it then, the limiter being off (code review, 11
+                    // Dec, 3rd round, #7).
+                    unread_capture = true;
+                } else if snapshot_serial.as_deref() != Some(capture.inverter_serial.as_str()) {
+                    foreign_capture = true;
+                } else if dispatch_active && capture.dispatch_hold {
+                    blocked_by = Some("the Intelligent Octopus Go dispatch hold");
+                } else if temperature_active {
+                    // It shares the discharge bit since phase 3; clearing it
+                    // would restore a pause the limiter still needs.
+                    blocked_by = Some("the temperature limiter");
+                } else if manual_pause {
+                    blocked_by = Some("your Pause");
+                } else {
+                    // Only the discharge side: a charge cap pause on the
+                    // same record stays (phase 4). Put back as it was if the
+                    // release can't be saved.
+                    native_hold_before = Some(capture.clone());
+                    native_writes =
+                        crate::inverter::native_pause::release_owners(capture, OWNER_DISCHARGE);
+                    if waits_for.is_some() {
+                        native_writes.clear();
+                    }
+                    native_hold_changed = true;
+                    native_hold_record = Some(capture.clone());
+                }
+            }
+        }
+    }
+
+    // A native hold owns the pause; don't write the reserve over it. Otherwise
+    // the shared reserve pause is the fallback, and only the last owner writes
+    // the restore.
+    let mut reserve_writes = Vec::new();
+    let mut reserve_baseline = None;
+    if foreign_capture || unread_capture {
+        // Never write a capture from another inverter; the poll drops it
+        // after three readings.
+    } else if native_hold_record.is_none() && blocked_by.is_none() {
+        let saved = state.load_limiter_saved.lock().await.clone();
+        if temperature_active || dispatch_active {
+            blocked_by = Some(if temperature_active {
+                "the temperature limiter"
+            } else {
+                "the Intelligent Octopus Go dispatch hold"
+            });
+        } else {
+            // Only a reserve pause HEM raised has a reserve to put back: the
+            // saved baseline, or 4 under an old-style reserve-100 pause. A
+            // native-path pause with no record (another controller's all-day
+            // pause, a dropped record) never touched the reserve, and writing
+            // 4 there would replace the user's own (code review #4).
+            reserve_baseline = saved
+                .map(|value| value.reserve)
+                .or(snapshot_eco_paused.then_some(4));
+            if let Some(reserve) = reserve_baseline {
+                reserve_writes = discharge_pause_writes(device_type, reserve);
+            }
+        }
+    } else if temperature_active {
+        blocked_by = Some("the temperature limiter");
+    } else if dispatch_active {
+        blocked_by = Some("the Intelligent Octopus Go dispatch hold");
+    }
+
+    let writes = if !native_writes.is_empty() {
+        Some(native_writes)
+    } else if !reserve_writes.is_empty() {
+        Some(reserve_writes)
+    } else {
+        None
+    };
+
+    // Persist the release before its writes, so a restart mid-restore finishes
+    // it rather than re-pausing. The record stays until a fresh read confirms
+    // the restore.
+    let persist_hold = native_hold_changed.then_some(native_hold_record.clone());
+    if let Err(error) = crate::settings::Settings::update_async(move |settings| {
+        settings.load_limiter_active_persisted = false;
+        if let Some(hold) = persist_hold {
+            settings.native_pause_hold = hold;
+        }
+    })
+    .await
+    {
+        // Send nothing the saved record doesn't know about (code review, 11
+        // Dec, 3rd round, #2): put the record back and leave the release to
+        // the poll, which sees the limiter off and saves before it writes.
+        tracing::warn!("Load limiter: couldn't persist the immediate release: {error}");
+        if let Some(before) = native_hold_before {
+            *state.native_pause_hold.lock().await = Some(before);
+        } else if reserve_baseline.is_some() {
+            *state.load_limiter_state.lock().await =
+                crate::inverter::poll::LoadLimiterState::PausedFromRestart;
+        }
+        return Err(format!(
+            "the release couldn't be saved ({error}); it will be retried"
+        ));
+    }
+
+    let mut write_failed = false;
+    if let Some(writes) = writes {
+        let (rx, budget) =
+            queue_owned_writes_with_completion(state, writes, DischargeControlOwner::ExplicitPause)
+                .await;
+        if let Err(error) = await_write_outcome_with_timeout(rx, budget).await {
+            write_failed = true;
+            tracing::warn!("Load limiter: immediate release write failed: {error}");
+            if native_hold_record.is_none() {
+                // The reserve fallback has no record of its own to retry from;
+                // keep the baseline and let the next poll release again.
+                *state.load_limiter_state.lock().await =
+                    crate::inverter::poll::LoadLimiterState::PausedFromRestart;
+            }
+        } else if reserve_baseline.is_some() {
+            *state.load_limiter_saved.lock().await = None;
+            if let Err(error) = crate::settings::Settings::update_async(|settings| {
+                settings.load_limiter_saved_reserve = None;
+            })
+            .await
+            {
+                tracing::warn!("Load limiter: couldn't clear the restored reserve: {error}");
+            }
+        }
+    }
+
+    let message = match blocked_by {
+        _ if foreign_capture => {
+            "Load limiter disabled; the saved battery pause belongs to a different \
+             inverter and was left alone"
+        }
+        Some(owner) => {
+            return Ok(format!(
+                "Load limiter disabled; discharge stays paused because {owner} is active"
+            ));
+        }
+        None if write_failed => {
+            "Load limiter disabled; the pause release could not be confirmed and will be retried"
+        }
+        None if unread_capture || (native_hold_changed && waits_for.is_some()) => {
+            return Ok(format!(
+                "Load limiter disabled; discharge resumes {}",
+                waits_for.unwrap_or_default()
+            ));
+        }
+        None if reserve_baseline.is_some() || native_hold_changed => {
+            "Load limiter disabled; discharge resumed"
+        }
+        None => "Load limiter disabled",
+    };
+    Ok(message.to_string())
+}
+
 /// POST /api/load-limiter — update load discharge limiter config.
 ///
 /// Body fields are optional — only provided fields are updated.
@@ -8865,6 +9498,7 @@ pub async fn set_load_limiter(
     Json(body): Json<serde_json::Value>,
 ) -> (StatusCode, Json<Value>) {
     let mut config_guard = state.load_limiter_config.lock().await;
+    let was_enabled = config_guard.enabled;
     let mut candidate = config_guard.clone();
 
     if let Some(v) = body.get("enabled").and_then(|v| v.as_bool()) {
@@ -8913,7 +9547,22 @@ pub async fn set_load_limiter(
         tracing::warn!("Failed to persist load limiter config: {e}");
         return server_error(&format!("Failed to save: {e}"));
     }
+    let now_enabled = candidate.enabled;
     *config_guard = candidate;
+    drop(config_guard);
+
+    // R4 (issue #529): turning the limiter off is the safety release. Do it in
+    // this request rather than waiting for the poll's recovery countdown,
+    // load drop or activation window.
+    if was_enabled && !now_enabled {
+        let device_type = latest_device_type(&state).await;
+        return match release_load_limiter_now(&state, device_type).await {
+            Ok(message) => ok_response(&message),
+            Err(error) => server_error(&format!(
+                "Failed to release the load limiter pause: {error}"
+            )),
+        };
+    }
 
     ok_response("Load limiter config updated")
 }
@@ -9395,11 +10044,12 @@ pub(crate) async fn get_battery_runtime_at(
         now.with_timezone(&chrono::Utc),
     )
     .await;
-    // The inverter's own discharge pause (HR 318), on its own clock.
+    // Any discharge pause, on the inverter's own clock: HEM's shared native
+    // pause (which leaves `battery_mode` as Eco), the reserve fallback, or the
+    // user's/remote HR 318 window (issue #529).
     let minute = crate::inverter::state_machines::inverter_minute_of_day(&snapshot)
         .unwrap_or_else(|| (now.hour() * 60 + now.minute()) as u16);
-    let discharge_paused =
-        crate::inverter::state_machines::hr318_blocks_discharge(&snapshot, minute);
+    let discharge_paused = snapshot.discharge_paused_at(minute);
     let key = battery_runtime_key(
         &snapshot,
         &timed_export,
@@ -11576,6 +12226,33 @@ pub(crate) mod tests {
             if handle.is_finished() {
                 // Handler returned without queuing (validation-error path or
                 // connection-refused guard).
+                break;
+            }
+            let mut pw = state.pending_writes.lock().await;
+            if let Some(batch) = pw.iter_mut().find(|batch| batch.completion.is_some()) {
+                if let Some(tx) = batch.completion.take() {
+                    let _ = tx.send(outcome.clone());
+                    drop(pw);
+                    break;
+                }
+            }
+            drop(pw);
+            tokio::task::yield_now().await;
+        }
+        handle.await.unwrap()
+    }
+
+    /// Drive `set_load_limiter`'s immediate release (R4, #529): the handler
+    /// waits for the restore batch's write outcome, so answer it the way the
+    /// poll loop would.
+    async fn drive_set_load_limiter_completion_with(
+        state: &Arc<AppState>,
+        body: serde_json::Value,
+        outcome: WriteOutcome,
+    ) -> (StatusCode, Json<Value>) {
+        let handle = tokio::spawn(set_load_limiter(State(state.clone()), Json(body)));
+        loop {
+            if handle.is_finished() {
                 break;
             }
             let mut pw = state.pending_writes.lock().await;
@@ -16658,7 +17335,7 @@ pub(crate) mod tests {
                 HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE, HR_DISCHARGE_SLOT_1_START,
                 HR_DISCHARGE_SLOT_2_START, HR_ENABLE_CHARGE, HR_ENABLE_DISCHARGE,
             };
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             let _ = drive_pause_battery_completion(&state).await;
             let writes = drain_pending_writes(&state).await;
             assert_all_whitelisted(&writes);
@@ -16693,7 +17370,7 @@ pub(crate) mod tests {
             use crate::inverter::poll::LoadLimiterSaved;
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
 
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             {
                 let mut snap = state.latest_snapshot.lock().await;
                 snap.as_mut().expect("snapshot seeded").battery_reserve = 27;
@@ -16880,14 +17557,16 @@ pub(crate) mod tests {
         .await;
     }
 
-    fn aio_capture() -> crate::inverter::poll::DispatchHoldNative {
-        crate::inverter::poll::DispatchHoldNative {
-            inverter_serial: "HEM-TEST-001".into(),
-            device_type_code: String::new(),
-            prior_mode: 2,
-            prior_slot_start: 1600,
-            prior_slot_end: 1900,
-        }
+    fn aio_capture() -> crate::inverter::poll::NativePauseHold {
+        crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+            &crate::inverter::native_pause::DispatchHoldNative {
+                inverter_serial: "HEM-TEST-001".into(),
+                device_type_code: String::new(),
+                prior_mode: 2,
+                prior_slot_start: 1600,
+                prior_slot_end: 1900,
+            },
+        )
     }
 
     #[tokio::test]
@@ -16899,7 +17578,7 @@ pub(crate) mod tests {
             use crate::inverter::poll::DispatchHoldState;
             let state = make_state_with_device(DeviceType::AllInOne6kW).await;
             *state.dispatch_hold_state.lock().await = DispatchHoldState::Idle;
-            *state.dispatch_hold_native.lock().await = Some(aio_capture());
+            *state.native_pause_hold.lock().await = Some(aio_capture());
 
             assert_eq!(
                 dispatch_hold_baseline_refusal(&state).await,
@@ -16949,7 +17628,7 @@ pub(crate) mod tests {
                 inverter_time: "2026-08-30 22:00:00".into(),
                 ..Default::default()
             };
-            let plan = crate::inverter::calibration::build_plan(&snapshot).expect("plan");
+            let plan = crate::inverter::calibration::build_plan(&snapshot, None).expect("plan");
             *state.calibration_run.lock().await = Some(crate::inverter::calibration::new_run(
                 &snapshot, plan, 120, 0,
             ));
@@ -16963,6 +17642,334 @@ pub(crate) mod tests {
                 );
             }
             assert!(state.pending_writes.lock().await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_mode_selectors_eco_paused_holds_the_native_pause_where_hr318_works() {
+        // #529 phase 5: a model with HR 318 never raises the reserve to pause.
+        // Code review (11 Dec, 3rd) #4: it still leaves the inverter in plain
+        // Eco, as every Eco-family selection does, so Resume returns to Eco.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::model::ScheduleSlot;
+            use crate::modbus::registers::{
+                HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE, HR_DISCHARGE_SLOT_1_START,
+                HR_ENABLE_DISCHARGE,
+            };
+            for device in [DeviceType::Gen3Hybrid, DeviceType::AllInOne6kW] {
+                let state = make_state_with_device(device).await;
+                {
+                    let mut config = state.timed_export_config.lock().await;
+                    config.schedule_enabled = true;
+                    config.slots = vec![ScheduleSlot {
+                        enabled: true,
+                        start_hour: 16,
+                        start_minute: 0,
+                        end_hour: 19,
+                        end_minute: 0,
+                        target_soc: 4,
+                    }];
+                }
+                let (code, Json(body)) =
+                    set_mode(State(state.clone()), Json(json!({"mode": "eco_paused"}))).await;
+                assert_eq!(code, StatusCode::OK, "{device:?} {body}");
+                assert!(*state.manual_pause.lock().await, "{device:?}");
+                assert!(crate::settings::Settings::load().manual_pause_active);
+                assert!(
+                    !state.timed_export_config.lock().await.schedule_enabled,
+                    "{device:?}: Eco Paused stops the managed Timed Export"
+                );
+                let writes = drain_pending_writes(&state).await;
+                assert!(
+                    writes.iter().all(|w| w.address != HR_BATTERY_SOC_RESERVE),
+                    "{device:?}: {writes:?}"
+                );
+                for (address, value) in [
+                    (HR_BATTERY_POWER_MODE, 1),
+                    (HR_ENABLE_DISCHARGE, 0),
+                    (HR_DISCHARGE_SLOT_1_START, 0),
+                ] {
+                    assert!(
+                        writes
+                            .iter()
+                            .any(|w| w.address == address && w.value == value),
+                        "{device:?}: HR {address} = {value} missing from {writes:?}"
+                    );
+                }
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_eco_the_inverter_rejects_keeps_the_pause() {
+        // Code review (11 Dec, 3rd) #3: Eco ended the Pause before its writes
+        // were confirmed, so a rejected change still let the battery discharge.
+        for mode in ["eco", "timed_demand"] {
+            with_isolated_config_dir_async(|| async {
+                let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+                let (code, Json(reply)) =
+                    set_mode(State(state.clone()), Json(json!({"mode": "eco_paused"}))).await;
+                assert_eq!(code, StatusCode::OK, "{reply}");
+                drain_pending_writes(&state).await;
+
+                let handle =
+                    tokio::spawn(set_mode(State(state.clone()), Json(json!({"mode": mode}))));
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !handle.is_finished() && tokio::time::Instant::now() < deadline {
+                    for batch in state.pending_writes.lock().await.iter_mut() {
+                        if let Some(tx) = batch.completion.take() {
+                            let _ = tx.send(WriteOutcome::Failed {
+                                address: 27,
+                                value: 1,
+                                error: "dongle busy".into(),
+                            });
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                assert!(
+                    handle.is_finished(),
+                    "{mode}: set_mode must wait for the writes"
+                );
+                let (_, Json(reply)) = handle.await.expect("set_mode");
+                assert_eq!(reply["ok"], false, "{mode}: {reply}");
+                assert!(*state.manual_pause.lock().await, "{mode}");
+                assert!(
+                    crate::settings::Settings::load().manual_pause_active,
+                    "{mode}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mode_selectors_eco_paused_keeps_the_reserve_pause_without_hr318() {
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
+            let handle = tokio::spawn(set_mode(
+                State(state.clone()),
+                Json(json!({"mode": "eco_paused"})),
+            ));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state.pending_writes.lock().await.is_empty()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::task::yield_now().await;
+            }
+            handle.abort();
+            assert!(!*state.manual_pause.lock().await);
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 100),
+                "{writes:?}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_mode_selectors_eco_ends_its_own_native_eco_paused() {
+        // Review, 10 Dec, #2: eco_paused → eco from an automation left the
+        // native pause held until Resume. Any other mode ends it, as eco
+        // ended the reserve pause before.
+        for mode in ["eco", "timed_demand", "timed_export"] {
+            with_isolated_config_dir_async(|| async {
+                let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+                let (code, Json(body)) =
+                    set_mode(State(state.clone()), Json(json!({"mode": "eco_paused"}))).await;
+                assert_eq!(code, StatusCode::OK, "{body}");
+                assert!(*state.manual_pause.lock().await);
+                drain_pending_writes(&state).await;
+                // Timed Export is accepted only with a slot to export in.
+                if mode == "timed_export" {
+                    let (sh, sm, eh, em) = window_containing_now();
+                    state.timed_export_config.lock().await.slots.push(
+                        crate::inverter::model::ScheduleSlot {
+                            enabled: true,
+                            start_hour: sh,
+                            start_minute: sm,
+                            end_hour: eh,
+                            end_minute: em,
+                            target_soc: 4,
+                        },
+                    );
+                }
+
+                // Answer every write the mode change waits on, so an accepted
+                // change returns (Timed Export ends the pause only then).
+                let handle =
+                    tokio::spawn(set_mode(State(state.clone()), Json(json!({"mode": mode}))));
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !handle.is_finished() && tokio::time::Instant::now() < deadline {
+                    for batch in state.pending_writes.lock().await.iter_mut() {
+                        if let Some(tx) = batch.completion.take() {
+                            let _ = tx.send(WriteOutcome::Ok);
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+                let (code, Json(reply)) = handle.await.expect("set_mode");
+                assert_eq!(code, StatusCode::OK, "{mode}: {reply}");
+                assert!(!*state.manual_pause.lock().await, "{mode}");
+                assert!(
+                    !crate::settings::Settings::load().manual_pause_active,
+                    "{mode}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejected_mode_change_keeps_the_pause() {
+        // Code review (11 Dec, 2nd) #4: the Pause was ended before the
+        // request was validated, so a 400 still let the battery discharge.
+        for body in [
+            json!({"mode": "timed_demand", "discharge_slots": "nonsense"}),
+            json!({"mode": "eco", "soc_reserve": 400}),
+            // No Timed Export slot is configured, so enabling it is refused.
+            json!({"mode": "timed_export"}),
+        ] {
+            with_isolated_config_dir_async(|| async {
+                let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+                let (code, Json(reply)) =
+                    set_mode(State(state.clone()), Json(json!({"mode": "eco_paused"}))).await;
+                assert_eq!(code, StatusCode::OK, "{reply}");
+                drain_pending_writes(&state).await;
+
+                let (_, Json(reply)) = set_mode(State(state.clone()), Json(body.clone())).await;
+                assert_eq!(reply["ok"], false, "{body}: {reply}");
+                assert!(*state.manual_pause.lock().await, "{body}");
+                assert!(
+                    crate::settings::Settings::load().manual_pause_active,
+                    "{body}"
+                );
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    async fn export_paused_keeps_the_native_pause_held() {
+        // Review, 10 Dec (second): Export Paused is a pause, so it doesn't
+        // end the dashboard's native pause; only Resume or a non-pause mode does.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let (code, Json(body)) =
+                set_mode(State(state.clone()), Json(json!({"mode": "eco_paused"}))).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            drain_pending_writes(&state).await;
+
+            let handle = tokio::spawn(set_mode(
+                State(state.clone()),
+                Json(json!({"mode": "export_paused"})),
+            ));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state.pending_writes.lock().await.is_empty()
+                && !handle.is_finished()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::task::yield_now().await;
+            }
+            handle.abort();
+            assert!(
+                !state.pending_writes.lock().await.is_empty(),
+                "Export Paused must still be applied"
+            );
+            assert!(*state.manual_pause.lock().await);
+            assert!(crate::settings::Settings::load().manual_pause_active);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn force_discharge_owes_back_what_hems_pause_replaced() {
+        // Code review (11 Dec) #3: Force captured HEM's own all-day pause and,
+        // after the limiter had let go, wrote it back with no owner.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::native_pause::{NativePauseHold, OWNER_DISCHARGE};
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            {
+                let mut snap = state.latest_snapshot.lock().await;
+                let snap = snap.as_mut().expect("snapshot");
+                snap.battery_pause_mode_raw = Some(2);
+                snap.battery_pause_slot_start_raw = Some(0);
+                snap.battery_pause_slot_end_raw = Some(2359);
+            }
+            *state.native_pause_hold.lock().await = Some(NativePauseHold {
+                inverter_serial: "HEM-TEST-001".into(),
+                device_type_code: String::new(),
+                firmware_version: String::new(),
+                prior_mode: 0,
+                prior_start: 1600,
+                prior_end: 1900,
+                owners: OWNER_DISCHARGE,
+                applied_mode: 2,
+                applied_start: 0,
+                applied_end: 2359,
+                mode_only: false,
+                unreadable: false,
+                dispatch_hold: false,
+                discharge_held: true,
+            });
+            let revert = capture_force_discharge_revert(&state, DeviceType::AllInOne6kW)
+                .await
+                .expect("baseline");
+            assert_eq!(
+                (
+                    revert.battery_pause_mode_raw,
+                    revert.battery_pause_slot_start_raw,
+                    revert.battery_pause_slot_end_raw
+                ),
+                (Some(0), Some(1600), Some(1900))
+            );
+
+            // With no record the same registers are someone else's, kept.
+            *state.native_pause_hold.lock().await = None;
+            let revert = capture_force_discharge_revert(&state, DeviceType::AllInOne6kW)
+                .await
+                .expect("baseline");
+            assert_eq!(
+                (
+                    revert.battery_pause_mode_raw,
+                    revert.battery_pause_slot_start_raw,
+                    revert.battery_pause_slot_end_raw
+                ),
+                (Some(2), Some(0), Some(2359))
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pause_on_the_ac_three_phase_stays_on_the_reserve() {
+        // Review finding 5: its HR 318 is for Timed Discharge only. GivTCP
+        // gives the model no pause, so the dashboard Pause raises the reserve.
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::HR_3PH_BATTERY_SOC_RESERVE;
+            let state = make_state_with_device(DeviceType::ACThreePhase).await;
+            let handle = tokio::spawn(pause_battery(State(state.clone())));
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            while state.pending_writes.lock().await.is_empty()
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::task::yield_now().await;
+            }
+            handle.abort();
+            assert!(!*state.manual_pause.lock().await);
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes
+                    .iter()
+                    .any(|w| w.address == HR_3PH_BATTERY_SOC_RESERVE && w.value == 100),
+                "{writes:?}"
+            );
         })
         .await;
     }
@@ -16986,16 +17993,28 @@ pub(crate) mod tests {
                     *state.latest_snapshot.lock().await = None;
                 }
                 *state.dispatch_hold_state.lock().await = hold.clone();
-                *state.dispatch_hold_native.lock().await = Some(aio_capture());
+                *state.native_pause_hold.lock().await = Some(aio_capture());
                 let (code, Json(body)) = unpause_battery(State(state.clone())).await;
                 assert_eq!(code, StatusCode::OK, "{hold:?} {connected} {body}");
+                let writes: Vec<_> = state
+                    .pending_writes
+                    .lock()
+                    .await
+                    .iter()
+                    .flat_map(|batch| batch.writes.clone())
+                    .collect();
                 assert!(
-                    state.pending_writes.lock().await.is_empty(),
-                    "{hold:?} {connected}: nothing written"
+                    writes
+                        .iter()
+                        .all(|write| write.address
+                            != crate::modbus::registers::HR_BATTERY_SOC_RESERVE),
+                    "{hold:?} {connected}: never the user's reserve: {writes:?}"
                 );
+                let capture = state.native_pause_hold.lock().await.clone();
                 assert_eq!(
-                    *state.dispatch_hold_native.lock().await,
-                    Some(aio_capture())
+                    capture.as_ref().map(|capture| capture.owners),
+                    Some(2),
+                    "{hold:?} {connected}: the capture is kept and not written without a matching serial"
                 );
             })
             .await;
@@ -17008,15 +18027,26 @@ pub(crate) mod tests {
             use crate::inverter::poll::DispatchHoldState;
             let state = make_state_with_device(DeviceType::AllInOne6kW).await;
             *state.dispatch_hold_state.lock().await = DispatchHoldState::Holding;
-            *state.dispatch_hold_native.lock().await = Some(aio_capture());
+            *state.native_pause_hold.lock().await = Some(aio_capture());
             let (code, Json(body)) = unpause_battery(State(state.clone())).await;
             assert_eq!(code, StatusCode::OK, "{body}");
-            // The next poll restores it the normal, confirmed way.
-            assert_eq!(
-                *state.dispatch_hold_native.lock().await,
-                Some(aio_capture())
+            // R4: Resume releases the owner and queues the exact HR 318-320
+            // restore now; the capture stays until a fresh read confirms it.
+            let capture = state.native_pause_hold.lock().await.clone();
+            assert_eq!(capture.as_ref().map(|capture| capture.owners), Some(0));
+            let writes: Vec<_> = state
+                .pending_writes
+                .lock()
+                .await
+                .iter()
+                .flat_map(|batch| batch.writes.clone())
+                .collect();
+            assert!(
+                writes.iter().any(|write| write.address
+                    == crate::modbus::registers::HR_BATTERY_PAUSE_MODE
+                    && write.value == 2),
+                "{writes:?}"
             );
-            assert!(state.pending_writes.lock().await.is_empty());
         })
         .await;
     }
@@ -17084,18 +18114,12 @@ pub(crate) mod tests {
         // reserve, so writing the 4% fallback would replace the user's own.
         // Turning the hold off is enough: the next poll puts HR 318 back.
         with_isolated_config_dir_async(|| async {
-            use crate::inverter::poll::{DispatchHoldNative, DispatchHoldState};
+            use crate::inverter::poll::DispatchHoldState;
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
 
             let state = make_state_with_device(DeviceType::AllInOne6kW).await;
             *state.dispatch_hold_state.lock().await = DispatchHoldState::Holding;
-            *state.dispatch_hold_native.lock().await = Some(DispatchHoldNative {
-                inverter_serial: "HEM-TEST-001".into(),
-                device_type_code: String::new(),
-                prior_mode: 0,
-                prior_slot_start: 0,
-                prior_slot_end: 0,
-            });
+            *state.native_pause_hold.lock().await = Some(aio_capture());
             {
                 let mut dispatches = state.octopus_dispatches.lock().await;
                 dispatches.checked_at = Some(chrono::Utc::now());
@@ -17119,9 +18143,214 @@ pub(crate) mod tests {
                 "{writes:?}"
             );
             assert!(
-                state.dispatch_hold_native.lock().await.is_some(),
+                state.native_pause_hold.lock().await.is_some(),
                 "kept, so the poll loop restores HR 318"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_keeps_the_charge_caps_pause_on_the_same_record() {
+        // #529 phase 4: the dashboard Pause (discharge) and the charge cap
+        // share HR 318 as mode 3. Resume ends only the discharge side: the
+        // inverter goes back to charge-only and the cap's owner stays.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::native_pause::{NativePauseHold, OWNER_CHARGE, OWNER_DISCHARGE};
+            use crate::modbus::registers::{
+                HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+                HR_BATTERY_SOC_RESERVE,
+            };
+
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            *state.manual_pause.lock().await = true;
+            *state.native_pause_hold.lock().await = Some(NativePauseHold {
+                inverter_serial: "HEM-TEST-001".into(),
+                device_type_code: String::new(),
+                firmware_version: String::new(),
+                prior_mode: 0,
+                prior_start: 1600,
+                prior_end: 1900,
+                owners: OWNER_CHARGE | OWNER_DISCHARGE,
+                applied_mode: 3,
+                applied_start: 0,
+                applied_end: 2359,
+                mode_only: false,
+                unreadable: false,
+                dispatch_hold: false,
+                discharge_held: false,
+            });
+
+            let (status, Json(body)) = drive_unpause_battery_completion(&state).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let writes = drain_pending_writes(&state).await;
+            let pause: Vec<_> = writes
+                .iter()
+                .filter(|w| w.address != HR_BATTERY_SOC_RESERVE)
+                .map(|w| (w.address, w.value))
+                .collect();
+            assert_eq!(
+                pause,
+                vec![
+                    (HR_BATTERY_PAUSE_SLOT_1_START, 0),
+                    (HR_BATTERY_PAUSE_SLOT_1_END, 2359),
+                    (HR_BATTERY_PAUSE_MODE, 1),
+                ],
+                "charge-only, not the full restore"
+            );
+            assert!(writes.iter().all(|w| w.address != HR_BATTERY_SOC_RESERVE));
+            let record = state.native_pause_hold.lock().await.clone().expect("kept");
+            assert_eq!(record.owners, OWNER_CHARGE);
+            assert_eq!(record.applied(), (1, 0, 2359));
+            assert_eq!(record.prior(), (0, 1600, 1900), "still owed back later");
+            let saved = crate::settings::Settings::load()
+                .native_pause_hold
+                .expect("saved");
+            assert_eq!(saved.owners, OWNER_CHARGE);
+            assert!(!*state.manual_pause.lock().await);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_resume_the_inverter_rejects_keeps_the_saved_reserve() {
+        // Code review (11 Dec, 2nd) #5: Resume dropped the saved reserve
+        // before its restore landed. The reserve-at-SOC pause left behind then
+        // looked like the user's own and became the next pause's baseline.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device(DeviceType::Gen1Hybrid).await;
+            {
+                let mut snap = state.latest_snapshot.lock().await;
+                let snap = snap.as_mut().expect("snapshot");
+                snap.soc = 58;
+                snap.battery_reserve = 58;
+            }
+            *state.load_limiter_state.lock().await =
+                crate::inverter::poll::LoadLimiterState::Paused;
+            *state.load_limiter_saved.lock().await =
+                Some(crate::inverter::state_machines::LoadLimiterSaved { reserve: 20 });
+            crate::settings::Settings::update_async(|settings| {
+                settings.load_limiter_saved_reserve = Some(20);
+            })
+            .await
+            .expect("seed");
+
+            let (_, Json(body)) = drive_unpause_battery_completion_with(
+                &state,
+                WriteOutcome::Failed {
+                    address: 110,
+                    value: 20,
+                    error: "dongle busy".to_string(),
+                },
+            )
+            .await;
+            assert_eq!(body["ok"], false, "{body}");
+            assert_eq!(
+                *state.load_limiter_saved.lock().await,
+                Some(crate::inverter::state_machines::LoadLimiterSaved { reserve: 20 })
+            );
+            assert_eq!(
+                crate::settings::Settings::load().load_limiter_saved_reserve,
+                Some(20)
+            );
+
+            // Pressed again, it lands and only then lets the baseline go.
+            let (status, Json(body)) = drive_unpause_battery_completion(&state).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(
+                body["message"].as_str().is_some_and(|m| m.contains("20%")),
+                "{body}"
+            );
+            assert_eq!(*state.load_limiter_saved.lock().await, None);
+            assert_eq!(
+                crate::settings::Settings::load().load_limiter_saved_reserve,
+                None
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_that_cannot_be_saved_changes_nothing() {
+        // Code review (11 Dec) #6: Resume cleared the pause in memory and only
+        // logged a failed save, so the Pause came back after a restart.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::native_pause::{NativePauseHold, OWNER_DISCHARGE};
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            let record = NativePauseHold {
+                inverter_serial: "HEM-TEST-001".into(),
+                device_type_code: String::new(),
+                firmware_version: String::new(),
+                prior_mode: 0,
+                prior_start: 1600,
+                prior_end: 1900,
+                owners: OWNER_DISCHARGE,
+                applied_mode: 2,
+                applied_start: 0,
+                applied_end: 2359,
+                mode_only: false,
+                unreadable: false,
+                dispatch_hold: false,
+                discharge_held: true,
+            };
+            *state.manual_pause.lock().await = true;
+            *state.native_pause_hold.lock().await = Some(record.clone());
+            let saved = record.clone();
+            crate::settings::Settings::update_async(move |settings| {
+                settings.manual_pause_active = true;
+                settings.native_pause_hold = Some(saved);
+            })
+            .await
+            .expect("seed");
+
+            {
+                let _fail = crate::settings::InjectUpdateFailures::arm(1);
+                let (_, Json(body)) = drive_unpause_battery_completion(&state).await;
+                assert_eq!(crate::settings::InjectUpdateFailures::remaining(), 0);
+                assert_eq!(body["ok"], false, "{body}");
+            }
+            assert!(*state.manual_pause.lock().await, "still paused in memory");
+            assert_eq!(state.native_pause_hold.lock().await.clone(), Some(record));
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert!(crate::settings::Settings::load().manual_pause_active);
+
+            // Once the save works, Resume goes through.
+            let (status, Json(body)) = drive_unpause_battery_completion(&state).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(!*state.manual_pause.lock().await);
+            assert!(!crate::settings::Settings::load().manual_pause_active);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_leaves_a_charge_only_pause_alone() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::native_pause::{NativePauseHold, OWNER_CHARGE};
+
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            let record = NativePauseHold {
+                inverter_serial: "HEM-TEST-001".into(),
+                device_type_code: String::new(),
+                firmware_version: String::new(),
+                prior_mode: 0,
+                prior_start: 0,
+                prior_end: 0,
+                owners: OWNER_CHARGE,
+                applied_mode: 1,
+                applied_start: 0,
+                applied_end: 2359,
+                mode_only: false,
+                unreadable: false,
+                dispatch_hold: false,
+                discharge_held: false,
+            };
+            *state.native_pause_hold.lock().await = Some(record.clone());
+
+            let (status, Json(body)) = drive_unpause_battery_completion(&state).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert_eq!(*state.native_pause_hold.lock().await, Some(record));
         })
         .await;
     }
@@ -17132,7 +18361,7 @@ pub(crate) mod tests {
         // locks. Resume read it before taking them, so a hold starting in
         // between was missed and the 4% fallback overwrote the user's reserve.
         with_isolated_config_dir_async(|| async {
-            use crate::inverter::poll::{DispatchHoldNative, DispatchHoldState};
+            use crate::inverter::poll::DispatchHoldState;
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
 
             let state = make_state_with_device(DeviceType::AllInOne6kW).await;
@@ -17150,13 +18379,7 @@ pub(crate) mod tests {
                 "Resume waits for the pause locks"
             );
             *state.dispatch_hold_state.lock().await = DispatchHoldState::Holding;
-            *state.dispatch_hold_native.lock().await = Some(DispatchHoldNative {
-                inverter_serial: "HEM-TEST-001".into(),
-                device_type_code: String::new(),
-                prior_mode: 0,
-                prior_slot_start: 0,
-                prior_slot_end: 0,
-            });
+            *state.native_pause_hold.lock().await = Some(aio_capture());
             drop(poll_guard);
             let handler = tokio::spawn(resume);
 
@@ -17175,7 +18398,7 @@ pub(crate) mod tests {
                 writes.iter().all(|w| w.address != HR_BATTERY_SOC_RESERVE),
                 "the user's reserve was overwritten: {writes:?}"
             );
-            assert!(state.dispatch_hold_native.lock().await.is_some());
+            assert!(state.native_pause_hold.lock().await.is_some());
         })
         .await;
     }
@@ -17214,6 +18437,9 @@ pub(crate) mod tests {
             use crate::inverter::poll::DispatchHoldState;
 
             let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            // The battery is under the hold's reserve-100 pause, so there is a
+            // reserve to put back.
+            set_snapshot_reserve(&state, 100, 50).await;
             *state.dispatch_hold_state.lock().await = DispatchHoldState::Releasing;
             let mut settings = crate::settings::Settings::load();
             settings.octopus_dispatch_hold = true;
@@ -17420,6 +18646,9 @@ pub(crate) mod tests {
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
 
             let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            // The battery is under a reserve-100 pause, so there is a
+            // reserve to put back.
+            set_snapshot_reserve(&state, 100, 50).await;
             let _ = drive_unpause_battery_completion(&state).await;
             let writes = drain_pending_writes(&state).await;
             assert_all_whitelisted(&writes);
@@ -17436,6 +18665,9 @@ pub(crate) mod tests {
             use crate::modbus::registers::{HR_3PH_BATTERY_SOC_RESERVE, HR_BATTERY_SOC_RESERVE};
 
             let state = make_state_with_device(DeviceType::Gateway).await;
+            // The battery is under a reserve-100 pause, so there is a
+            // reserve to put back.
+            set_snapshot_reserve(&state, 100, 50).await;
             let _ = drive_unpause_battery_completion(&state).await;
             let writes = drain_pending_writes(&state).await;
             assert_all_whitelisted(&writes);
@@ -18521,7 +19753,7 @@ pub(crate) mod tests {
                 HR_3PH_BATTERY_SOC_RESERVE, HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE,
                 HR_DISCHARGE_SLOT_1_START,
             };
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             let _ = drive_pause_battery_completion(&state).await;
             let writes = drain_pending_writes(&state).await;
             assert_all_whitelisted(&writes);
@@ -18555,29 +19787,32 @@ pub(crate) mod tests {
     // -----------------------------------------------------------------------
 
     #[tokio::test]
-    async fn pause_battery_gen2_hybrid_uses_minimal_eco_paused_writes() {
+    async fn pause_battery_on_a_model_with_hr318_holds_the_native_pause() {
+        // Issue #529, phase 3: the dashboard Pause joins the shared native
+        // record (the poll writes HR 318), so the reserve is never raised to
+        // 100 and the battery isn't topped up while paused.
         with_isolated_config_dir_async(|| async {
-            use crate::modbus::registers::{
-                HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE, HR_DISCHARGE_SLOT_1_START,
-                HR_ENABLE_DISCHARGE,
-            };
-            let state = make_state_with_device(DeviceType::Gen2Hybrid).await;
-            let _ = drive_pause_battery_completion(&state).await;
-            let writes = drain_pending_writes(&state).await;
-            assert_all_whitelisted(&writes);
-            assert_eq!(writes.len(), 3);
-            assert!(writes
-                .iter()
-                .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
-            assert!(writes
-                .iter()
-                .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0));
-            assert!(writes
-                .iter()
-                .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 100));
-            assert!(!writes
-                .iter()
-                .any(|w| w.address == HR_DISCHARGE_SLOT_1_START));
+            for device_type in [
+                DeviceType::Gen2Hybrid,
+                DeviceType::Gen3Hybrid,
+                DeviceType::AllInOne6kW,
+            ] {
+                let state = make_state_with_device(device_type).await;
+                let (status, Json(response)) = pause_battery(State(state.clone())).await;
+                assert_eq!(status, StatusCode::OK, "{device_type:?}: {response}");
+                assert_eq!(response["message"], "Battery paused");
+                assert!(
+                    drain_pending_writes(&state).await.is_empty(),
+                    "{device_type:?}: no reserve pause is queued"
+                );
+                assert!(*state.manual_pause.lock().await, "{device_type:?}");
+                assert!(crate::settings::Settings::load().manual_pause_active);
+                assert_eq!(*state.load_limiter_saved.lock().await, None);
+
+                let _ = drive_unpause_battery_completion(&state).await;
+                assert!(!*state.manual_pause.lock().await, "Resume clears it");
+                assert!(!crate::settings::Settings::load().manual_pause_active);
+            }
         })
         .await;
     }
@@ -18616,7 +19851,7 @@ pub(crate) mod tests {
         // the inverter, the endpoint must return 200 with the same success
         // message as before the write-completion plumbing was added.
         with_isolated_config_dir_async(|| async {
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             let (status, response) = drive_pause_battery_completion(&state).await;
             assert_eq!(status, StatusCode::OK);
             assert_eq!(response["ok"], json!(true));
@@ -18634,7 +19869,7 @@ pub(crate) mod tests {
         // after 30 s with a generic "did not confirm" message.
         with_isolated_config_dir_async(|| async {
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             let (status, response) = drive_pause_battery_completion_with(
                 &state,
                 WriteOutcome::Failed {
@@ -18697,7 +19932,7 @@ pub(crate) mod tests {
         // once the link comes back, so the user isn't blocked by a brief
         // dongle drop right when they hit Pause.
         with_isolated_config_dir_async(|| async {
-            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
             *state.connection_state.lock().await = ConnectionState::Reconnecting;
             let (status, response) = drive_pause_battery_completion(&state).await;
             assert_eq!(status, StatusCode::OK);
@@ -18903,6 +20138,9 @@ pub(crate) mod tests {
         with_isolated_config_dir_async(|| async {
             use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
             let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            // The battery is under a reserve-100 pause, so there is a
+            // reserve to put back.
+            set_snapshot_reserve(&state, 100, 50).await;
             let (status, response) = drive_unpause_battery_completion_with(
                 &state,
                 WriteOutcome::Failed {
@@ -22182,7 +23420,7 @@ pub(crate) mod tests {
                 inverter_time: "2026-08-30 22:00:00".into(),
                 ..Default::default()
             };
-            let plan = crate::inverter::calibration::build_plan(&snapshot).expect("plan");
+            let plan = crate::inverter::calibration::build_plan(&snapshot, None).expect("plan");
             *state.calibration_run.lock().await = Some(crate::inverter::calibration::new_run(
                 &snapshot, plan, 120, 0,
             ));
@@ -22827,6 +24065,595 @@ pub(crate) mod tests {
                 serde_json::to_value(settings_before).unwrap(),
                 "settings on disk must remain unchanged"
             );
+        })
+        .await;
+    }
+
+    fn native_mode_only_capture() -> crate::inverter::native_pause::NativePauseHold {
+        crate::inverter::native_pause::NativePauseHold {
+            inverter_serial: "HEM-TEST-001".into(),
+            device_type_code: "3001".into(),
+            firmware_version: "212".into(),
+            prior_mode: 0,
+            prior_start: 0,
+            prior_end: 0,
+            owners: crate::inverter::native_pause::OWNER_DISCHARGE,
+            applied_mode: 2,
+            applied_start: 0,
+            applied_end: 0,
+            mode_only: true,
+            unreadable: false,
+            dispatch_hold: false,
+            discharge_held: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn disabling_the_load_limiter_releases_its_native_pause_in_the_response() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+            use crate::modbus::registers::{HR_BATTERY_PAUSE_MODE, HR_BATTERY_SOC_RESERVE};
+
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            state.load_limiter_config.lock().await.enabled = true;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+
+            let (code, Json(body)) = drive_set_load_limiter_completion_with(
+                &state,
+                json!({ "enabled": false }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default().to_lowercase();
+            assert!(message.contains("discharge resumed"), "{message}");
+            assert!(!state.load_limiter_config.lock().await.enabled);
+            assert_eq!(
+                *state.load_limiter_state.lock().await,
+                LoadLimiterState::Idle
+            );
+            assert!(
+                !crate::settings::Settings::load().load_limiter_enabled,
+                "the toggle is persisted before the release"
+            );
+
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes
+                    .iter()
+                    .any(|write| write.address == HR_BATTERY_PAUSE_MODE && write.value == 0),
+                "the exact HR 318 restore goes out in the request: {writes:?}"
+            );
+            assert!(
+                writes
+                    .iter()
+                    .all(|write| write.address != HR_BATTERY_SOC_RESERVE),
+                "a native release never writes the reserve: {writes:?}"
+            );
+            let capture = state.native_pause_hold.lock().await.clone().unwrap();
+            assert_eq!(capture.owners, 0, "kept until a fresh read confirms it");
+        })
+        .await;
+    }
+
+    fn an_external_pause() -> crate::inverter::poll::PauseModeRevert {
+        crate::inverter::poll::PauseModeRevert {
+            started_at_ms: 1_000,
+            expires_at_ms: i64::MAX,
+            command_id: None,
+            restoring: false,
+            restoration_requested_at_ms: None,
+            external_owner: Some("fp".into()),
+            device_type: DeviceType::ACCoupled,
+            inverter_serial: "HEM-TEST-001".into(),
+            firmware_version: "212".into(),
+            requested_mode: 3,
+            requested_slot_start: 1234,
+            requested_slot_end: 1304,
+            battery_pause_mode: 2,
+            battery_pause_slot_start: 0,
+            battery_pause_slot_end: 0,
+            registers_observed_at: 1_000,
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_the_limiter_off_leaves_hr318_to_the_pause_running_on_it() {
+        // Code review (11 Dec, 3rd) #1: the immediate release wrote HEM's
+        // restore over an external pause (or calibration, or Force) that the
+        // poll deliberately leaves alone. The record is released and saved;
+        // the poll restores once that pause ends.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+            *state.pause_mode_revert.lock().await = Some(an_external_pause());
+
+            let message = release_load_limiter_now(&state, DeviceType::ACCoupled)
+                .await
+                .expect("released");
+            assert!(
+                message.contains("once the external pause ends"),
+                "{message}"
+            );
+            assert!(drain_pending_writes(&state).await.is_empty());
+            let record = state.native_pause_hold.lock().await.clone().unwrap();
+            assert_eq!(record.owners, 0);
+            assert_eq!(
+                crate::settings::Settings::load()
+                    .native_pause_hold
+                    .map(|hold| hold.owners),
+                Some(0),
+                "the release is saved for the poll to finish"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_leaves_hr318_to_the_pause_running_on_it() {
+        // Code review (11 Dec, 3rd) #1, Resume's side.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            *state.manual_pause.lock().await = true;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+            *state.pause_mode_revert.lock().await = Some(an_external_pause());
+
+            let (code, Json(body)) = unpause_battery(State(state.clone())).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("once the external pause ends"),
+                "{message}"
+            );
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert!(!*state.manual_pause.lock().await);
+            assert_eq!(
+                state
+                    .native_pause_hold
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|h| h.owners),
+                Some(0)
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_limiter_release_that_cannot_be_saved_sends_nothing() {
+        // Code review (11 Dec, 3rd) #2: the restore went out with the record
+        // unsaved, so a restart brought back a pause HEM no longer held.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+            {
+                let _fail = crate::settings::InjectUpdateFailures::arm(1);
+                let result = release_load_limiter_now(&state, DeviceType::ACCoupled).await;
+                assert!(result.is_err(), "{result:?}");
+            }
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert_eq!(
+                state.native_pause_hold.lock().await.clone(),
+                Some(native_mode_only_capture()),
+                "the record is put back for the poll to release"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn turning_the_limiter_off_before_the_first_read_never_calls_hems_pause_foreign() {
+        // Code review (11 Dec, 3rd) #7, the limiter's side.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            *state.latest_snapshot.lock().await = None;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+
+            let message = release_load_limiter_now(&state, DeviceType::ACCoupled)
+                .await
+                .expect("released");
+            assert!(!message.contains("different inverter"), "{message}");
+            assert!(
+                message.contains("once the inverter has been read"),
+                "{message}"
+            );
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert_eq!(
+                *state.load_limiter_state.lock().await,
+                LoadLimiterState::Idle,
+                "the poll ends the pause once it has a read"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_before_the_first_read_never_calls_hems_pause_foreign() {
+        // Code review (11 Dec, 3rd) #7: with no snapshot yet, HEM's own record
+        // was reported as another inverter's and left out of the Resume.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            *state.latest_snapshot.lock().await = None;
+            *state.manual_pause.lock().await = true;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+
+            let (code, Json(body)) = unpause_battery(State(state.clone())).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(!message.contains("different inverter"), "{message}");
+            assert!(
+                message.contains("once the inverter has been read"),
+                "{message}"
+            );
+            assert!(drain_pending_writes(&state).await.is_empty());
+            assert_eq!(
+                state
+                    .native_pause_hold
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|h| h.owners),
+                Some(crate::inverter::native_pause::OWNER_DISCHARGE),
+                "kept as it is until a read shows whose it is"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn disabling_the_load_limiter_says_when_the_temperature_limiter_still_holds() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::{LoadLimiterState, TemperatureLimiterState};
+
+            let state = make_state_with_device_and_fw(DeviceType::ACCoupled, 212).await;
+            state.load_limiter_config.lock().await.enabled = true;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.temperature_limiter_state.lock().await = TemperatureLimiterState::Paused;
+            *state.native_pause_hold.lock().await = Some(native_mode_only_capture());
+
+            let (code, Json(body)) = drive_set_load_limiter_completion_with(
+                &state,
+                json!({ "enabled": false }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(message.contains("temperature limiter"), "{message}");
+            assert_eq!(
+                state
+                    .native_pause_hold
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|hold| hold.owners),
+                Some(crate::inverter::native_pause::OWNER_DISCHARGE),
+                "since phase 3 the temperature limiter shares the native pause: it stays"
+            );
+            assert!(
+                state.pending_writes.lock().await.is_empty(),
+                "no restore while the temperature limiter still needs the pause"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn disabling_the_load_limiter_leaves_the_users_native_pause_alone() {
+        // Phase 3: the dashboard Pause shares the discharge bit; turning the
+        // limiter off must not restore a pause the user still wants.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            state.load_limiter_config.lock().await.enabled = true;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.manual_pause.lock().await = true;
+            let mut capture = aio_capture();
+            capture.dispatch_hold = false;
+            *state.native_pause_hold.lock().await = Some(capture);
+
+            let (code, Json(body)) = drive_set_load_limiter_completion_with(
+                &state,
+                json!({ "enabled": false }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(message.contains("your Pause"), "{message}");
+            assert_eq!(
+                state
+                    .native_pause_hold
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|hold| hold.owners),
+                Some(crate::inverter::native_pause::OWNER_DISCHARGE)
+            );
+            assert!(state.pending_writes.lock().await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn disabling_the_load_limiter_leaves_a_native_dispatch_hold_alone() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::{DispatchHoldState, LoadLimiterState};
+
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            state.load_limiter_config.lock().await.enabled = true;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.dispatch_hold_state.lock().await = DispatchHoldState::Holding;
+            *state.native_pause_hold.lock().await = Some(aio_capture());
+
+            let (code, Json(body)) = drive_set_load_limiter_completion_with(
+                &state,
+                json!({ "enabled": false }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let message = body["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("Intelligent Octopus Go dispatch hold"),
+                "{message}"
+            );
+            assert_eq!(
+                state
+                    .native_pause_hold
+                    .lock()
+                    .await
+                    .as_ref()
+                    .map(|hold| hold.owners),
+                Some(crate::inverter::native_pause::OWNER_DISCHARGE),
+                "the dispatch still owns the pause"
+            );
+            assert!(
+                state.pending_writes.lock().await.is_empty(),
+                "nothing is restored while another owner holds the pause"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn timed_discharge_refuses_while_a_hem_native_pause_holds() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            let mut capture = aio_capture();
+            capture.dispatch_hold = false;
+            *state.native_pause_hold.lock().await = Some(capture);
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            for body in [json!({"enabled": false}), json!({"enabled": true, "start_hour": 16, "start_minute": 0, "end_hour": 19, "end_minute": 0})] {
+                let (status, Json(response)) =
+                    set_timed_discharge(State(state.clone()), Json(body)).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{response}");
+                assert!(
+                    response["error"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .contains("Load Discharge Limiter"),
+                    "{response}"
+                );
+            }
+            assert!(state.pending_writes.lock().await.is_empty());
+        })
+        .await;
+    }
+
+    async fn set_snapshot_reserve(state: &Arc<AppState>, reserve: u8, soc: u8) {
+        let mut snapshot = state.latest_snapshot.lock().await;
+        let snapshot = snapshot.as_mut().unwrap();
+        snapshot.battery_reserve = reserve;
+        snapshot.soc = soc;
+        snapshot.battery_power_mode = 1;
+        snapshot.enable_discharge = false;
+        snapshot.battery_mode =
+            crate::inverter::model::BatteryMode::from_registers(1, false, u16::from(reserve));
+    }
+
+    #[tokio::test]
+    async fn disabling_the_load_limiter_without_a_record_leaves_the_users_reserve_alone() {
+        // Code review #4: a native-path pause never saves a reserve, so with
+        // no record (another controller's all-day pause, or a dropped one)
+        // the release fell back to writing reserve 4 over the user's 20.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+            use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
+
+            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            set_snapshot_reserve(&state, 20, 60).await;
+            state.load_limiter_config.lock().await.enabled = true;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+
+            let (code, Json(body)) = drive_set_load_limiter_completion_with(
+                &state,
+                json!({ "enabled": false }),
+                WriteOutcome::Ok,
+            )
+            .await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes.iter().all(|w| w.address != HR_BATTERY_SOC_RESERVE),
+                "{writes:?}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn resume_without_a_record_or_saved_reserve_leaves_the_users_reserve_alone() {
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+            use crate::modbus::registers::HR_BATTERY_SOC_RESERVE;
+
+            let state = make_state_with_device(DeviceType::Gen3Hybrid).await;
+            set_snapshot_reserve(&state, 20, 60).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+
+            let (code, Json(body)) = drive_unpause_battery_completion(&state).await;
+            assert_eq!(code, StatusCode::OK, "{body}");
+            let writes = drain_pending_writes(&state).await;
+            assert!(
+                writes.iter().all(|w| w.address != HR_BATTERY_SOC_RESERVE),
+                "{writes:?}"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pause_during_a_fallback_pause_keeps_the_users_reserve() {
+        // Code review #6: the fallback writes reserve = SOC, which passes the
+        // 4..100 filter, so Pause replaced the saved 20 with the SOC.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::{LoadLimiterSaved, LoadLimiterState};
+
+            let state = make_state_with_device_and_fw(DeviceType::Gen1Hybrid, 100).await;
+            set_snapshot_reserve(&state, 37, 37).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            *state.load_limiter_saved.lock().await = Some(LoadLimiterSaved { reserve: 20 });
+
+            let _ = drive_pause_battery_completion_with(&state, WriteOutcome::Ok).await;
+            assert_eq!(
+                *state.load_limiter_saved.lock().await,
+                Some(LoadLimiterSaved { reserve: 20 })
+            );
+            assert_ne!(
+                crate::settings::Settings::load().load_limiter_saved_reserve,
+                Some(37)
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pause_while_a_native_limiter_claims_without_a_record_saves_the_users_reserve() {
+        // The other side of #6: nothing saved yet, so the live reserve is the
+        // user's and Resume must be able to put it back.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::{LoadLimiterSaved, LoadLimiterState};
+
+            let state = make_state_with_device(DeviceType::Gen3PlusHybrid).await;
+            set_snapshot_reserve(&state, 20, 60).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+
+            let _ = drive_pause_battery_completion_with(&state, WriteOutcome::Ok).await;
+            assert_eq!(
+                *state.load_limiter_saved.lock().await,
+                Some(LoadLimiterSaved { reserve: 20 })
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn pause_during_a_limiters_native_pause_takes_its_own_pause() {
+        // Review (10 Dec) #3: Pause answered "already paused" and took no
+        // ownership, so discharge resumed when the limiter let go. Since
+        // phase 3 it joins the record as its own owner.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::poll::LoadLimiterState;
+
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            set_snapshot_reserve(&state, 20, 60).await;
+            *state.load_limiter_state.lock().await = LoadLimiterState::Paused;
+            let mut capture = aio_capture();
+            capture.dispatch_hold = false;
+            capture.owners = crate::inverter::native_pause::OWNER_DISCHARGE;
+            *state.native_pause_hold.lock().await = Some(capture);
+
+            let (status, Json(response)) = pause_battery(State(state.clone())).await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+            assert_eq!(response["message"], "Battery paused");
+            assert!(*state.manual_pause.lock().await);
+            assert!(drain_pending_writes(&state).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn timed_discharge_refuses_while_a_hem_native_pause_is_restoring() {
+        // Code review #8: the restore retries would rewrite the old HR 318-320
+        // over a Timed Discharge saved meanwhile.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+            let mut capture = aio_capture();
+            capture.dispatch_hold = false;
+            capture.owners = 0;
+            *state.native_pause_hold.lock().await = Some(capture);
+            let (status, Json(response)) = set_timed_discharge(
+                State(state.clone()),
+                Json(json!({"enabled": true, "start_hour": 16, "start_minute": 0, "end_hour": 19, "end_minute": 0})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{response}");
+            assert!(state.pending_writes.lock().await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn timed_discharge_ignores_a_native_pause_record_from_another_inverter() {
+        // #529 review: every other reader of the record checks the serial; a
+        // capture left by a different inverter must not block Timed Discharge
+        // or name an owner HEM isn't holding here.
+        with_isolated_config_dir_async(|| async {
+            for owners in [0, crate::inverter::native_pause::OWNER_DISCHARGE] {
+                let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+                let mut capture = aio_capture();
+                capture.inverter_serial = "OTHER-INVERTER".into();
+                capture.owners = owners;
+                *state.native_pause_hold.lock().await = Some(capture);
+                let (status, Json(response)) = set_timed_discharge(
+                    State(state.clone()),
+                    Json(json!({"enabled": true, "start_hour": 16, "start_minute": 0, "end_hour": 19, "end_minute": 0})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "owners {owners}: {response}");
+                assert!(!state.pending_writes.lock().await.is_empty());
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn timed_discharge_goes_ahead_over_the_charge_caps_pause() {
+        // #529 phase 4: the cap's charge-only pause now sits on the shared
+        // record, but it stood aside for Timed Discharge before and still
+        // does: the record lets it go once mode 2 replaces it.
+        with_isolated_config_dir_async(|| async {
+            use crate::inverter::native_pause::OWNER_CHARGE;
+            for owners in [OWNER_CHARGE, 0] {
+                let state = make_state_with_device(DeviceType::AllInOne6kW).await;
+                let mut capture = aio_capture();
+                capture.dispatch_hold = false;
+                capture.prior_mode = 0;
+                capture.applied_mode = 1;
+                capture.owners = owners;
+                *state.native_pause_hold.lock().await = Some(capture);
+                let (status, Json(response)) = set_timed_discharge(
+                    State(state.clone()),
+                    Json(json!({"enabled": true, "start_hour": 16, "start_minute": 0, "end_hour": 19, "end_minute": 0})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK, "owners {owners}: {response}");
+                assert!(!state.pending_writes.lock().await.is_empty());
+            }
         })
         .await;
     }
@@ -23827,12 +25654,34 @@ pub(crate) mod tests {
                 let mut snap = state.latest_snapshot.lock().await;
                 let snap = snap.as_mut().unwrap();
                 snap.device_type = crate::inverter::model::DeviceType::ACCoupled;
+                snap.firmware_version = "212".into();
                 snap.battery_pause_mode = 2;
             }
             // The pause is a new answer at once, not five minutes on.
             let (_, Json(body)) =
                 get_battery_runtime_at(state.clone(), runtime_now() + chrono::Duration::minutes(1))
                     .await;
+            assert_eq!(body["data"]["outcome"], "paused", "{body}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn battery_runtime_pauses_for_a_native_pause_without_a_high_reserve() {
+        // Issue #529: the native pause leaves the reserve alone and the mode
+        // as Eco. `discharge_paused_at` must see the owner bit, or the card
+        // forecasts an empty time while the battery is held.
+        with_isolated_config_dir_async(|| async {
+            let state = runtime_state(60, "runtime-native-owner").await;
+            {
+                let mut snap = state.latest_snapshot.lock().await;
+                let snap = snap.as_mut().unwrap();
+                snap.battery_mode = crate::inverter::model::BatteryMode::Eco;
+                snap.battery_reserve = 4;
+                snap.native_pause_owners = vec!["load_limiter".into()];
+                snap.discharge_pause_source = Some("load_limiter".into());
+            }
+            let (_, Json(body)) = get_battery_runtime_at(state.clone(), runtime_now()).await;
             assert_eq!(body["data"]["outcome"], "paused", "{body}");
         })
         .await;

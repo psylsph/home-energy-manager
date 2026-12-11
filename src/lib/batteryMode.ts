@@ -1,4 +1,5 @@
 import { isAnySlotActive } from './energyFlow';
+import { batteryDisplayState, hemHoldsPauseRegisters } from './batteryStatus';
 import type { InverterSnapshot, ScheduleSlot } from './types';
 
 /**
@@ -49,13 +50,20 @@ export function deriveBatteryModeRows(
 ): MechanismRow[] {
   const rows: MechanismRow[] = [];
 
-  // Eco / self-consumption is the always-on baseline (HR27 = 1).
+  // Eco / self-consumption is the always-on baseline (HR27 = 1). A native
+  // HR318 pause leaves `battery_mode` as Eco, so the shared display state says
+  // "discharge paused" rather than a bare "On" (issue #529).
   const ecoOn = snapshot.battery_power_mode === 1;
+  const display = batteryDisplayState(snapshot, { now });
   rows.push({
     key: 'eco',
     label: 'Eco',
     state: ecoOn ? 'active' : 'off',
-    description: ecoOn ? 'On' : 'Off',
+    description: ecoOn
+      ? display.dischargePaused
+        ? `On — discharge paused (${display.ownerLabel})`
+        : 'On'
+      : 'Off',
   });
 
   // Timed Charge: HR96 + charge slots + battery actually charging.
@@ -88,11 +96,12 @@ export function deriveBatteryModeRows(
         : 'Off',
   });
 
-  // Timed Discharge: HR318=2 + visible pause-slot window + discharging.
-  // The snapshot's `battery_pause_slot` is already the inverse-decoded
-  // visible slot (e.g. user slot 03:00-04:00), so a simple window check
-  // gives "inside the demand window".
-  const tdArmed = snapshot.battery_pause_mode === 2;
+  // Timed Discharge: the user's HR318=2 + inverse window + discharging. HEM's
+  // own native pause also arms mode 2 with an all-day window, so it must not
+  // appear here as the user's schedule (issue #529). The snapshot's
+  // `battery_pause_slot` is already the inverse-decoded visible slot.
+  const userTimedDischarge = !hemHoldsPauseRegisters(snapshot);
+  const tdArmed = snapshot.battery_pause_mode === 2 && userTimedDischarge;
   const tdSlot: ScheduleSlot | undefined =
     snapshot.battery_pause_slot?.enabled ? snapshot.battery_pause_slot : undefined;
   const tdSlotActive = tdSlot ? isAnySlotActive([tdSlot], now) : false;

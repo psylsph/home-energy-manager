@@ -253,7 +253,10 @@ fn persisted(writes: &[RegisterWrite]) -> Vec<CalibrationWrite> {
 ///
 /// Refuses when anything the cycle changes could not be written back as it
 /// was, so a cycle never starts that it could not undo.
-pub fn build_plan(snapshot: &InverterSnapshot) -> Result<CalibrationPlan, String> {
+pub fn build_plan(
+    snapshot: &InverterSnapshot,
+    native_pause: Option<&crate::inverter::native_pause::NativePauseHold>,
+) -> Result<CalibrationPlan, String> {
     if snapshot.inverter_serial.is_empty() {
         return Err("The inverter hasn't reported its identity yet; try again shortly".to_string());
     }
@@ -347,6 +350,11 @@ pub fn build_plan(snapshot: &InverterSnapshot) -> Result<CalibrationPlan, String
         })?);
     }
 
+    // The lift above follows what is on the inverter; the restore puts back
+    // what HEM's own pause replaced, never that pause (code review, 11 Dec,
+    // #3).
+    let mut discharge_revert = discharge_revert;
+    crate::server::api::rebase_force_discharge_pause(&mut discharge_revert, native_pause);
     let mut restore =
         build_force_discharge_stop_writes(device, &snapshot.firmware_version, &discharge_revert);
     if restore.is_empty() {
@@ -709,7 +717,7 @@ mod tests {
     }
 
     fn plan() -> CalibrationPlan {
-        build_plan(&baseline()).expect("plan")
+        build_plan(&baseline(), None).expect("plan")
     }
 
     fn regs(writes: &[CalibrationWrite]) -> Vec<RegisterWrite> {
@@ -829,7 +837,7 @@ mod tests {
         snap.device_type = DeviceType::ACCoupled;
         snap.charge_rate = 60;
         snap.discharge_rate = 70;
-        let plan = build_plan(&snap).expect("plan");
+        let plan = build_plan(&snap, None).expect("plan");
         assert_eq!(
             value_of(&plan.discharge, HR_AC_BATTERY_DISCHARGE_LIMIT),
             Some(100)
@@ -850,11 +858,56 @@ mod tests {
     }
 
     #[test]
+    fn a_cycle_over_hems_pause_lifts_it_and_owes_back_what_it_replaced() {
+        // Code review (11 Dec) #3: the restore wrote HEM's all-day pause back
+        // after the record had let go of it.
+        let mut snap = baseline();
+        snap.device_type = DeviceType::Gen3Hybrid;
+        snap.firmware_version = "310".into();
+        snap.battery_pause_mode_raw = Some(2);
+        snap.battery_pause_slot_start_raw = Some(0);
+        snap.battery_pause_slot_end_raw = Some(2359);
+        let hold = crate::inverter::native_pause::NativePauseHold {
+            inverter_serial: "SN1".into(),
+            device_type_code: String::new(),
+            firmware_version: String::new(),
+            prior_mode: 0,
+            prior_start: 1600,
+            prior_end: 1900,
+            owners: crate::inverter::native_pause::OWNER_DISCHARGE,
+            applied_mode: 2,
+            applied_start: 0,
+            applied_end: 2359,
+            mode_only: false,
+            unreadable: false,
+            dispatch_hold: false,
+            discharge_held: true,
+        };
+        let plan = build_plan(&snap, Some(&hold)).expect("plan");
+        assert_eq!(value_of(&plan.discharge, HR_BATTERY_PAUSE_MODE), Some(0));
+        assert_eq!(value_of(&plan.restore, HR_BATTERY_PAUSE_MODE), Some(0));
+        assert_eq!(
+            value_of(
+                &plan.restore,
+                crate::modbus::registers::HR_BATTERY_PAUSE_SLOT_1_START
+            ),
+            Some(1600)
+        );
+        assert_eq!(
+            value_of(
+                &plan.restore,
+                crate::modbus::registers::HR_BATTERY_PAUSE_SLOT_1_END
+            ),
+            Some(1900)
+        );
+    }
+
+    #[test]
     fn ten_slot_models_raise_slot_1_target_to_100_and_put_it_back() {
         let mut snap = baseline();
         snap.device_type = DeviceType::Gen3Hybrid;
         snap.raw_charge_slot_1_target_soc = Some(85);
-        let plan = build_plan(&snap).expect("plan");
+        let plan = build_plan(&snap, None).expect("plan");
         assert_eq!(value_of(&plan.charge, HR_CHARGE_TARGET_SOC_1), Some(100));
         assert_eq!(value_of(&plan.restore, HR_CHARGE_TARGET_SOC_1), Some(85));
     }
@@ -894,7 +947,7 @@ mod tests {
         let mut base = baseline();
         base.battery_power_mode = 0;
         base.enable_discharge = true;
-        let plan = build_plan(&base).expect("plan");
+        let plan = build_plan(&base, None).expect("plan");
         assert_eq!(value_of(&plan.restore, HR_BATTERY_POWER_MODE), Some(0));
         assert_eq!(value_of(&plan.restore, HR_ENABLE_DISCHARGE), Some(1));
         // Each register is restored once, so the order is unambiguous.
@@ -914,7 +967,7 @@ mod tests {
         base.battery_pause_mode_raw = Some(2);
         base.battery_pause_slot_start_raw = Some(1600);
         base.battery_pause_slot_end_raw = Some(1900);
-        let plan = build_plan(&base).expect("plan");
+        let plan = build_plan(&base, None).expect("plan");
         assert_eq!(value_of(&plan.discharge, HR_BATTERY_PAUSE_MODE), Some(0));
         assert_eq!(value_of(&plan.charge, HR_BATTERY_PAUSE_MODE), Some(0));
         assert_eq!(value_of(&plan.restore, HR_BATTERY_PAUSE_MODE), Some(2));
@@ -924,20 +977,20 @@ mod tests {
     fn plan_refuses_what_it_could_not_put_back() {
         let mut snap = baseline();
         snap.inverter_serial.clear();
-        assert!(build_plan(&snap).is_err(), "no identity");
+        assert!(build_plan(&snap, None).is_err(), "no identity");
 
         let mut snap = baseline();
         snap.device_type = DeviceType::ThreePhase;
-        assert!(build_plan(&snap).is_err(), "unsupported model");
+        assert!(build_plan(&snap, None).is_err(), "unsupported model");
 
         // HR 111 only accepts 0-50: a corrupt 60 could not be written back.
         let mut snap = baseline();
         snap.charge_rate = 60;
-        assert!(build_plan(&snap).is_err(), "unwritable charge rate");
+        assert!(build_plan(&snap, None).is_err(), "unwritable charge rate");
 
         let mut snap = baseline();
         snap.battery_reserve = 101;
-        assert!(build_plan(&snap).is_err(), "unwritable reserve");
+        assert!(build_plan(&snap, None).is_err(), "unwritable reserve");
     }
 
     // ---- step: discharging ----

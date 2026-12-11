@@ -539,7 +539,14 @@ From highest to lowest priority:
 1. **Safety**: the load or temperature limiter is holding discharge. When
    the Intelligent Octopus Go dispatch hold pauses at the same time, the
    whole shared pause is Safety, so a limiter restoring Eco and the hold
-   re-pausing in the same poll always go out together.
+   re-pausing in the same poll always go out together. On models with the
+   native HR 318 pause the load limiter and the AIO dispatch hold share one
+   record (`inverter/native_pause.rs`, issue #529): their discharge owner
+   bit ORs, one letting go does not drop the other, and the last owner
+   restores the registers captured before the first pause. Disabling the
+   load limiter releases its owner in the POST itself, not after the
+   recovery countdown; if another owner still holds the pause the response
+   names it.
 2. **Calibration**: a guided battery calibration cycle is running (issue
    #418). It waits, writing nothing, while a Safety owner holds. While it
    runs, the Intelligent Octopus Go dispatch hold, auto-winter, Adaptive
@@ -550,14 +557,16 @@ From highest to lowest priority:
    and it restores them when it ends.
 4. **Dispatch hold**: the Intelligent Octopus Go hold alone is pausing the
    battery for a smart charge, or retrying the restore after one (issue
-   #431). Force Charge outranks it, since charging still keeps the battery
-   from emptying into the car, and it never touches the registers the pause
-   uses. Force Discharge, battery pauses and Timed Discharge are refused
-   while the hold is holding and until its restore has read back, since
-   they would otherwise queue behind it or capture its pause as their own
-   baseline. The restore is retried for 15 minutes at most; if the inverter
-   still hasn't taken it, HEM alerts with what to put back and lets go, so
-   the hold stops owning the battery and the refusals end.
+   #431). Wherever HEM pauses natively it uses the shared HR 318 record,
+   so the load limiter can join the same discharge owner bit. Force
+   Charge outranks it, since charging still keeps the battery from emptying
+   into the car, and it never touches the registers the pause uses. Force
+   Discharge, battery pauses and Timed Discharge are refused while the hold
+   is holding and until its restore has read back, since they would
+   otherwise queue behind it or capture its pause as their own baseline.
+   The restore is retried for 15 minutes at most; if the inverter still
+   hasn't taken it, HEM alerts with what to put back and lets go, so the
+   hold stops owning the battery and the refusals end.
 5. **Explicit pause**: HR318 is blocking discharge right now, the inverter
    reports Eco Paused or Export Paused, or a native battery pause has been
    requested through the API.
@@ -579,6 +588,47 @@ Control page shows why (`deferral_reason` in `inverter/cosy.rs`,
 the higher owner lets go. Starting a Force Charge, Force Discharge or battery
 pause while another of those is running is refused, so their captured
 settings never overlap.
+
+### Pause presentation
+
+A native HR 318 pause leaves `battery_mode` as Eco: the registers show
+self-use with discharge disabled, not reserve 100. The poll therefore stamps
+these fields on the snapshot, and the UI must use them rather than inferring a
+pause from the mode or the reserve:
+
+- `native_pause_owners` — the HEM features holding the native pause
+  (`load_limiter`, `temperature_limiter`, `dispatch_hold`, `manual_pause`
+  for the dashboard Pause, `charge_cap`, `native_pause`). `manual_pause` is
+  the user's own pause: the Control page offers a plain Resume Discharge for
+  it, never "Disable Limiter", and the badge names it "Manual Pause".
+- `discharge_pause_source` — the pause set on the inverter and why
+  (`reserve`, `timed_discharge`, an owner name, `charge_pause` or
+  `native_pause`). An armed Timed Discharge reads `timed_discharge` all day;
+  `/api/control/status`'s `discharge_pause.active` says whether it holds
+  now. HR 318 mode 2 is the user's unless a native discharge owner or
+  `native_pause` (a pause being put back) says it is HEM's. An
+  owner pausing through the reserve (a model without HR 318, or a reserve
+  pause an older HEM left running) is named here too,
+  since its registers also decode as Eco. The charge cap's owner pauses
+  charging only: it is never the source and never shown as a battery pause,
+  so the user's Timed Discharge over its waiting pause stays
+  `timed_discharge` (`dischargePauseOwners` drops it on the frontend).
+- `manual_pause_requested` — the dashboard Pause is saved, held or not. A
+  saved Pause that isn't in `native_pause_owners` yet is waiting for the
+  inverter: the Control page still offers Resume Discharge and says so.
+
+`src/lib/batteryStatus.ts::batteryDisplayState` is the one battery
+derivation: `paused` wins over the sign-only `battery_state` (the reserve
+fallback's ~290 W top-up would otherwise read "Charging"), with the owner in
+the badge title. A discharge pause doesn't stop charging, so a real charge
+(over 100 W) under it shows as Charging, unless it is the old reserve-100
+pause's own top-up (read as Eco Paused); `dischargePaused` keeps the owner for
+the mode label and the Control page. The Battery page, the orbit/house battery node, the Battery
+Mode summary and the Control page all use it. HEM's pause is never shown as
+the user's Timed Discharge: the Timed Discharge control is disabled with a
+reason while a HEM owner holds, and the backend refuses to change it. The
+user's own Timed Discharge still reads as Timed Discharge, and outside its
+demand window it is still a pause.
 
 ### Export Once
 

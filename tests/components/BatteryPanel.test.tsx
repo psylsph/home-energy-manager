@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { render } from '@testing-library/react';
+import { render, within } from '@testing-library/react';
 import BatteryPanel from '../../src/components/BatteryPanel';
 import type { InverterSnapshot } from '../../src/lib/types';
 
@@ -132,5 +132,57 @@ describe('<BatteryPanel/> on a Gateway', () => {
     const { container } = render(<BatteryPanel snapshot={{ ...snapshot(), device_type_code: '8001' }} />);
     expect(labels(container)).toContain('Mode');
     expect(labels(container)).toContain('Reserve');
+  });
+});
+
+describe('<BatteryPanel/> discharge pause badge (issue #529)', () => {
+  it('shows Paused with the owner in the title over a charging read-back', () => {
+    // The old reserve-100 pause trickles ~290 W into the battery, so the
+    // sign-only state says "charging". That charge is the pause itself: the
+    // pause must win and name its owner.
+    const s = {
+      ...snapshot(),
+      battery_state: 'charging' as const,
+      battery_power: -291,
+      battery_mode: 'eco_paused' as const,
+      battery_reserve: 100,
+      native_pause_owners: [],
+      discharge_pause_source: 'load_limiter',
+    } as InverterSnapshot;
+    const { container, getByTitle } = render(<BatteryPanel snapshot={s} />);
+    const badge = getByTitle('Paused — Load Limiter');
+    expect(badge.textContent).toBe('Paused');
+    // The measured watts stay on the Power row.
+    const rows = Array.from(container.querySelectorAll('span.text-text-secondary'));
+    const power = rows.find((r) => r.textContent === 'Power');
+    expect(power?.nextElementSibling?.textContent).toBe('291W');
+  });
+
+  it('shows a real charge under a native discharge pause, naming the pause', () => {
+    // HR 318 mode 2 holds discharge only: a charge slot during an Octopus
+    // hold is genuine charging.
+    const s = {
+      ...snapshot(),
+      battery_state: 'charging' as const,
+      battery_power: -3000,
+      battery_mode: 'eco' as const,
+      native_pause_owners: ['dispatch_hold'],
+      discharge_pause_source: 'dispatch_hold',
+    } as InverterSnapshot;
+    const { getByTitle } = render(<BatteryPanel snapshot={s} />);
+    const badge = getByTitle('Charging — discharge paused by Octopus Hold');
+    expect(badge.textContent).toBe('Charging');
+  });
+
+  it('returns to the sign-only label when the pause clears', () => {
+    const s = {
+      ...snapshot(),
+      battery_state: 'charging' as const,
+      battery_power: -400,
+      native_pause_owners: [],
+      discharge_pause_source: null,
+    } as InverterSnapshot;
+    const { container } = render(<BatteryPanel snapshot={s} />);
+    expect(within(container).getByText('Charging')).toBeDefined();
   });
 });

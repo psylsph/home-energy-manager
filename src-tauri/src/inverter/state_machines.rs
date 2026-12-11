@@ -25,11 +25,12 @@ use crate::inverter::power_limit::PowerLimitScale;
 use crate::modbus::client::ModbusClient;
 use crate::modbus::registers::{
     encode_hhmm, HR_3PH_BATTERY_SOC_RESERVE, HR_3PH_FORCE_DISCHARGE_ENABLE,
-    HR_BATTERY_CHARGE_LIMIT, HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END,
-    HR_BATTERY_PAUSE_SLOT_1_START, HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE,
-    HR_CHARGE_SLOT_1_END, HR_CHARGE_SLOT_1_START, HR_CHARGE_TARGET_SOC, HR_ENABLE_CHARGE,
-    HR_ENABLE_CHARGE_TARGET, HR_ENABLE_DISCHARGE,
+    HR_BATTERY_CHARGE_LIMIT, HR_BATTERY_POWER_MODE, HR_BATTERY_SOC_RESERVE, HR_CHARGE_SLOT_1_END,
+    HR_CHARGE_SLOT_1_START, HR_CHARGE_TARGET_SOC, HR_ENABLE_CHARGE, HR_ENABLE_CHARGE_TARGET,
+    HR_ENABLE_DISCHARGE,
 };
+
+pub use crate::inverter::native_pause::{DispatchHoldNative, NativePauseHold};
 
 /// The owner of the inverter's shared discharge-control registers.
 ///
@@ -1197,7 +1198,7 @@ pub(crate) async fn write_registers_to_inverter(
 // State-machine transition logic
 // ===========================================================================
 
-fn discharge_pause_writes(device_type: DeviceType, reserve: u16) -> Vec<RegisterWrite> {
+pub(crate) fn discharge_pause_writes(device_type: DeviceType, reserve: u16) -> Vec<RegisterWrite> {
     let mut writes = vec![
         RegisterWrite {
             address: HR_BATTERY_POWER_MODE,
@@ -1226,17 +1227,89 @@ fn discharge_pause_writes(device_type: DeviceType, reserve: u16) -> Vec<Register
     writes
 }
 
-fn release_shared_discharge_pause(
+/// The reserve fallback for a pause on a model without HR 318: hold the
+/// current SOC (clamped to the safe 4-100 band), never 100. Writing 100 made
+/// the inverter treat it as a charge target and trickle into the battery
+/// (issue #529).
+pub(crate) fn fallback_pause_reserve(snap: &InverterSnapshot) -> u16 {
+    snap.soc.clamp(4, 100) as u16
+}
+
+/// How far the reserve may sit from the current SOC and still count as the
+/// fallback's pause. SOC creeps while paused (solar, the inverter's own
+/// standby draw); rewriting the reserve for every point of it would be churn.
+const FALLBACK_PAUSE_RESERVE_TOLERANCE: u16 = 2;
+
+/// Whether the reserve fallback's pause is still on the inverter: self-use
+/// with discharge disabled and the reserve holding the current SOC. Its
+/// registers decode as plain Eco, so `BatteryMode::EcoPaused` can't be the
+/// signal, and the mode registers alone are true of ordinary Eco too: the
+/// reserve is what holds the battery (code review #5).
+///
+/// `full_hold_active` is the reserve dispatch hold still holding: its 100
+/// also holds the battery, and rewriting it to the SOC would fight its
+/// reassert every poll. Once it lets go, a 100 left behind is rewritten to the
+/// SOC, or the battery keeps charging towards full (review 10 Dec, 3rd, #2).
+fn fallback_pause_applied(snap: &InverterSnapshot, full_hold_active: bool) -> bool {
+    let reserve = snap.battery_reserve as u16;
+    snap.battery_power_mode == 1
+        && !snap.enable_discharge
+        && ((full_hold_active && reserve >= 100)
+            || reserve.abs_diff(fallback_pause_reserve(snap)) <= FALLBACK_PAUSE_RESERVE_TOLERANCE)
+}
+
+/// Whether a fallback pause has been put back: Eco with the restore's reserve
+/// (the saved one, else 4). `BatteryMode::Eco` alone is not enough, because
+/// the fallback's own registers decode as Eco; nor is a reserve that has
+/// stopped matching the SOC, because the SOC drifts while paused and the old
+/// pause value would then pass as restored (review 10 Dec, third round, #1).
+/// With no saved baseline the restore is 4, which may never be written over
+/// the user's own reserve: only a reserve still holding the SOC is HEM's.
+fn reserve_pause_restored(snap: &InverterSnapshot, saved: &Option<LoadLimiterSaved>) -> bool {
+    snap.battery_mode == BatteryMode::Eco
+        && match saved {
+            Some(value) => snap.battery_reserve as u16 == value.reserve,
+            None => snap.battery_reserve == 4 || !fallback_pause_applied(snap, false),
+        }
+}
+
+/// Whether something other than the reserve pause and its release has set
+/// the mode while the release is retried: both write self-use with discharge
+/// off, so any other mode is the user's (or a schedule's) choice and the
+/// release yields to it rather than writing Eco over it (code review, 11 Dec,
+/// 3rd round, #5). A reserve-only change can't be told apart from the pause's
+/// own SOC-tracking reserve, so it is still put back once.
+fn reserve_release_overridden(snap: &InverterSnapshot) -> bool {
+    snap.battery_power_mode != 1 || snap.enable_discharge
+}
+
+/// Hand the load limiter's reserve pause back. Another owner still holding
+/// it keeps the baseline. Otherwise the limiter keeps its saved reserve and
+/// waits in `PausedFromRestart`, which retries the restore until a read shows
+/// it landed: the reserve-at-SOC pause decodes as plain Eco, so a lost write
+/// left nothing to find it by (code review, 11 Dec, 2nd round, #2).
+fn begin_load_reserve_release(
     snap: &InverterSnapshot,
+    state: &mut LoadLimiterState,
     saved: &mut Option<LoadLimiterSaved>,
     other_active: bool,
 ) -> Option<Vec<RegisterWrite>> {
-    if other_active {
-        None
-    } else {
-        let reserve = saved.take().map(|value| value.reserve).unwrap_or(4);
-        Some(discharge_pause_writes(snap.device_type, reserve))
+    if *state == LoadLimiterState::PausedFromRestart
+        && (reserve_pause_restored(snap, saved) || reserve_release_overridden(snap))
+    {
+        if !other_active {
+            *saved = None;
+        }
+        *state = LoadLimiterState::Idle;
+        return None;
     }
+    if other_active {
+        *state = LoadLimiterState::Idle;
+        return None;
+    }
+    *state = LoadLimiterState::PausedFromRestart;
+    let reserve = saved.as_ref().map(|value| value.reserve).unwrap_or(4);
+    Some(discharge_pause_writes(snap.device_type, reserve))
 }
 
 /// Evaluate inverter-temperature discharge protection. This safety limiter
@@ -1253,15 +1326,40 @@ pub(crate) fn check_temperature_limiter(
     check_temperature_limiter_after_automation(snap, config, state, saved, other_active, false)
 }
 
-/// Temperature limiter variant used by the poll loop after automation writes.
-/// `reassert_pause` ensures a discharge command issued earlier in the same poll
-/// cannot override an already-confirmed thermal pause before the next read-back.
+/// Test wrapper: the reserve dispatch hold counts as holding its 100 whenever
+/// another owner is active.
+#[cfg(test)]
 pub(crate) fn check_temperature_limiter_after_automation(
     snap: &InverterSnapshot,
     config: &TemperatureLimiterConfig,
     state: &mut TemperatureLimiterState,
     saved: &mut Option<LoadLimiterSaved>,
     other_active: bool,
+    reassert_pause: bool,
+) -> Option<Vec<RegisterWrite>> {
+    check_temperature_limiter_inner(
+        snap,
+        config,
+        state,
+        saved,
+        other_active,
+        other_active,
+        reassert_pause,
+    )
+}
+
+/// The temperature limiter as the poll loop runs it after automation writes.
+/// `reassert_pause` ensures a discharge command issued earlier in the same poll
+/// cannot override an already-confirmed thermal pause before the next read-back.
+/// `full_hold_active`: the reserve dispatch hold is holding its 100 (see
+/// `fallback_pause_applied`).
+fn check_temperature_limiter_inner(
+    snap: &InverterSnapshot,
+    config: &TemperatureLimiterConfig,
+    state: &mut TemperatureLimiterState,
+    saved: &mut Option<LoadLimiterSaved>,
+    other_active: bool,
+    full_hold_active: bool,
     reassert_pause: bool,
 ) -> Option<Vec<RegisterWrite>> {
     let release = |state: &mut TemperatureLimiterState,
@@ -1282,7 +1380,7 @@ pub(crate) fn check_temperature_limiter_after_automation(
     if !config.enabled {
         return if state.is_actively_pausing() {
             if matches!(state, TemperatureLimiterState::PausedFromRestart)
-                && snap.battery_mode == BatteryMode::Eco
+                && reserve_pause_restored(snap, saved)
                 && !other_active
             {
                 *saved = None;
@@ -1312,7 +1410,10 @@ pub(crate) fn check_temperature_limiter_after_automation(
                         });
                     }
                     *state = TemperatureLimiterState::Paused;
-                    return Some(discharge_pause_writes(snap.device_type, 100));
+                    return Some(discharge_pause_writes(
+                        snap.device_type,
+                        fallback_pause_reserve(snap),
+                    ));
                 } else {
                     *state = TemperatureLimiterState::HighPending { consecutive: 1 };
                 }
@@ -1333,7 +1434,10 @@ pub(crate) fn check_temperature_limiter_after_automation(
                         threshold = config.high_threshold,
                         "Temperature limiter: pausing battery discharge"
                     );
-                    return Some(discharge_pause_writes(snap.device_type, 100));
+                    return Some(discharge_pause_writes(
+                        snap.device_type,
+                        fallback_pause_reserve(snap),
+                    ));
                 }
             } else {
                 *state = TemperatureLimiterState::Idle;
@@ -1346,17 +1450,20 @@ pub(crate) fn check_temperature_limiter_after_automation(
                 }
                 *state = TemperatureLimiterState::CoolingPending { consecutive: 1 };
             }
-            if reassert_pause || snap.battery_mode != BatteryMode::EcoPaused {
+            if reassert_pause || !fallback_pause_applied(snap, full_hold_active) {
                 // Reassert after a discharge write earlier in this poll because
                 // the snapshot predates that write and cannot reflect it yet.
-                return Some(discharge_pause_writes(snap.device_type, 100));
+                return Some(discharge_pause_writes(
+                    snap.device_type,
+                    fallback_pause_reserve(snap),
+                ));
             }
         }
         TemperatureLimiterState::PausedFromRestart => {
             if temperature <= config.recovery_threshold {
                 if other_active {
                     *state = TemperatureLimiterState::Idle;
-                } else if snap.battery_mode == BatteryMode::Eco {
+                } else if reserve_pause_restored(snap, saved) {
                     *saved = None;
                     *state = TemperatureLimiterState::Idle;
                 } else {
@@ -1366,8 +1473,11 @@ pub(crate) fn check_temperature_limiter_after_automation(
                 }
             } else {
                 *state = TemperatureLimiterState::Paused;
-                if reassert_pause || snap.battery_mode != BatteryMode::EcoPaused {
-                    return Some(discharge_pause_writes(snap.device_type, 100));
+                if reassert_pause || !fallback_pause_applied(snap, full_hold_active) {
+                    return Some(discharge_pause_writes(
+                        snap.device_type,
+                        fallback_pause_reserve(snap),
+                    ));
                 }
             }
         }
@@ -1385,8 +1495,11 @@ pub(crate) fn check_temperature_limiter_after_automation(
             } else if temperature >= config.high_threshold {
                 *state = TemperatureLimiterState::Paused;
             }
-            if reassert_pause || snap.battery_mode != BatteryMode::EcoPaused {
-                return Some(discharge_pause_writes(snap.device_type, 100));
+            if reassert_pause || !fallback_pause_applied(snap, full_hold_active) {
+                return Some(discharge_pause_writes(
+                    snap.device_type,
+                    fallback_pause_reserve(snap),
+                ));
             }
         }
     }
@@ -1420,18 +1533,10 @@ impl DispatchHoldState {
     }
 }
 
-/// Unconfirmed pause attempts sent back to back before the hold backs off.
-const DISPATCH_HOLD_FAST_ATTEMPTS: u32 = 2;
-/// How long the hold waits between pause attempts once it has backed off.
-pub(crate) const DISPATCH_HOLD_RETRY_SECS: i64 = 5 * 60;
-/// How long a pause may go unconfirmed before the hold calls it failing. The
-/// sanitizer accepts a new battery mode only on its second read, and a
-/// sanitized re-poll can follow a write within seconds, so a pause that has
-/// landed can still read as unconfirmed after two attempts (9 Nov, 33 s).
-const DISPATCH_HOLD_CONFIRM_SECS: i64 = 90;
-/// Battery discharge (W) above which a failing hold alerts; below it the
-/// battery is idle or charging and can't be feeding the car.
-const DISPATCH_HOLD_ALERT_DISCHARGE_W: i32 = 100;
+/// Retry/confirmation bookkeeping for the shared native pause. The legacy
+/// name is kept for the dispatch-hold tests and call sites that predate the
+/// shared record (issue #529).
+pub use crate::inverter::native_pause::NativePauseRetry as DispatchHoldRetry;
 
 /// Whether one of the inverter's charge slots is charging the battery now:
 /// charging enabled and the inverter's clock inside a slot.
@@ -1471,181 +1576,7 @@ pub(crate) fn dispatch_hold_left_to_charge_slot(
         && *state == DispatchHoldState::Idle
         && charge_slot_protects_battery(snap, inverter_minute)
 }
-/// How long the restore after a smart charge is retried before HEM alerts and
-/// stops, leaving the battery as it is. Retrying for good would keep the hold
-/// owning the battery, and refusing the user's own commands, indefinitely.
-pub(crate) const DISPATCH_HOLD_RESTORE_GIVE_UP_SECS: i64 = 15 * 60;
 
-/// Whether the inverter is taking the dispatch hold's pause (issue #431).
-///
-/// An AIO behind a Gateway timed out on every reserve = 100 write; re-sending
-/// the whole pause every poll stretched each poll to about 30 s for the whole
-/// dispatch. After two attempts that read-back hasn't confirmed, the hold
-/// reports itself as failing and tries again every five minutes. Reset at the
-/// start of each dispatch and whenever the hold stops holding.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct DispatchHoldRetry {
-    /// Pause attempts sent since read-back last showed the pause.
-    pub(crate) unconfirmed: u32,
-    /// Snapshot time (Unix seconds) of the last pause attempt.
-    pub(crate) last_sent: Option<i64>,
-    /// Snapshot time of the first attempt read-back hasn't confirmed yet.
-    pub(crate) first_unconfirmed: Option<i64>,
-    /// The pause hasn't read back after repeated attempts.
-    pub(crate) failing: bool,
-    /// The failure has been notified during this dispatch.
-    pub(crate) notified: bool,
-    /// Consecutive readings from an inverter other than the one an AIO
-    /// native pause was captured on.
-    pub(crate) foreign_readings: u32,
-    /// When an AIO hold last started going without a usable HR 318-320
-    /// read: none to capture before it starts, or none to confirm its pause
-    /// once it holds. Failing once that lasts [`DISPATCH_HOLD_RETRY_SECS`].
-    pub(crate) unread_since: Option<i64>,
-    /// When the restore after a smart charge started (either path); it is
-    /// given up [`DISPATCH_HOLD_RESTORE_GIVE_UP_SECS`] later.
-    pub(crate) restore_started: Option<i64>,
-    /// What to put back by hand, set when the restore was given up and taken
-    /// once by the poll loop to alert.
-    pub(crate) gave_up: Option<String>,
-}
-
-impl DispatchHoldRetry {
-    /// The inverter isn't taking the pause.
-    pub fn failing(&self) -> bool {
-        self.failing
-    }
-
-    /// Time the restore after a smart charge: starts it on the first call and
-    /// says whether it has now gone on for
-    /// [`DISPATCH_HOLD_RESTORE_GIVE_UP_SECS`]. A clock that stepped back
-    /// starts the wait again.
-    fn restore_timed_out(&mut self, now: i64) -> bool {
-        let started = match self.restore_started {
-            Some(started) if started <= now => started,
-            _ => {
-                self.restore_started = Some(now);
-                now
-            }
-        };
-        now - started >= DISPATCH_HOLD_RESTORE_GIVE_UP_SECS
-    }
-
-    /// The restore was given up this poll: what the user should put back.
-    pub(crate) fn take_gave_up(&mut self) -> Option<String> {
-        self.gave_up.take()
-    }
-
-    /// An AIO hold has gone five minutes without a usable reading. Read
-    /// with the hold Idle, it never had one to save and hasn't paused.
-    pub fn cannot_start(&self) -> bool {
-        self.failing && self.unread_since.is_some()
-    }
-
-    /// True once per dispatch, the first time the pause is failing.
-    pub(crate) fn take_notification(&mut self) -> bool {
-        let due = self.failing && !self.notified;
-        if due {
-            self.notified = true;
-        }
-        due
-    }
-
-    /// [`Self::take_notification`], but only while the battery is
-    /// discharging: charging or idle, it can't be feeding the car, so the
-    /// alert waits (and still goes out if it starts discharging later in the
-    /// same dispatch).
-    pub(crate) fn take_notification_while_discharging(&mut self, battery_power_w: i32) -> bool {
-        battery_power_w > DISPATCH_HOLD_ALERT_DISCHARGE_W && self.take_notification()
-    }
-
-    /// Start a fresh set of attempts within the same dispatch, keeping the
-    /// foreign-inverter count and whether this dispatch has been alerted, so
-    /// one smart charge never alerts twice (fifth code review #5).
-    fn reset_attempts(&mut self) {
-        *self = Self {
-            foreign_readings: self.foreign_readings,
-            notified: self.notified,
-            ..Self::default()
-        };
-    }
-
-    /// The dispatch is over: the next one starts with no attempts and may
-    /// alert again.
-    fn end_dispatch(&mut self) {
-        *self = Self {
-            foreign_readings: self.foreign_readings,
-            ..Self::default()
-        };
-    }
-
-    /// An AIO hold has no usable HR 318-320 read this poll, so it can neither
-    /// capture nor confirm anything. After five minutes of that it reports
-    /// itself failing, as an unconfirmed pause would, rather than going
-    /// silent all dispatch. A clock that stepped back starts the wait again.
-    pub(crate) fn pause_unread(&mut self, now: i64) {
-        let since = match self.unread_since {
-            Some(since) if since <= now => since,
-            _ => {
-                self.unread_since = Some(now);
-                now
-            }
-        };
-        if now - since >= DISPATCH_HOLD_RETRY_SECS && !self.failing {
-            self.failing = true;
-            tracing::warn!(
-                "Dispatch hold: nothing usable to pause with for 5 minutes (no fresh reading, or it couldn't be saved); the battery may not be paused"
-            );
-        }
-    }
-
-    fn record_attempt(&mut self, at: i64) {
-        if self.unconfirmed == 0 {
-            self.first_unconfirmed = Some(at);
-        }
-        self.unconfirmed = self.unconfirmed.saturating_add(1);
-        self.last_sent = Some(at);
-    }
-
-    /// Read-back showed the pause.
-    fn confirmed(&mut self) {
-        self.unconfirmed = 0;
-        self.first_unconfirmed = None;
-        self.failing = false;
-    }
-
-    /// Whether the pause should now count as failing: two attempts and
-    /// [`DISPATCH_HOLD_CONFIRM_SECS`] without read-back showing it. A clock
-    /// that stepped back starts the wait again.
-    fn pause_overdue(&mut self, now: i64) -> bool {
-        if self.unconfirmed < DISPATCH_HOLD_FAST_ATTEMPTS {
-            return false;
-        }
-        let first = match self.first_unconfirmed {
-            Some(first) if first <= now => first,
-            _ => {
-                self.first_unconfirmed = Some(now);
-                now
-            }
-        };
-        now - first >= DISPATCH_HOLD_CONFIRM_SECS
-    }
-
-    /// Whether a pause attempt is due now. A clock that stepped back retries
-    /// at once rather than waiting out the step.
-    fn attempt_due(&self, now: i64) -> bool {
-        if self.unconfirmed < DISPATCH_HOLD_FAST_ATTEMPTS {
-            return true;
-        }
-        match self.last_sent {
-            Some(sent) => now < sent || now - sent >= DISPATCH_HOLD_RETRY_SECS,
-            None => true,
-        }
-    }
-}
-
-/// [`check_dispatch_hold_with_retry`] without back-off: every poll that
-/// doesn't read back the pause re-sends it.
 #[cfg(test)]
 pub(crate) fn check_dispatch_hold(
     snap: &InverterSnapshot,
@@ -1756,7 +1687,9 @@ pub(crate) fn check_dispatch_hold_with_retry(
                 retry.restore_started = None;
                 return None;
             }
-            if *state == DispatchHoldState::Releasing && snap.battery_mode == BatteryMode::Eco {
+            // Plain Eco is not enough: a reserve still at the SOC (a limiter's
+            // pause) decodes as Eco too (code review, 11 Dec, 2nd round, #5).
+            if *state == DispatchHoldState::Releasing && reserve_pause_restored(snap, saved) {
                 *saved = None;
                 *state = DispatchHoldState::Idle;
                 retry.restore_started = None;
@@ -1791,139 +1724,23 @@ pub(crate) fn check_dispatch_hold_with_retry(
 // Native dispatch pause on the single-phase All-in-Ones (issue #431)
 // ---------------------------------------------------------------------------
 
-/// HR 318 value that pauses discharge only: the hold's pause whatever was
-/// there before, so charging (Force Charge, a charge slot) still works during
-/// a dispatch. A charge-cap pause it replaces comes back with the restore.
-const PAUSE_DISCHARGE: u16 = 2;
-/// HR 318 value that pauses charge and discharge.
-const PAUSE_BOTH: u16 = 3;
-/// The all-day pause window the hold writes to HR 319/320.
-const NATIVE_WINDOW: (u16, u16) = (0, 2359);
-/// Consecutive readings from another inverter before a capture is dropped,
-/// so one misread serial can't orphan the pause.
-const NATIVE_FOREIGN_READINGS: u32 = 3;
-
 /// Whether the dispatch hold pauses this model with HR 318 instead of a 100%
-/// reserve. An AIO in #431 timed out on every reserve = 100 write while it
-/// took a low reserve at once, so the single-phase All-in-Ones use their own
-/// pause (mode 2 with an all-day window), as GivTCP's pause does.
-pub(crate) fn uses_native_dispatch_pause(device: DeviceType) -> bool {
-    matches!(
-        device,
-        DeviceType::AllInOne6kW | DeviceType::AllInOne3_6kW | DeviceType::AllInOne5kW
-    )
-}
-
-/// The HR 318-320 the dispatch hold found on an AIO before pausing it, and
-/// the inverter it found them on. Persisted before the first pause write and
-/// kept until a fresh read shows them back, so a restart can always finish
-/// the restore.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct DispatchHoldNative {
-    pub inverter_serial: String,
-    pub device_type_code: String,
-    /// HR 318 before the hold's write: 0, 1 for the charge cap's pause, or
-    /// 2/3 with a window that didn't cover the whole day.
-    pub prior_mode: u16,
-    /// HR 319 before the hold's write.
-    pub prior_slot_start: u16,
-    /// HR 320 before the hold's write.
-    pub prior_slot_end: u16,
-}
-
-impl DispatchHoldNative {
-    fn holding(&self) -> (u16, u16, u16) {
-        (PAUSE_DISCHARGE, NATIVE_WINDOW.0, NATIVE_WINDOW.1)
-    }
-
-    fn prior(&self) -> (u16, u16, u16) {
-        (self.prior_mode, self.prior_slot_start, self.prior_slot_end)
-    }
-
-    /// The window before the mode, so the pause never applies to the old
-    /// window.
-    fn pause_writes(&self) -> Vec<RegisterWrite> {
-        vec![
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_SLOT_1_START,
-                value: NATIVE_WINDOW.0,
-            },
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_SLOT_1_END,
-                value: NATIVE_WINDOW.1,
-            },
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_MODE,
-                value: PAUSE_DISCHARGE,
-            },
-        ]
-    }
-
-    /// The mode first, so the all-day pause ends before the window changes.
-    fn restore_writes(&self) -> Vec<RegisterWrite> {
-        vec![
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_MODE,
-                value: self.prior_mode,
-            },
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_SLOT_1_START,
-                value: self.prior_slot_start,
-            },
-            RegisterWrite {
-                address: HR_BATTERY_PAUSE_SLOT_1_END,
-                value: self.prior_slot_end,
-            },
-        ]
-    }
-
-    /// The serial identifies the inverter, as for the Force baselines; a
-    /// same-serial code change is still this AIO and must keep its restore.
-    fn matches(&self, snap: &InverterSnapshot) -> bool {
-        self.inverter_serial == snap.inverter_serial
-    }
-}
-
-/// HR 318-320 in words, for what to put back by hand.
-fn describe_pause_registers((mode, start, end): (u16, u16, u16)) -> String {
-    let time = |hhmm: u16| format!("{:02}:{:02}", hhmm / 100, hhmm % 100);
-    match mode {
-        0 => "off".to_string(),
-        1 => format!("pause charging from {} to {}", time(start), time(end)),
-        2 => format!("pause discharging from {} to {}", time(start), time(end)),
-        3 => format!(
-            "pause charging and discharging from {} to {}",
-            time(start),
-            time(end)
-        ),
-        other => format!("mode {other} from {} to {}", time(start), time(end)),
-    }
-}
-
-/// HR 318-320 from this poll's own read, or `None` when stale or unread.
-fn fresh_pause_registers(snap: &InverterSnapshot) -> Option<(u16, u16, u16)> {
-    if snap.battery_pause_registers_observed_at != Some(snap.timestamp) {
-        return None;
-    }
-    Some((
-        snap.battery_pause_mode_raw?,
-        snap.battery_pause_slot_start_raw?,
-        snap.battery_pause_slot_end_raw?,
-    ))
-}
-
-/// Whether HR 318-320 hold values the inverter could have been set to, so
-/// they are safe to save and write back: a mode of 0-3 and two real times.
-pub(crate) fn valid_pause_registers((mode, start, end): (u16, u16, u16)) -> bool {
-    let valid_hhmm = |value| crate::modbus::registers::decode_hhmm(value).is_some();
-    mode <= PAUSE_BOTH && valid_hhmm(start) && valid_hhmm(end)
+/// reserve. An AIO in #431 timed out on every reserve = 100 write, and on
+/// every model the reserve = 100 hold trickle-charged the battery (#529), so
+/// the hold uses the shared native record wherever HR 318 works (#529 phase
+/// 4), as the limiters do. Only models without it keep the reserve fallback.
+pub(crate) fn uses_native_dispatch_pause(device: DeviceType, arm_fw: u16) -> bool {
+    device.pauses_battery_natively(arm_fw)
 }
 
 /// The dispatch hold on an All-in-One, with HR 318 instead of the shared
-/// reserve pause. Same start rule, back-off and restore-until-confirmed as
-/// [`check_dispatch_hold_with_retry`]; the restore puts back exactly the HR
-/// 318-320 captured in `record`. Only a fresh read confirms anything; a
-/// stale one sends no pause and counts no attempt.
+/// reserve pause (issue #431).
+///
+/// Kept as a thin wrapper over [`crate::inverter::native_pause::apply`] so the
+/// issue #431 tests and the call sites that predate the shared record keep
+/// their shape. The poll loop uses the shared record directly, where the load
+/// limiter can join the same owner bit (issue #529).
+#[cfg(test)]
 pub(crate) fn check_native_dispatch_hold(
     snap: &InverterSnapshot,
     in_dispatch: bool,
@@ -1933,164 +1750,40 @@ pub(crate) fn check_native_dispatch_hold(
     other_active: bool,
     reassert_pause: bool,
 ) -> Option<Vec<RegisterWrite>> {
-    if let Some(capture) = record.as_ref() {
-        if capture.matches(snap) {
-            retry.foreign_readings = 0;
-        } else {
-            if snap.inverter_serial.is_empty() {
-                return None;
-            }
-            retry.foreign_readings = retry.foreign_readings.saturating_add(1);
-            if retry.foreign_readings < NATIVE_FOREIGN_READINGS {
-                return None;
-            }
-            tracing::warn!(
-                captured_on = %capture.inverter_serial,
-                "Dispatch hold: connected to a different inverter; dropping the pause it saved"
-            );
-            *record = None;
-            *retry = DispatchHoldRetry::default();
-            *state = DispatchHoldState::Idle;
-            return None;
-        }
-    }
-    let fresh = fresh_pause_registers(snap);
-
-    if in_dispatch {
-        let Some(capture) = record.as_ref() else {
-            // Starting. Same rule as the reserve pause: plain Eco, or joining
-            // a pause another HEM owner holds.
-            if !other_active && snap.battery_mode != BatteryMode::Eco {
-                tracing::debug!(
-                    mode = ?snap.battery_mode,
-                    "Dispatch hold: smart charging running, but the battery is not in plain Eco; leaving it alone"
-                );
-                retry.reset_attempts();
-                return None;
-            }
-            // A stale read, or a corrupt one the restore would write back
-            // (third code review #1, #4), or one from an inverter it can't
-            // name, whose capture would later look foreign and be dropped
-            // with the pause still on (fifth code review #2): send nothing,
-            // and say so if it lasts.
-            let Some((mode, start, end)) = fresh
-                .filter(|r| valid_pause_registers(*r))
-                .filter(|_| !snap.inverter_serial.is_empty())
-            else {
-                retry.pause_unread(snap.timestamp);
-                return None;
-            };
-            if matches!(mode, PAUSE_DISCHARGE | PAUSE_BOTH) && (start, end) == NATIVE_WINDOW {
-                // A remote pause already stops discharge all day. A part-day
-                // window (Timed Discharge) or an empty one doesn't, so those
-                // are captured and paused over like any other.
-                tracing::debug!(
-                    mode,
-                    "Dispatch hold: the battery pause is already set all day; leaving it alone"
-                );
-                retry.reset_attempts();
-                return None;
-            }
-            let capture = DispatchHoldNative {
-                inverter_serial: snap.inverter_serial.clone(),
-                device_type_code: snap.device_type_code.clone(),
-                prior_mode: mode,
-                prior_slot_start: start,
-                prior_slot_end: end,
-            };
-            let writes = capture.pause_writes();
-            *record = Some(capture);
-            retry.reset_attempts();
-            *state = DispatchHoldState::Holding;
-            retry.record_attempt(snap.timestamp);
-            tracing::info!(
-                "Dispatch hold: smart charging started, pausing battery discharge (HR 318)"
-            );
-            return Some(writes);
-        };
-        if *state != DispatchHoldState::Holding {
-            // Back to holding after a restore or a restart: a new smart
-            // charge, so its failures may alert again.
-            retry.end_dispatch();
-            *state = DispatchHoldState::Holding;
-        }
-        // A stale read can't confirm or refuse anything: wait for a fresh
-        // one, but not silently (fourth code review #1). Once that has lasted
-        // five minutes, the pause is re-sent on the back-off in case the first
-        // write was lost too.
-        let Some(registers) = fresh else {
-            retry.pause_unread(snap.timestamp);
-            if retry.failing && retry.attempt_due(snap.timestamp) {
-                retry.record_attempt(snap.timestamp);
-                return Some(capture.pause_writes());
-            }
-            return None;
-        };
-        retry.unread_since = None;
-        if registers == capture.holding() {
-            retry.confirmed();
-            return reassert_pause.then(|| capture.pause_writes());
-        }
-        if !retry.failing && retry.pause_overdue(snap.timestamp) {
-            retry.failing = true;
-            tracing::warn!(
-                ?registers,
-                "Dispatch hold: the inverter isn't taking the pause; retrying every 5 minutes"
-            );
-        }
-        if reassert_pause || retry.attempt_due(snap.timestamp) {
-            retry.record_attempt(snap.timestamp);
-            return Some(capture.pause_writes());
-        }
-        return None;
-    }
-
-    let Some(capture) = record.as_ref() else {
-        retry.end_dispatch();
-        *state = DispatchHoldState::Idle;
-        return None;
+    use crate::inverter::native_pause::{
+        apply, NativePauseHold, NativePauseRequest, OWNER_DISCHARGE,
     };
-    if fresh == Some(capture.prior()) {
-        *record = None;
-        retry.end_dispatch();
-        *state = DispatchHoldState::Idle;
-        return None;
+
+    let mut hold = record
+        .take()
+        .map(|legacy| NativePauseHold::from_legacy_dispatch(&legacy));
+    // The hold only starts from plain Eco, or when joining a pause another HEM
+    // owner holds; it never over another controller's own pause.
+    let start_allowed = other_active || snap.battery_mode == BatteryMode::Eco;
+    let mut request = NativePauseRequest {
+        owners: if in_dispatch && start_allowed {
+            OWNER_DISCHARGE
+        } else {
+            0
+        },
+        start_allowed,
+        reassert: reassert_pause,
+        replace_reserve: None,
+        dispatch_hold: in_dispatch,
+        hold_still: false,
+        prior: None,
+    };
+    if !in_dispatch {
+        request.release(OWNER_DISCHARGE);
     }
-    if *state != DispatchHoldState::Releasing {
-        // The dispatch just ended: restore at once, whatever the read.
-        if *state == DispatchHoldState::Holding {
-            tracing::info!(
-                "Dispatch hold: smart charging ended, restoring the battery pause settings"
-            );
-        }
-        *state = DispatchHoldState::Releasing;
-        retry.end_dispatch();
-        retry.record_attempt(snap.timestamp);
-        retry.restore_timed_out(snap.timestamp);
-        return Some(capture.restore_writes());
-    }
-    // Retried, with the pause's back-off (an AIO that times out on these
-    // writes would otherwise stall every poll), until a fresh read confirms
-    // it, or for 15 minutes: then HEM alerts with what to put back and lets
-    // go, so a restore that won't land can't own the battery or refuse the
-    // user's commands for good.
-    if retry.restore_timed_out(snap.timestamp) {
-        let detail = describe_pause_registers(capture.prior());
-        tracing::warn!(
-            registers = ?fresh,
-            "Dispatch hold: the inverter didn't take the restore in 15 minutes; giving up"
-        );
-        *record = None;
-        *state = DispatchHoldState::Idle;
-        retry.gave_up = Some(detail);
-        return None;
-    }
-    fresh?;
-    if retry.attempt_due(snap.timestamp) {
-        retry.record_attempt(snap.timestamp);
-        return Some(capture.restore_writes());
-    }
-    None
+    let outcome = apply(snap, &mut hold, retry, request, snap.timestamp);
+    *record = hold.as_ref().and_then(NativePauseHold::to_legacy_dispatch);
+    *state = match (hold.is_some(), in_dispatch) {
+        (true, true) => DispatchHoldState::Holding,
+        (true, false) => DispatchHoldState::Releasing,
+        (false, _) => DispatchHoldState::Idle,
+    };
+    (!outcome.writes.is_empty()).then_some(outcome.writes)
 }
 
 /// Label of the dispatch hold's writes from [`evaluate_pause_limiters`]. The
@@ -2098,19 +1791,346 @@ pub(crate) fn check_native_dispatch_hold(
 /// arbiter owner, so it must be this constant on both sides.
 pub(crate) const DISPATCH_HOLD_LABEL: &str = "Dispatch hold";
 
+/// Label of the load limiter's native HR 318 writes. Kept apart from its
+/// reserve-path "Load limiter" writes: only the native batch depends on the
+/// record being saved first, so only it may be dropped when that save fails.
+pub(crate) const NATIVE_LOAD_LIMITER_LABEL: &str = "Load limiter (native pause)";
+
+/// Label of the temperature limiter's native HR 318 writes (phase 3).
+pub(crate) const NATIVE_TEMPERATURE_LIMITER_LABEL: &str = "Temperature limiter (native pause)";
+
+/// Label of the dashboard Pause's native HR 318 writes (phase 3). The arbiter
+/// treats these as `ExplicitPause`, not `Safety`.
+pub(crate) const NATIVE_MANUAL_PAUSE_LABEL: &str = "Pause (native pause)";
+/// The charge cap's own writes to the shared record (issue #529, phase 4).
+/// They stop charging only, so they never claim discharge control.
+pub(crate) const NATIVE_CHARGE_CAP_LABEL: &str = "Charge cap (native pause)";
+
 /// The discharge pause owners, which share one Eco Paused state and one
-/// saved pre-pause reserve.
+/// saved pre-pause reserve, plus the shared native HR 318 record (issue #529).
 pub(crate) struct PauseLimiters<'a> {
     pub temperature_config: &'a TemperatureLimiterConfig,
     pub temperature_state: &'a mut TemperatureLimiterState,
     pub load_config: &'a LoadLimiterConfig,
     pub load_state: &'a mut LoadLimiterState,
     pub dispatch_state: &'a mut DispatchHoldState,
+    /// Retry bookkeeping for the reserve-path dispatch hold (off the AIO).
     pub dispatch_retry: &'a mut DispatchHoldRetry,
-    /// The AIO native pause's capture (issue #431); `None` on the reserve
-    /// pause.
-    pub dispatch_native: &'a mut Option<DispatchHoldNative>,
+    /// Retry/confirmation bookkeeping for the shared native record. Kept
+    /// apart from the reserve hold's: both can hold at once off the AIO, and
+    /// sharing let the hold's per-poll reset wipe the record's back-off and
+    /// give-up (review, 10 Dec, #1).
+    pub native_retry: &'a mut crate::inverter::native_pause::NativePauseRetry,
+    /// The shared HR 318-320 capture (issues #431 and #529); `None` while the
+    /// reserve pause is in use.
+    pub native_hold: &'a mut Option<NativePauseHold>,
     pub saved: &'a mut Option<LoadLimiterSaved>,
+    /// The dashboard Pause holds the shared native pause until Resume (phase
+    /// 3). Only ever set on a model with HR 318.
+    pub manual_pause: bool,
+    /// The authenticated external pause (or dashboard Timed Discharge) owns
+    /// HR 318 this poll. The limiters stand down to the reserve path rather
+    /// than writing a second owner; phase 4 folds that path into the record.
+    pub external_pause: bool,
+    /// The charge cap's wish for the record's charge owner (issue #529, phase
+    /// 4), decided earlier in the poll.
+    pub charge: crate::inverter::charge_cap::ChargeCapRequest,
+    /// HR 318-320 that Force Discharge or calibration lifted and will put
+    /// back: a capture meanwhile owes these back (code review, 11 Dec, #4).
+    pub borrowed_prior: Option<(u16, u16, u16)>,
+    /// Set when the record found the cap's charge-only pause replaced by
+    /// another controller's, so the cap can say it is blocked.
+    pub charge_blocked: &'a mut bool,
+}
+
+/// What the native load-limiter state machine wants this poll.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NativeLoadDecision {
+    /// Not pausing.
+    Idle,
+    /// This owner wants the shared discharge pause.
+    Want,
+    /// Release this owner; the native record restores when no owner remains.
+    Release,
+}
+
+/// Load-limiter transitions on the shared native pause.
+///
+/// Mirrors [`check_load_limiter_at`] but asks the shared record whether the
+/// pause is applied or restored instead of reading `BatteryMode::EcoPaused`.
+/// `can_start` is false when another mechanism owns the pause or the battery is
+/// not in a mode HEM may pause from; the high-load countdown then waits instead
+/// of claiming a pause that never went out.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn advance_load_limiter_native(
+    snap: &InverterSnapshot,
+    config: &LoadLimiterConfig,
+    state: &mut LoadLimiterState,
+    poll_interval_secs: u64,
+    now_minutes: u16,
+    _paused: bool,
+    restored: bool,
+    other_active: bool,
+    can_start: bool,
+) -> NativeLoadDecision {
+    if !config.enabled {
+        if state.is_actively_pausing() {
+            tracing::info!(
+                other_active,
+                "Load limiter: disabled while active, releasing native pause ownership"
+            );
+            *state = LoadLimiterState::Idle;
+            return NativeLoadDecision::Release;
+        }
+        *state = LoadLimiterState::Idle;
+        return NativeLoadDecision::Idle;
+    }
+
+    let start_mins = config.start_hour as u16 * 60 + config.start_minute as u16;
+    let end_mins = config.end_hour as u16 * 60 + config.end_minute as u16;
+    let in_window = if start_mins == 0 && end_mins == 0 {
+        true
+    } else if end_mins <= start_mins {
+        now_minutes >= start_mins || now_minutes < end_mins
+    } else {
+        now_minutes >= start_mins && now_minutes < end_mins
+    };
+    if !in_window {
+        if state.is_actively_pausing() {
+            tracing::info!(
+                other_active,
+                "Load limiter: outside activation window, releasing native pause ownership"
+            );
+            *state = LoadLimiterState::Idle;
+            return NativeLoadDecision::Release;
+        }
+        *state = LoadLimiterState::Idle;
+        return NativeLoadDecision::Idle;
+    }
+
+    let home_power = snap.home_power;
+    let threshold = config.threshold_w as i32;
+    let debounce_count = if poll_interval_secs == 0 {
+        config.trigger_delay_minutes
+    } else {
+        (config.trigger_delay_minutes as u64 * 60).div_ceil(poll_interval_secs) as u32
+    };
+
+    let decision = match state {
+        LoadLimiterState::Idle => {
+            if home_power > threshold {
+                tracing::info!(
+                    home_power,
+                    threshold,
+                    "Load limiter: home load above threshold - counting (native pause)"
+                );
+                *state = LoadLimiterState::HighLoadPending { consecutive: 1 };
+            }
+            NativeLoadDecision::Idle
+        }
+        LoadLimiterState::HighLoadPending { consecutive } => {
+            if home_power > threshold {
+                *consecutive += 1;
+                if *consecutive >= debounce_count && can_start {
+                    tracing::info!(
+                        home_power,
+                        threshold,
+                        "Load limiter: pausing battery discharge (HR 318)"
+                    );
+                    *state = LoadLimiterState::Paused;
+                    NativeLoadDecision::Want
+                } else {
+                    NativeLoadDecision::Idle
+                }
+            } else {
+                tracing::info!(
+                    home_power,
+                    threshold,
+                    consecutive,
+                    "Load limiter: load dropped below threshold, resetting count"
+                );
+                *state = LoadLimiterState::Idle;
+                NativeLoadDecision::Idle
+            }
+        }
+        LoadLimiterState::Paused => {
+            if home_power <= threshold {
+                tracing::info!(
+                    home_power,
+                    threshold,
+                    "Load limiter: load below threshold - counting (native pause)"
+                );
+                *state = LoadLimiterState::LowLoadPending { consecutive: 1 };
+            }
+            NativeLoadDecision::Want
+        }
+        LoadLimiterState::PausedFromRestart => {
+            if restored {
+                tracing::info!("Load limiter: post-crash - native pause already restored");
+                *state = LoadLimiterState::Idle;
+                NativeLoadDecision::Idle
+            } else if home_power <= threshold {
+                if other_active {
+                    *state = LoadLimiterState::Idle;
+                    NativeLoadDecision::Idle
+                } else {
+                    tracing::info!(
+                        home_power,
+                        "Load limiter: post-crash - load below threshold, releasing native pause"
+                    );
+                    // Like every other release: the record (if any) restores
+                    // itself; staying here returned Release forever when
+                    // there was nothing to restore (review, 10 Dec, #5).
+                    *state = LoadLimiterState::Idle;
+                    NativeLoadDecision::Release
+                }
+            } else {
+                tracing::info!(
+                    home_power,
+                    threshold,
+                    "Load limiter: post-crash - load still high, staying paused"
+                );
+                *state = LoadLimiterState::Paused;
+                NativeLoadDecision::Want
+            }
+        }
+        LoadLimiterState::LowLoadPending { consecutive } => {
+            if home_power <= threshold {
+                *consecutive += 1;
+                if *consecutive >= debounce_count {
+                    tracing::info!(
+                        consecutive = *consecutive,
+                        other_active,
+                        "Load limiter: load recovered, releasing native pause ownership"
+                    );
+                    *state = LoadLimiterState::Idle;
+                    NativeLoadDecision::Release
+                } else {
+                    NativeLoadDecision::Want
+                }
+            } else {
+                tracing::info!(
+                    home_power,
+                    threshold,
+                    consecutive,
+                    "Load limiter: load rose above threshold, staying paused"
+                );
+                *state = LoadLimiterState::Paused;
+                NativeLoadDecision::Want
+            }
+        }
+    };
+    // An active state keeps the owner bit until it explicitly releases, even
+    // when its own read-back is already confirmed and no write is due.
+    if decision == NativeLoadDecision::Idle && state.is_actively_pausing() {
+        NativeLoadDecision::Want
+    } else {
+        decision
+    }
+}
+
+/// Temperature-limiter transitions on the shared native pause (issue #529,
+/// phase 3). The record confirms, reasserts and restores; this only says
+/// whether the limiter wants the discharge pause. It is a safety owner and
+/// pauses from any mode, like its reserve path.
+pub(crate) fn advance_temperature_limiter_native(
+    snap: &InverterSnapshot,
+    config: &TemperatureLimiterConfig,
+    state: &mut TemperatureLimiterState,
+) -> NativeLoadDecision {
+    if !config.enabled {
+        let was_active = state.is_actively_pausing();
+        *state = TemperatureLimiterState::Idle;
+        return if was_active {
+            NativeLoadDecision::Release
+        } else {
+            NativeLoadDecision::Idle
+        };
+    }
+    let temperature = snap.inverter_temperature;
+    if !temperature.is_finite() {
+        return if state.is_actively_pausing() {
+            NativeLoadDecision::Want
+        } else {
+            NativeLoadDecision::Idle
+        };
+    }
+    let start = |state: &mut TemperatureLimiterState| {
+        tracing::warn!(
+            temperature,
+            threshold = config.high_threshold,
+            "Temperature limiter: pausing battery discharge (HR 318)"
+        );
+        *state = TemperatureLimiterState::Paused;
+        NativeLoadDecision::Want
+    };
+    let release = |state: &mut TemperatureLimiterState| {
+        tracing::info!(
+            temperature,
+            threshold = config.recovery_threshold,
+            "Temperature limiter: cooled, releasing native pause ownership"
+        );
+        *state = TemperatureLimiterState::Idle;
+        NativeLoadDecision::Release
+    };
+    match state {
+        TemperatureLimiterState::Idle => {
+            if temperature < config.high_threshold {
+                NativeLoadDecision::Idle
+            } else if config.confirmation_readings <= 1 {
+                start(state)
+            } else {
+                *state = TemperatureLimiterState::HighPending { consecutive: 1 };
+                NativeLoadDecision::Idle
+            }
+        }
+        TemperatureLimiterState::HighPending { consecutive } => {
+            if temperature < config.high_threshold {
+                *state = TemperatureLimiterState::Idle;
+                NativeLoadDecision::Idle
+            } else {
+                *consecutive += 1;
+                if *consecutive >= config.confirmation_readings {
+                    start(state)
+                } else {
+                    NativeLoadDecision::Idle
+                }
+            }
+        }
+        TemperatureLimiterState::Paused => {
+            if temperature > config.recovery_threshold {
+                NativeLoadDecision::Want
+            } else if config.confirmation_readings <= 1 {
+                release(state)
+            } else {
+                *state = TemperatureLimiterState::CoolingPending { consecutive: 1 };
+                NativeLoadDecision::Want
+            }
+        }
+        TemperatureLimiterState::PausedFromRestart => {
+            if temperature <= config.recovery_threshold {
+                release(state)
+            } else {
+                *state = TemperatureLimiterState::Paused;
+                NativeLoadDecision::Want
+            }
+        }
+        TemperatureLimiterState::CoolingPending { consecutive } => {
+            if temperature <= config.recovery_threshold {
+                *consecutive += 1;
+                if *consecutive >= config.confirmation_readings {
+                    release(state)
+                } else {
+                    NativeLoadDecision::Want
+                }
+            } else {
+                if temperature >= config.high_threshold {
+                    *state = TemperatureLimiterState::Paused;
+                }
+                NativeLoadDecision::Want
+            }
+        }
+    }
 }
 
 /// One poll of every discharge pause owner. Returns the writes to issue, in
@@ -2128,6 +2148,10 @@ pub(crate) fn evaluate_pause_limiters(
     now_minutes: u16,
     reassert_pause: bool,
 ) -> Vec<(&'static str, Vec<RegisterWrite>)> {
+    use crate::inverter::native_pause::{
+        apply, is_applied, is_restored, NativePauseRequest, OWNER_CHARGE, OWNER_DISCHARGE,
+    };
+
     let PauseLimiters {
         temperature_config,
         temperature_state,
@@ -2135,22 +2159,66 @@ pub(crate) fn evaluate_pause_limiters(
         load_state,
         dispatch_state,
         dispatch_retry,
-        dispatch_native,
+        native_retry,
+        native_hold,
         saved,
+        manual_pause,
+        external_pause,
+        charge,
+        charge_blocked,
+        borrowed_prior,
     } = limiters;
     let load_was_active = load_state.is_actively_pausing();
-    // An AIO's native pause (HR 318) is separate from the shared reserve
-    // pause: it is never another owner of it, and never touches `saved`.
-    // A hold with no capture uses the reserve pause, so one started by an
-    // older HEM finishes the way it began.
-    let native = dispatch_native.is_some()
-        || (*dispatch_state == DispatchHoldState::Idle
-            && uses_native_dispatch_pause(snap.device_type));
-    let dispatch_was_active = dispatch_state.is_actively_pausing() && !native;
+    let temperature_was_active = temperature_state.is_actively_pausing();
+    let record_discharge = native_hold
+        .as_ref()
+        .is_some_and(|hold| hold.owners & OWNER_DISCHARGE != 0);
+    let arm_fw = snap.firmware_version.parse::<u16>().unwrap_or(0);
+    // An existing record was captured on a model with the registers. One
+    // misread firmware string must not move its owner onto the reserve path
+    // and strand it (code review #9).
+    let native_supported =
+        snap.device_type.pauses_battery_natively(arm_fw) || native_hold.is_some();
+    let load_was_native = load_was_active && record_discharge;
+    // A limiter an older HEM left pausing through the reserve finishes there:
+    // only that path puts the reserve back. The saved baseline marks it, and
+    // so does a restart onto Eco Paused with no record, from a version that
+    // saved none (code review, 11 Dec, #5). A native start still waiting for
+    // its record has neither.
+    let reserve_leftover = |restarted: bool| {
+        !record_discharge
+            && (saved.is_some() || (restarted && snap.battery_mode == BatteryMode::EcoPaused))
+    };
+    let load_on_reserve_leftover = load_was_active
+        && reserve_leftover(matches!(*load_state, LoadLimiterState::PausedFromRestart));
+    let temperature_on_reserve_leftover = temperature_was_active
+        && reserve_leftover(matches!(
+            *temperature_state,
+            TemperatureLimiterState::PausedFromRestart
+        ));
+
+    // The dispatch hold's native path belongs to the AIO models (issue #431).
+    // A record the load limiter started is not a licence for the hold to use
+    // HR 318 on a model it never did: on a Gen3 that made the hold skip its
+    // own reserve restore (code review #1).
+    // A hold already pausing with no record of its own began on the reserve
+    // (an older HEM) and finishes there, or its reserve 100 is never put
+    // back (review, 10 Dec, #6).
+    let reserve_hold_in_progress = dispatch_state.is_actively_pausing()
+        && !native_hold.as_ref().is_some_and(|hold| hold.dispatch_hold);
+    // A limiter still finishing a reserve pause keeps the hold on the
+    // reserve with it, as it keeps the temperature limiter and the dashboard
+    // Pause: a discharge owner on the record would make that limiter look
+    // native, and its saved reserve would never be put back (review, 10 Dec,
+    // #4).
+    let reserve_limiter_in_progress = load_on_reserve_leftover || temperature_on_reserve_leftover;
+    let dispatch_native =
+        native_supported && !reserve_hold_in_progress && !reserve_limiter_in_progress;
+    let dispatch_was_active = dispatch_state.is_actively_pausing() && !dispatch_native;
+
     // A charge slot charging the battery already stops it emptying into the
     // car, so the hold doesn't start; it pauses if the slot ends before the
-    // dispatch does. A hold already holding carries on: reserve 100 doesn't
-    // stop the slot charging.
+    // dispatch does. A hold already holding carries on.
     let in_dispatch =
         if dispatch_hold_left_to_charge_slot(snap, in_dispatch, dispatch_state, now_minutes) {
             tracing::debug!("Dispatch hold: a charge slot is charging the battery; not pausing");
@@ -2159,25 +2227,48 @@ pub(crate) fn evaluate_pause_limiters(
             in_dispatch
         };
 
-    let temperature = check_temperature_limiter_after_automation(
-        snap,
-        temperature_config,
-        temperature_state,
-        saved,
-        load_was_active || dispatch_was_active,
-        reassert_pause,
-    );
-    let temperature_active = temperature_state.is_actively_pausing();
-    let dispatch = if native {
-        check_native_dispatch_hold(
+    // The temperature limiter joins the shared native record like the load
+    // limiter (phase 3), on the same terms: never over a reserve pause another
+    // owner holds, and a pause it already holds through the reserve finishes
+    // there. Otherwise a model with HR 318 never pauses with the reserve
+    // (phase 5): under an external pause it waits for its record, below.
+    let load_on_reserve = load_was_active && !load_was_native;
+    let temperature_native = native_supported
+        && !dispatch_was_active
+        && !load_on_reserve_leftover
+        && !temperature_on_reserve_leftover;
+    let mut temperature_wants = false;
+    let temperature = if temperature_native {
+        temperature_wants =
+            advance_temperature_limiter_native(snap, temperature_config, temperature_state)
+                == NativeLoadDecision::Want;
+        None
+    } else {
+        check_temperature_limiter_inner(
             snap,
-            in_dispatch,
-            dispatch_state,
-            dispatch_retry,
-            dispatch_native,
-            temperature_active || load_was_active,
+            temperature_config,
+            temperature_state,
+            saved,
+            load_on_reserve || dispatch_was_active,
+            dispatch_was_active,
             reassert_pause,
         )
+    };
+    let temperature_active = temperature_state.is_actively_pausing();
+    // Only a reserve-path temperature pause shares the saved reserve.
+    let temperature_reserve_active = temperature_active && !temperature_native;
+
+    let dispatch_start_allowed = native_hold
+        .as_ref()
+        .is_some_and(|hold| hold.owners & OWNER_DISCHARGE != 0)
+        || temperature_active
+        || (load_was_active && !load_was_native)
+        || snap.battery_mode == BatteryMode::Eco;
+    // Only the AIO hold owns the native pause; elsewhere it is the reserve
+    // pause below and must not also claim HR 318.
+    let dispatch_wants = dispatch_native && in_dispatch && dispatch_start_allowed;
+    let dispatch_reserve = if dispatch_native {
+        None
     } else {
         check_dispatch_hold_with_retry(
             snap,
@@ -2185,25 +2276,170 @@ pub(crate) fn evaluate_pause_limiters(
             dispatch_state,
             dispatch_retry,
             saved,
-            temperature_active || load_was_active,
+            temperature_reserve_active || load_on_reserve,
             reassert_pause,
         )
     };
-    let dispatch_shares_reserve = dispatch_state.is_actively_pausing() && dispatch_native.is_none();
-    let load = check_load_limiter_at(
-        snap,
-        load_config,
-        load_state,
-        poll_interval_secs,
-        saved,
-        now_minutes,
-        temperature_active || dispatch_shares_reserve,
-    );
+    let dispatch_shares_reserve = dispatch_state.is_actively_pausing() && !dispatch_native;
+
+    // The native load limiter runs on every model with HR 318 (phase 5); the
+    // reserve path (with reserve = current SOC, never 100) is for the models
+    // without it, and to finish a reserve pause another owner still holds.
+    // Under an external pause or over an Eco Paused it waits natively: the
+    // record doesn't start over the external pause, and Eco Paused already
+    // stops discharge.
+    let load_native_blocked = !native_supported
+        || temperature_reserve_active
+        || dispatch_shares_reserve
+        // A limiter already pausing through the reserve (under the external
+        // pause or the temperature limiter, or before a restart) finishes
+        // there: only that path puts its saved reserve back (review, 10 Dec,
+        // #2). The saved baseline is what marks it: a native start still
+        // waiting for its record (no fresh read yet, or a save that failed)
+        // is Paused too, with nothing saved, and stays native.
+        || load_on_reserve_leftover;
+    let load_native = !load_native_blocked;
+    let mut load_wants = false;
+    let load_reserve = if load_native {
+        let paused = is_applied(snap, native_hold.as_ref());
+        let restored = is_restored(snap, native_hold.as_ref());
+        let can_start =
+            snap.battery_mode == BatteryMode::Eco || load_was_active || native_hold.is_some();
+        let decision = advance_load_limiter_native(
+            snap,
+            load_config,
+            load_state,
+            poll_interval_secs,
+            now_minutes,
+            paused,
+            restored,
+            false,
+            can_start,
+        );
+        load_wants = decision == NativeLoadDecision::Want;
+        None
+    } else {
+        check_load_limiter_inner(
+            snap,
+            load_config,
+            load_state,
+            poll_interval_secs,
+            saved,
+            now_minutes,
+            // The external pause only ever restores HR 318-320, never the
+            // reserve, so it is no co-owner of this pause (review, 10 Dec, #2).
+            temperature_reserve_active || dispatch_shares_reserve,
+            dispatch_shares_reserve,
+        )
+    };
+
+    let mut owners = 0;
+    if load_wants {
+        owners |= OWNER_DISCHARGE;
+    }
+    if dispatch_wants {
+        owners |= OWNER_DISCHARGE;
+    }
+    if temperature_wants {
+        owners |= OWNER_DISCHARGE;
+    }
+    // The dashboard Pause stays until Resume clears the flag. A reserve pause
+    // another owner holds is left to finish first, as for the load limiter.
+    let manual_wants = manual_pause
+        && native_supported
+        && !temperature_reserve_active
+        && !dispatch_shares_reserve
+        && !load_on_reserve_leftover;
+    if manual_wants {
+        owners |= OWNER_DISCHARGE;
+    }
+    let discharge_wanted = owners & OWNER_DISCHARGE != 0;
+    // The charge cap's own wish carries its start rules (only from mode 0,
+    // or joining HEM's discharge pause), so any owner may start the record.
+    if charge.wants {
+        owners |= OWNER_CHARGE;
+    }
+    let record_charge = native_hold
+        .as_ref()
+        .is_some_and(|hold| hold.owners & OWNER_CHARGE != 0);
+    // A fresh read that doesn't show HEM's pause (the 16:42/17:08 lapse) is
+    // answered by the record's own mismatch path in every active state: at
+    // once after a confirmed pause, then on the #431 back-off if the inverter
+    // keeps refusing (code review #3). `reassert` is only for a discharge
+    // command sent earlier in this poll, which the read can't show yet.
+    // An external pause owns HR 318 while it runs; keep an existing native
+    // record untouched and let it resume (or restore) when the external pause
+    // ends, and start none under it: the owners wait and start once it ends.
+    // A charge-only record waits the same way while the cap stands aside for
+    // calibration or Force Discharge's restore, which lift and put back its
+    // mode themselves (#426).
+    let record_discharge_now = native_hold
+        .as_ref()
+        .is_some_and(|hold| hold.owners & OWNER_DISCHARGE != 0);
+    let hold_still =
+        external_pause || (charge.hold_still && !discharge_wanted && !record_discharge_now);
+    let request = NativePauseRequest {
+        owners,
+        start_allowed: owners != 0 && !external_pause,
+        prior: borrowed_prior,
+        // A discharge command earlier in this poll can't have touched the
+        // cap's charge pause.
+        reassert: discharge_wanted && reassert_pause,
+        replace_reserve: None,
+        dispatch_hold: dispatch_wants,
+        hold_still,
+    };
+    // Whose pause this is comes from the record as it stood before `apply`:
+    // a give-up drops the record, and on the AIO a limiter's restore is not
+    // the car's (review, 10 Dec, #4).
+    let record_dispatch =
+        dispatch_wants || native_hold.as_ref().is_some_and(|hold| hold.dispatch_hold);
+    let native = apply(snap, native_hold, native_retry, request, snap.timestamp);
+    *charge_blocked = native.charge_blocked;
+    if dispatch_native {
+        // Only the hold's own claim counts. A record the load limiter holds
+        // (or is restoring) is not the dispatch hold, and reporting it as one
+        // refused Force and Pause with "dispatch hold restoring" (code review
+        // #2). The record keeps the flag while the hold's restore runs.
+        let dispatch_owned = native_hold.as_ref().is_some_and(|hold| hold.dispatch_hold);
+        *dispatch_state = match (dispatch_owned, dispatch_wants) {
+            (true, true) => DispatchHoldState::Holding,
+            (true, false) => DispatchHoldState::Releasing,
+            (false, _) => DispatchHoldState::Idle,
+        };
+    }
+    // A release is still the load limiter's write even though its state has
+    // already dropped to Idle: keep the label so the arbiter treats it as
+    // Safety and the log names the owner that is letting go.
+    let native_from_load = load_native && (load_wants || load_was_active);
+    let native_from_temperature =
+        temperature_native && (temperature_wants || temperature_was_active);
+    let (native_source, native_label) = if native_from_load {
+        ("load_limiter", NATIVE_LOAD_LIMITER_LABEL)
+    } else if native_from_temperature {
+        ("temperature_limiter", NATIVE_TEMPERATURE_LIMITER_LABEL)
+    } else if record_dispatch {
+        ("dispatch_hold", DISPATCH_HOLD_LABEL)
+    } else if manual_wants {
+        ("manual_pause", NATIVE_MANUAL_PAUSE_LABEL)
+    } else if !record_discharge && (charge.wants || record_charge) {
+        // Nothing on the discharge side, before or now: the cap's alone.
+        ("charge_cap", NATIVE_CHARGE_CAP_LABEL)
+    } else {
+        ("native_pause", "Native pause")
+    };
+    if native_retry.gave_up.is_some() && native_retry.gave_up_source.is_none() {
+        native_retry.gave_up_source = Some(native_source.to_string());
+    }
 
     [
         ("Temperature limiter", temperature),
-        (DISPATCH_HOLD_LABEL, dispatch),
-        ("Load limiter", load),
+        (DISPATCH_HOLD_LABEL, dispatch_reserve),
+        ("Load limiter", load_reserve),
+        (
+            native_label,
+            (!native.writes.is_empty()).then_some(native.writes),
+        ),
     ]
     .into_iter()
     .filter_map(|(label, writes)| writes.map(|writes| (label, writes)))
@@ -2248,6 +2484,7 @@ pub(crate) fn check_load_limiter_with_other_pause(
     )
 }
 
+#[cfg(test)]
 pub(crate) fn check_load_limiter_at(
     snap: &InverterSnapshot,
     config: &LoadLimiterConfig,
@@ -2257,14 +2494,38 @@ pub(crate) fn check_load_limiter_at(
     now_minutes: u16,
     other_active: bool,
 ) -> Option<Vec<RegisterWrite>> {
+    check_load_limiter_inner(
+        snap,
+        config,
+        state,
+        poll_interval_secs,
+        saved,
+        now_minutes,
+        other_active,
+        other_active,
+    )
+}
+
+/// `full_hold_active`: the reserve dispatch hold is holding its 100 (see
+/// `fallback_pause_applied`).
+#[allow(clippy::too_many_arguments)]
+fn check_load_limiter_inner(
+    snap: &InverterSnapshot,
+    config: &LoadLimiterConfig,
+    state: &mut LoadLimiterState,
+    poll_interval_secs: u64,
+    saved: &mut Option<LoadLimiterSaved>,
+    now_minutes: u16,
+    other_active: bool,
+    full_hold_active: bool,
+) -> Option<Vec<RegisterWrite>> {
     if !config.enabled {
         if state.is_actively_pausing() {
             tracing::info!(
                 other_active,
                 "Load limiter: disabled while active, releasing pause ownership"
             );
-            *state = LoadLimiterState::Idle;
-            return release_shared_discharge_pause(snap, saved, other_active);
+            return begin_load_reserve_release(snap, state, saved, other_active);
         }
         *state = LoadLimiterState::Idle;
         return None;
@@ -2294,8 +2555,7 @@ pub(crate) fn check_load_limiter_at(
                 other_active,
                 "Load limiter: outside activation window, releasing pause ownership"
             );
-            *state = LoadLimiterState::Idle;
-            return release_shared_discharge_pause(snap, saved, other_active);
+            return begin_load_reserve_release(snap, state, saved, other_active);
         }
         *state = LoadLimiterState::Idle;
         return None;
@@ -2327,7 +2587,7 @@ pub(crate) fn check_load_limiter_at(
                     tracing::info!(
                         home_power,
                         threshold,
-                        "Load limiter: pausing battery discharge (Eco Paused)"
+                        "Load limiter: pausing battery discharge (reserve fallback)"
                     );
                     *state = LoadLimiterState::Paused;
                     // Capture the reserve only for the first limiter taking
@@ -2341,7 +2601,10 @@ pub(crate) fn check_load_limiter_at(
                     // it: that owner may be restoring Eco in this same poll,
                     // and this write follows its restore. It changes nothing
                     // if the battery is already paused.
-                    return Some(discharge_pause_writes(snap.device_type, 100));
+                    return Some(discharge_pause_writes(
+                        snap.device_type,
+                        fallback_pause_reserve(snap),
+                    ));
                 }
             } else {
                 tracing::info!(
@@ -2361,11 +2624,14 @@ pub(crate) fn check_load_limiter_at(
                     "Load limiter: load below threshold - counting"
                 );
                 *state = LoadLimiterState::LowLoadPending { consecutive: 1 };
-            } else if snap.battery_mode != BatteryMode::EcoPaused {
+            } else if !fallback_pause_applied(snap, full_hold_active) {
                 // A higher-priority safety pause may have been overwritten
                 // by a manual or scheduled mode write. Reassert the pause
                 // immediately while the load is still dangerous.
-                return Some(discharge_pause_writes(snap.device_type, 100));
+                return Some(discharge_pause_writes(
+                    snap.device_type,
+                    fallback_pause_reserve(snap),
+                ));
             }
         }
         // Post-crash restart: the debounce delay already elapsed while
@@ -2377,7 +2643,7 @@ pub(crate) fn check_load_limiter_at(
         // If the load is still high, transition to normal Paused.
         LoadLimiterState::PausedFromRestart => {
             // Writes from a previous poll succeeded — we're restored.
-            if snap.battery_mode == BatteryMode::Eco {
+            if reserve_pause_restored(snap, saved) {
                 tracing::info!(
                     "Load limiter: post-crash - battery already in Eco mode, restore confirmed"
                 );
@@ -2390,6 +2656,12 @@ pub(crate) fn check_load_limiter_at(
 
             if home_power <= threshold {
                 if other_active {
+                    *state = LoadLimiterState::Idle;
+                    return None;
+                }
+                if reserve_release_overridden(snap) {
+                    tracing::info!("Load limiter: another mode was chosen, leaving it in place");
+                    *saved = None;
                     *state = LoadLimiterState::Idle;
                     return None;
                 }
@@ -2410,8 +2682,11 @@ pub(crate) fn check_load_limiter_at(
                     "Load limiter: post-crash - load still high, staying Paused"
                 );
                 *state = LoadLimiterState::Paused;
-                if snap.battery_mode != BatteryMode::EcoPaused {
-                    return Some(discharge_pause_writes(snap.device_type, 100));
+                if !fallback_pause_applied(snap, full_hold_active) {
+                    return Some(discharge_pause_writes(
+                        snap.device_type,
+                        fallback_pause_reserve(snap),
+                    ));
                 }
             }
         }
@@ -2424,8 +2699,7 @@ pub(crate) fn check_load_limiter_at(
                         other_active,
                         "Load limiter: load recovered, releasing pause ownership"
                     );
-                    *state = LoadLimiterState::Idle;
-                    return release_shared_discharge_pause(snap, saved, other_active);
+                    return begin_load_reserve_release(snap, state, saved, other_active);
                 }
                 // Periodic progress log every ~20% of the delay
                 let every_nth = std::cmp::max(1, debounce_count / 5);
@@ -2925,7 +3199,9 @@ fn is_in_export_window(slots: &[ScheduleSlot], minute_of_day: u16) -> bool {
 pub fn hr318_blocks_discharge(snapshot: &InverterSnapshot, minute_of_day: u16) -> bool {
     match snapshot.battery_pause_mode {
         2 | 3 => {
-            if matches!(snapshot.device_type, DeviceType::ACCoupled) {
+            if hr318_window_ignored(snapshot) {
+                // Gen1 and the AC-coupled AC3/Mk2 take HR 318 but not the
+                // HR 319/320 window, so an armed mode blocks all day.
                 return true;
             }
             let slot = &snapshot.battery_pause_slot;
@@ -2934,6 +3210,14 @@ pub fn hr318_blocks_discharge(snapshot: &InverterSnapshot, minute_of_day: u16) -
             }
             let start = u16::from(slot.start_hour) * 60 + u16::from(slot.start_minute);
             let end = u16::from(slot.end_hour) * 60 + u16::from(slot.end_minute);
+            // 23:59 is the latest end the registers hold, so HEM's all-day
+            // 00:00-23:59 window runs to midnight (code review, 11 Dec, #7).
+            // A user's own window keeps its end (2nd round, #6).
+            let end = if (start, end) == (0, 23 * 60 + 59) {
+                24 * 60
+            } else {
+                end
+            };
             if start == end {
                 // Zero-length pause window: nothing is paused
                 return false;
@@ -2948,6 +3232,126 @@ pub fn hr318_blocks_discharge(snapshot: &InverterSnapshot, minute_of_day: u16) -
         }
         _ => false,
     }
+}
+
+/// Whether this inverter ignores the HR 319/320 pause window, so an armed
+/// HR 318 mode blocks all day. An unknown firmware string parses as 0; on a
+/// model with no window an armed mode still blocks all day, as it did before
+/// the ARM floor (review, 10 Dec, #8). The stamp's `battery_pause_mode_only`
+/// uses the same rule so the page agrees (3rd round, #4).
+fn hr318_window_ignored(snapshot: &InverterSnapshot) -> bool {
+    let arm_fw = snapshot.firmware_version.parse::<u16>().unwrap_or(0);
+    let windowless_unknown_fw = arm_fw == 0
+        && matches!(
+            snapshot.device_type,
+            DeviceType::ACCoupled | DeviceType::ACCoupledMk2 | DeviceType::Gen1Hybrid
+        );
+    windowless_unknown_fw
+        || snapshot.device_type.pause_register_support(arm_fw)
+            == crate::inverter::model::PauseRegisterSupport::ModeOnly
+}
+
+/// Stamp the snapshot fields the UI uses to tell HEM's shared native pause
+/// apart from the user's Timed Discharge and the reserve fallback (issue #529).
+pub(crate) fn stamp_native_pause_fields(
+    snapshot: &mut InverterSnapshot,
+    hold: Option<&NativePauseHold>,
+    load_active: bool,
+    temperature_active: bool,
+    dispatch_active: bool,
+    manual_pause: bool,
+) {
+    use crate::inverter::native_pause::{OWNER_CHARGE, OWNER_DISCHARGE};
+
+    snapshot.battery_pause_mode_only = hr318_window_ignored(snapshot);
+
+    let mut owners = Vec::new();
+    if let Some(hold) = hold {
+        if hold.owners & OWNER_CHARGE != 0 {
+            owners.push("charge_cap".to_string());
+        }
+        if hold.owners & OWNER_DISCHARGE != 0 {
+            if load_active {
+                owners.push("load_limiter".to_string());
+            }
+            if temperature_active {
+                owners.push("temperature_limiter".to_string());
+            }
+            if dispatch_active {
+                owners.push("dispatch_hold".to_string());
+            }
+            if manual_pause {
+                owners.push("manual_pause".to_string());
+            }
+            if !load_active && !temperature_active && !dispatch_active && !manual_pause {
+                owners.push("native_pause".to_string());
+            }
+        }
+    }
+    snapshot.manual_pause_requested = manual_pause;
+    let native_discharge = hold.is_some_and(|hold| hold.owners & OWNER_DISCHARGE != 0);
+    // Only a record that pauses discharge (held, or being put back) can make
+    // an armed mode 2/3 HEM's. The cap's charge-only record never does, or
+    // the user's Timed Discharge it waits behind reads as HEM's (code
+    // review, 11 Dec, #2).
+    let discharge_record =
+        hold.filter(|hold| hold.applied_mode & crate::inverter::native_pause::PAUSE_DISCHARGE != 0);
+    // An owner pausing through the reserve (a model without HR 318, the
+    // temperature limiter, or the dispatch hold off the AIO) leaves registers
+    // that decode as Eco, so name it here or the pause is invisible (code
+    // review #7). The native owners come first: they are the ones holding.
+    // Only registers that hold the battery count: a native-path limiter still
+    // waiting for its capture is active with nothing on the inverter (review
+    // 10 Dec, 3rd round, #6).
+    let reserve_held =
+        snapshot.battery_mode == BatteryMode::EcoPaused || fallback_pause_applied(snapshot, true);
+    let reserve_owner = if native_discharge || !reserve_held {
+        None
+    } else if temperature_active {
+        Some("temperature_limiter")
+    } else if load_active {
+        Some("load_limiter")
+    } else if dispatch_active {
+        Some("dispatch_hold")
+    } else {
+        None
+    };
+    snapshot.discharge_pause_source = if let Some(owner) =
+        owners.iter().find(|owner| owner.as_str() != "charge_cap")
+    {
+        Some(owner.clone())
+    } else if let Some(owner) = reserve_owner {
+        Some(owner.to_string())
+    } else if snapshot.battery_mode == BatteryMode::EcoPaused {
+        // The charge cap is never a discharge pause source: with only its
+        // owner on the record the registers say what holds discharge, so
+        // a user's Timed Discharge over the cap's waiting pause is theirs
+        // (#529 phase 4).
+        Some("reserve".to_string())
+    } else {
+        match snapshot.battery_pause_mode_raw {
+            Some(1) => Some("charge_pause".to_string()),
+            // With no window to tell them apart, only HEM's own record
+            // makes an armed mode HEM's (review, 10 Dec, #10).
+            Some(2) | Some(3) if snapshot.battery_pause_mode_only && discharge_record.is_some() => {
+                Some("native_pause".to_string())
+            }
+            // Only HEM's own record makes the all-day window HEM's (a
+            // pause being put back). Another controller arming the same
+            // window is the user's side, not HEM's (#529 review).
+            Some(2) | Some(3)
+                if discharge_record.is_some_and(|hold| {
+                    snapshot.battery_pause_slot_start_raw == Some(hold.applied_start)
+                        && snapshot.battery_pause_slot_end_raw == Some(hold.applied_end)
+                }) =>
+            {
+                Some("native_pause".to_string())
+            }
+            Some(2) | Some(3) => Some("timed_discharge".to_string()),
+            _ => None,
+        }
+    };
+    snapshot.native_pause_owners = owners;
 }
 
 /// Parse the inverter wall-clock (`InverterSnapshot::inverter_time`, decoded
@@ -4591,6 +4995,7 @@ mod tests {
         // HR318=2 (pause discharge) always blocks an AC-coupled inverter.
         let mut snap = claim_eco();
         snap.device_type = DeviceType::ACCoupled;
+        snap.firmware_version = "212".into();
         snap.battery_pause_mode = 2;
         let mut state = error_state(true, TIMED_EXPORT_ERROR_RETRY_POLLS - 1);
         let decision = step(&snap, &enabled_config(), &mut state, 17 * 60);
@@ -5752,6 +6157,7 @@ mod tests {
         let hot = InverterSnapshot {
             battery_mode: BatteryMode::TimedExport,
             battery_reserve: 23,
+            soc: 40,
             inverter_temperature: 62.0,
             device_type: DeviceType::Gen3Hybrid,
             ..Default::default()
@@ -5773,12 +6179,16 @@ mod tests {
         assert!(pause_writes
             .iter()
             .any(|write| write.address == HR_BATTERY_POWER_MODE && write.value == 1));
+        // The reserve fallback holds the SOC, never 100 (issue #529, phase 3).
         assert!(pause_writes
             .iter()
-            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 100));
+            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 40));
 
         let cool = InverterSnapshot {
-            battery_mode: BatteryMode::EcoPaused,
+            battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            battery_reserve: 40,
+            soc: 40,
             inverter_temperature: 54.0,
             device_type: DeviceType::Gen3Hybrid,
             ..Default::default()
@@ -5802,6 +6212,9 @@ mod tests {
 
         let restored = InverterSnapshot {
             battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            battery_reserve: 23,
+            soc: 40,
             inverter_temperature: 54.0,
             device_type: DeviceType::Gen3Hybrid,
             ..Default::default()
@@ -5838,7 +6251,10 @@ mod tests {
     #[test]
     fn temperature_limiter_reasserts_confirmed_pause_each_poll() {
         let hot_paused = InverterSnapshot {
-            battery_mode: BatteryMode::EcoPaused,
+            battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            battery_reserve: 45,
+            soc: 45,
             inverter_temperature: 61.0,
             device_type: DeviceType::Gen3Hybrid,
             ..Default::default()
@@ -5859,7 +6275,7 @@ mod tests {
         assert_eq!(state, TemperatureLimiterState::Paused);
         assert!(writes
             .iter()
-            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 100));
+            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 45));
     }
 
     #[test]
@@ -5869,6 +6285,7 @@ mod tests {
             battery_mode: BatteryMode::TimedExport,
             inverter_temperature: 61.0,
             battery_reserve: 17,
+            soc: 30,
             device_type: DeviceType::Gen3Hybrid,
             ..Default::default()
         };
@@ -5879,7 +6296,7 @@ mod tests {
         assert_eq!(state, TemperatureLimiterState::Paused);
         assert!(writes
             .iter()
-            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 100));
+            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 30));
 
         let cool = InverterSnapshot {
             battery_mode: BatteryMode::EcoPaused,
@@ -5902,6 +6319,7 @@ mod tests {
         let hot = InverterSnapshot {
             inverter_temperature: 65.0,
             battery_reserve: 20,
+            soc: 55,
             device_type: DeviceType::ThreePhase,
             ..Default::default()
         };
@@ -5918,7 +6336,7 @@ mod tests {
             .any(|write| { write.address == HR_3PH_FORCE_DISCHARGE_ENABLE && write.value == 0 }));
         assert!(writes
             .iter()
-            .any(|write| { write.address == HR_3PH_BATTERY_SOC_RESERVE && write.value == 100 }));
+            .any(|write| { write.address == HR_3PH_BATTERY_SOC_RESERVE && write.value == 55 }));
         assert!(!writes
             .iter()
             .any(|write| write.address == HR_BATTERY_SOC_RESERVE));
@@ -5978,8 +6396,18 @@ mod tests {
         let writes = check_load_limiter(&snap, &config, &mut state, 60, &mut saved)
             .expect("disabling an active limiter should restore Eco");
 
+        // The baseline stays until the restore reads back (code review, 11
+        // Dec, 2nd round, #2).
+        assert_eq!(state, LoadLimiterState::PausedFromRestart);
+        assert_eq!(saved, Some(LoadLimiterSaved { reserve: 20 }));
+        let restored = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_reserve: 20,
+            ..Default::default()
+        };
+        assert!(check_load_limiter(&restored, &config, &mut state, 60, &mut saved).is_none());
         assert_eq!(state, LoadLimiterState::Idle);
-        assert!(saved.is_none(), "saved reserve is consumed on restore");
+        assert!(saved.is_none(), "saved reserve is consumed once restored");
         assert!(writes
             .iter()
             .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
@@ -6057,6 +6485,7 @@ mod tests {
             battery_mode: BatteryMode::Eco,
             home_power: 4000,
             battery_reserve: 20,
+            soc: 37,
             ..Default::default()
         };
 
@@ -6065,7 +6494,7 @@ mod tests {
             assert!(check_load_limiter(&high, &config, &mut state, 60, &mut saved).is_none());
             assert!(matches!(state, LoadLimiterState::HighLoadPending { .. }));
         }
-        // 5th: transition to Paused with restore-100 writes.
+        // 5th: transition to Paused with the current-SOC fallback.
         let writes =
             check_load_limiter(&high, &config, &mut state, 60, &mut saved).expect("pauses");
         assert_eq!(state, LoadLimiterState::Paused);
@@ -6073,10 +6502,39 @@ mod tests {
         assert_eq!(saved, Some(LoadLimiterSaved { reserve: 20 }));
         assert!(writes
             .iter()
-            .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 100));
+            .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 37));
+        assert!(
+            !writes
+                .iter()
+                .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 100),
+            "a fallback pause never has a charge target to chase"
+        );
         assert!(writes
             .iter()
             .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0));
+    }
+
+    #[test]
+    fn the_current_soc_fallback_does_not_reassert_its_own_pause() {
+        // The fallback writes the current SOC, so BatteryMode stays Eco. The
+        // limiter must not mistake that for a lost pause and rewrite every
+        // poll; self-use with discharge disabled is the applied state.
+        let mut state = LoadLimiterState::Paused;
+        let mut saved = Some(LoadLimiterSaved { reserve: 20 });
+        let held = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            battery_reserve: 37,
+            soc: 37,
+            home_power: 4000,
+            ..Default::default()
+        };
+        assert!(
+            check_load_limiter(&held, &ll_config(3000, 5), &mut state, 60, &mut saved).is_none()
+        );
+        assert_eq!(state, LoadLimiterState::Paused);
+        assert_eq!(saved, Some(LoadLimiterSaved { reserve: 20 }));
     }
 
     #[test]
@@ -6100,15 +6558,22 @@ mod tests {
         // 3rd: restore Eco with the saved reserve (20), not hardcoded 4.
         let writes =
             check_load_limiter(&low, &config, &mut state, 60, &mut saved).expect("restores");
-        assert_eq!(state, LoadLimiterState::Idle);
-        // Saved should be consumed (taken) on restore.
-        assert!(saved.is_none(), "saved must be consumed on restore");
         assert!(writes
             .iter()
             .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 20));
         assert!(writes
             .iter()
             .any(|w| w.address == HR_BATTERY_POWER_MODE && w.value == 1));
+        // Kept until the restore reads back, then consumed.
+        assert_eq!(state, LoadLimiterState::PausedFromRestart);
+        assert_eq!(saved, Some(LoadLimiterSaved { reserve: 20 }));
+        let restored = InverterSnapshot {
+            battery_reserve: 20,
+            ..low.clone()
+        };
+        assert!(check_load_limiter(&restored, &config, &mut state, 60, &mut saved).is_none());
+        assert_eq!(state, LoadLimiterState::Idle);
+        assert!(saved.is_none(), "saved must be consumed once restored");
     }
 
     #[test]
@@ -6163,6 +6628,7 @@ mod tests {
 
         // Simulate next poll: writes succeeded, battery now in Eco mode.
         let restored = InverterSnapshot {
+            battery_reserve: 20,
             battery_mode: BatteryMode::Eco,
             home_power: 500,
             ..Default::default()
@@ -6236,10 +6702,13 @@ mod tests {
         // Second poll: restore with fallback reserve 4.
         let writes = check_load_limiter(&low, &config, &mut state, 60, &mut saved)
             .expect("restores with fallback 4");
-        assert_eq!(state, LoadLimiterState::Idle);
+        assert_eq!(state, LoadLimiterState::PausedFromRestart);
         assert!(writes
             .iter()
             .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 4));
+        // Plain Eco reads back: done.
+        assert!(check_load_limiter(&low, &config, &mut state, 60, &mut saved).is_none());
+        assert_eq!(state, LoadLimiterState::Idle);
     }
 
     #[test]
@@ -6304,6 +6773,8 @@ mod tests {
         let mut saved = Some(LoadLimiterSaved { reserve: 20 });
         let snap = InverterSnapshot {
             battery_mode: BatteryMode::TimedExport,
+            battery_power_mode: 0,
+            enable_discharge: true,
             home_power: 5000,
             ..Default::default()
         };
@@ -6328,6 +6799,8 @@ mod tests {
         let mut saved = Some(LoadLimiterSaved { reserve: 20 });
         let snap = InverterSnapshot {
             battery_mode: BatteryMode::TimedExport,
+            battery_power_mode: 0,
+            enable_discharge: true,
             home_power: 5000,
             ..Default::default()
         };
@@ -6343,6 +6816,31 @@ mod tests {
         assert!(writes
             .iter()
             .any(|w| w.address == HR_ENABLE_DISCHARGE && w.value == 0));
+    }
+
+    #[test]
+    fn a_restart_mid_fallback_pause_waits_for_the_saved_reserve() {
+        // The fallback writes the current SOC (37), so the registers decode as
+        // Eco; a restart must not call that restored before the user's 20%
+        // comes back.
+        let config = ll_config(3000, 5);
+        let mut state = LoadLimiterState::PausedFromRestart;
+        let mut saved = Some(LoadLimiterSaved { reserve: 20 });
+        let held = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            battery_reserve: 37,
+            soc: 37,
+            home_power: 1000,
+            ..Default::default()
+        };
+        let writes = check_load_limiter(&held, &config, &mut state, 60, &mut saved)
+            .expect("the fallback pause is still holding the raised reserve");
+        assert!(writes
+            .iter()
+            .any(|write| write.address == HR_BATTERY_SOC_RESERVE && write.value == 20));
+        assert_eq!(state, LoadLimiterState::PausedFromRestart);
     }
 
     #[test]
@@ -6378,11 +6876,27 @@ mod tests {
         let writes =
             check_load_limiter_at(&snap, &config, &mut state, 60, &mut saved, 18 * 60, false)
                 .expect("restore writes returned");
-        assert_eq!(state, LoadLimiterState::Idle);
         assert!(writes
             .iter()
             .any(|w| w.address == HR_BATTERY_SOC_RESERVE && w.value == 20));
-        assert!(saved.is_none(), "saved must be consumed on restore");
+        assert_eq!(state, LoadLimiterState::PausedFromRestart);
+        let restored = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_reserve: 20,
+            ..snap.clone()
+        };
+        assert!(check_load_limiter_at(
+            &restored,
+            &config,
+            &mut state,
+            60,
+            &mut saved,
+            18 * 60,
+            false
+        )
+        .is_none());
+        assert_eq!(state, LoadLimiterState::Idle);
+        assert!(saved.is_none(), "saved must be consumed once restored");
     }
 
     #[test]
@@ -6445,6 +6959,7 @@ mod tests {
         let mut state = LoadLimiterState::PausedFromRestart;
         let mut saved = Some(LoadLimiterSaved { reserve: 20 });
         let restored = InverterSnapshot {
+            battery_reserve: 20,
             battery_mode: BatteryMode::Eco,
             home_power: 500,
             ..Default::default()
@@ -6544,6 +7059,7 @@ mod tests {
         // shows battery_mode == Eco, the state machine transitions
         // to Idle, and the saved reserve is consumed.
         let restored_snap = InverterSnapshot {
+            battery_reserve: 20,
             battery_mode: BatteryMode::Eco,
             home_power: 500,
             ..Default::default()
@@ -6617,6 +7133,11 @@ mod tests {
         let mut state = LoadLimiterState::PausedFromRestart;
         let mut saved = Some(LoadLimiterSaved { reserve: 20 });
         let already_restored = InverterSnapshot {
+            // Back on the saved reserve. Eco with any other reserve could be
+            // the fallback's pause left behind by a drifting SOC, so it is
+            // restored rather than trusted (review 10 Dec, 3rd round, #1).
+            soc: 50,
+            battery_reserve: 20,
             battery_mode: BatteryMode::Eco,
             home_power: 6_000, // high load — would normally pause, but we just confirmed restore
             ..Default::default()
@@ -8033,6 +8554,48 @@ mod tests {
     }
 
     #[test]
+    fn an_all_day_pause_window_covers_the_last_minute() {
+        // Code review (11 Dec) #7: 23:59 is the latest end the registers hold,
+        // so HEM's 00:00-23:59 window runs to midnight, not one minute short.
+        let window = |start: (u8, u8), end: (u8, u8)| {
+            let mut snap = InverterSnapshot {
+                battery_pause_mode: 2,
+                device_type: DeviceType::AllInOne6kW,
+                ..Default::default()
+            };
+            snap.battery_pause_slot.enabled = true;
+            (
+                snap.battery_pause_slot.start_hour,
+                snap.battery_pause_slot.start_minute,
+            ) = start;
+            (
+                snap.battery_pause_slot.end_hour,
+                snap.battery_pause_slot.end_minute,
+            ) = end;
+            snap
+        };
+        let all_day = window((0, 0), (23, 59));
+        assert!(hr318_blocks_discharge(&all_day, 0));
+        assert!(hr318_blocks_discharge(&all_day, 23 * 60 + 58));
+        assert!(hr318_blocks_discharge(&all_day, 23 * 60 + 59));
+        // Any other end is still exclusive.
+        assert!(!hr318_blocks_discharge(
+            &window((0, 0), (23, 58)),
+            23 * 60 + 58
+        ));
+        // Only HEM's own 00:00 start: a user's window keeps its own end, and
+        // 23:59-23:59 is still empty (code review, 11 Dec, 2nd round, #6).
+        assert!(!hr318_blocks_discharge(
+            &window((16, 0), (23, 59)),
+            23 * 60 + 59
+        ));
+        assert!(!hr318_blocks_discharge(
+            &window((23, 59), (23, 59)),
+            23 * 60 + 59
+        ));
+    }
+
+    #[test]
     fn hr318_pause_charging_mode_never_blocks_discharge() {
         // HR318=1 pauses charging only; discharge/export is unaffected.
         let snap = InverterSnapshot {
@@ -8095,6 +8658,7 @@ mod tests {
 
         let snap = InverterSnapshot {
             device_type: DeviceType::ACCoupled,
+            firmware_version: "212".into(),
             battery_pause_mode: 2,
             battery_pause_slot: disabled_slot.clone(),
             ..Default::default()
@@ -8103,6 +8667,7 @@ mod tests {
 
         let snap = InverterSnapshot {
             device_type: DeviceType::ACCoupled,
+            firmware_version: "212".into(),
             battery_pause_mode: 2,
             battery_pause_slot: junk_slot.clone(),
             ..Default::default()
@@ -8112,20 +8677,56 @@ mod tests {
         // Mode 3 (pause both) blocks discharge the same way.
         let snap = InverterSnapshot {
             device_type: DeviceType::ACCoupled,
+            firmware_version: "212".into(),
             battery_pause_mode: 3,
             battery_pause_slot: disabled_slot.clone(),
             ..Default::default()
         };
         assert!(hr318_blocks_discharge(&snap, 12 * 60));
+
+        // Review (10 Dec) #8: a firmware string not read yet (or misread)
+        // parses as 0. The armed mode still blocks on a model with no window,
+        // as it did before the ARM floor existed.
+        for firmware in ["", "garbage"] {
+            for device_type in [
+                DeviceType::ACCoupled,
+                DeviceType::ACCoupledMk2,
+                DeviceType::Gen1Hybrid,
+            ] {
+                let snap = InverterSnapshot {
+                    device_type,
+                    firmware_version: firmware.into(),
+                    battery_pause_mode: 2,
+                    battery_pause_slot: junk_slot.clone(),
+                    ..Default::default()
+                };
+                assert!(
+                    hr318_blocks_discharge(&snap, 12 * 60),
+                    "{device_type:?} firmware {firmware:?}"
+                );
+            }
+        }
     }
 
     #[test]
     fn hr318_mode_only_blocking_is_gated_to_confirmed_ac3_models_and_modes() {
         let disabled_slot = ScheduleSlot::default();
 
-        // AC3 Mk2 has no confirmed HR318 path: nothing blocks discharge.
+        // AC3 Mk2 on ARM 200+ is mode-only too (issue #529): an armed mode
+        // blocks despite the unusable window.
         let snap = InverterSnapshot {
             device_type: DeviceType::ACCoupledMk2,
+            firmware_version: "212".into(),
+            battery_pause_mode: 2,
+            battery_pause_slot: disabled_slot.clone(),
+            ..Default::default()
+        };
+        assert!(hr318_blocks_discharge(&snap, 12 * 60));
+
+        // Below the confirmed ARM floor it has no pause path.
+        let snap = InverterSnapshot {
+            device_type: DeviceType::ACCoupledMk2,
+            firmware_version: "199".into(),
             battery_pause_mode: 2,
             battery_pause_slot: disabled_slot.clone(),
             ..Default::default()
@@ -10450,6 +11051,31 @@ mod tests {
     }
 
     #[test]
+    fn a_dispatch_restore_is_not_confirmed_by_a_reserve_still_at_the_soc() {
+        // Code review (11 Dec, 2nd) #5: the reserve-at-SOC pause decodes as
+        // plain Eco, which the hold took for its restore, dropping the saved
+        // reserve while the pause was still on the inverter.
+        let mut state = DispatchHoldState::Releasing;
+        let mut saved = Some(LoadLimiterSaved { reserve: 23 });
+        let mut held = dispatch_snap(BatteryMode::Eco, 58);
+        held.soc = 58;
+        held.battery_power_mode = 1;
+        held.enable_discharge = false;
+        let writes = check_dispatch_hold(&held, false, &mut state, &mut saved, false, false)
+            .expect("the restore is sent again");
+        assert!(has_write(&writes, HR_BATTERY_SOC_RESERVE, 23), "{writes:?}");
+        assert_eq!(saved, Some(LoadLimiterSaved { reserve: 23 }));
+
+        let mut restored = held.clone();
+        restored.battery_reserve = 23;
+        assert!(
+            check_dispatch_hold(&restored, false, &mut state, &mut saved, false, false).is_none()
+        );
+        assert_eq!(state, DispatchHoldState::Idle);
+        assert_eq!(saved, None);
+    }
+
+    #[test]
     fn dispatch_hold_restarted_mid_hold_resumes_if_the_dispatch_is_still_running() {
         let mut state = DispatchHoldState::Releasing;
         let mut saved = Some(LoadLimiterSaved { reserve: 23 });
@@ -10562,23 +11188,31 @@ mod tests {
     }
 
     #[test]
-    fn only_the_single_phase_all_in_ones_pause_natively() {
-        for device in [
-            DeviceType::AllInOne6kW,
-            DeviceType::AllInOne3_6kW,
-            DeviceType::AllInOne5kW,
+    fn the_dispatch_hold_pauses_natively_wherever_hr318_works() {
+        // #529 phase 4: the reserve = 100 hold trickle-charged every model it
+        // ran on, so the hold uses HR 318 wherever the limiters do.
+        for (device, fw) in [
+            (DeviceType::AllInOne6kW, 0),
+            (DeviceType::AllInOne3_6kW, 0),
+            (DeviceType::AllInOne5kW, 0),
+            (DeviceType::Gen3Hybrid, 310),
+            (DeviceType::Gen2Hybrid, 0),
+            (DeviceType::HybridHvGen3, 0),
+            (DeviceType::AllInOneHybrid, 0),
+            (DeviceType::ACCoupled, 200),
+            (DeviceType::ACCoupledMk2, 200),
+            (DeviceType::Gen1Hybrid, 187),
         ] {
-            assert!(uses_native_dispatch_pause(device), "{device:?}");
+            assert!(uses_native_dispatch_pause(device, fw), "{device:?} {fw}");
         }
-        for device in [
-            DeviceType::Gen3Hybrid,
-            DeviceType::Gen2Hybrid,
-            DeviceType::ACCoupled,
-            DeviceType::ACThreePhase,
-            DeviceType::AllInOneHybrid,
-            DeviceType::Gateway,
+        for (device, fw) in [
+            (DeviceType::ACCoupled, 199),
+            (DeviceType::Gen1Hybrid, 186),
+            (DeviceType::Gateway, 0),
+            // HR 318 there is for Timed Discharge only: GivTCP gives it no pause.
+            (DeviceType::ACThreePhase, 612),
         ] {
-            assert!(!uses_native_dispatch_pause(device), "{device:?}");
+            assert!(!uses_native_dispatch_pause(device, fw), "{device:?} {fw}");
         }
     }
 
@@ -11170,8 +11804,14 @@ mod tests {
         load_state: LoadLimiterState,
         dispatch_state: DispatchHoldState,
         dispatch_retry: DispatchHoldRetry,
-        dispatch_native: Option<DispatchHoldNative>,
+        native_retry: crate::inverter::native_pause::NativePauseRetry,
+        native_hold: Option<NativePauseHold>,
         saved: Option<LoadLimiterSaved>,
+        external_pause: bool,
+        manual_pause: bool,
+        charge: crate::inverter::charge_cap::ChargeCapRequest,
+        charge_blocked: bool,
+        borrowed_prior: Option<(u16, u16, u16)>,
     }
 
     impl Owners {
@@ -11188,8 +11828,14 @@ mod tests {
                 load_state: LoadLimiterState::Idle,
                 dispatch_state: DispatchHoldState::Idle,
                 dispatch_retry: DispatchHoldRetry::default(),
-                dispatch_native: None,
+                native_retry: Default::default(),
+                native_hold: None,
                 saved: None,
+                external_pause: false,
+                manual_pause: false,
+                charge: Default::default(),
+                charge_blocked: false,
+                borrowed_prior: None,
             }
         }
 
@@ -11207,8 +11853,14 @@ mod tests {
                     load_state: &mut self.load_state,
                     dispatch_state: &mut self.dispatch_state,
                     dispatch_retry: &mut self.dispatch_retry,
-                    dispatch_native: &mut self.dispatch_native,
+                    native_retry: &mut self.native_retry,
+                    native_hold: &mut self.native_hold,
+                    external_pause: self.external_pause,
+                    charge: self.charge,
+                    charge_blocked: &mut self.charge_blocked,
+                    manual_pause: self.manual_pause,
                     saved: &mut self.saved,
+                    borrowed_prior: self.borrowed_prior,
                 },
                 in_dispatch,
                 60,
@@ -11223,6 +11875,30 @@ mod tests {
             home_power,
             ..dispatch_snap(mode, reserve)
         }
+    }
+
+    /// The reserve-path hold, kept for models without HR 318 (a Gen1 on
+    /// firmware HEM can't tell has it): Gen2/Gen3 pause natively (#529).
+    fn reserve_model(mut snap: InverterSnapshot) -> InverterSnapshot {
+        snap.device_type = DeviceType::Gen1Hybrid;
+        snap.firmware_version = String::new();
+        snap
+    }
+
+    fn reserve_dispatch_snap(mode: BatteryMode, reserve: u8) -> InverterSnapshot {
+        reserve_model(dispatch_snap(mode, reserve))
+    }
+
+    fn reserve_dispatch_snap_at(
+        mode: BatteryMode,
+        reserve: u8,
+        timestamp: i64,
+    ) -> InverterSnapshot {
+        reserve_model(dispatch_snap_at(mode, reserve, timestamp))
+    }
+
+    fn reserve_load_snap(mode: BatteryMode, reserve: u8, home_power: i32) -> InverterSnapshot {
+        reserve_model(load_snap(mode, reserve, home_power))
     }
 
     /// A charge slot 11:00-13:00 around the [`Owners`] clock (12:00).
@@ -11247,7 +11923,7 @@ mod tests {
         let mut owners = Owners::new();
         let eco = |t| InverterSnapshot {
             timestamp: t,
-            ..dispatch_snap(BatteryMode::Eco, 4)
+            ..reserve_dispatch_snap(BatteryMode::Eco, 4)
         };
         assert!(owners.poll(&in_charge_slot(eco(1000)), true).is_empty());
         assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
@@ -11290,9 +11966,9 @@ mod tests {
         // Reserve 100 doesn't stop the slot charging, so the hold doesn't let
         // go and re-pause around it.
         let mut owners = Owners::new();
-        owners.poll(&dispatch_snap_at(BatteryMode::Eco, 4, 1000), true);
+        owners.poll(&reserve_dispatch_snap_at(BatteryMode::Eco, 4, 1000), true);
         assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
-        let paused = in_charge_slot(dispatch_snap_at(BatteryMode::EcoPaused, 100, 1030));
+        let paused = in_charge_slot(reserve_dispatch_snap_at(BatteryMode::EcoPaused, 100, 1030));
         assert!(owners.poll(&paused, true).is_empty());
         assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
     }
@@ -11301,17 +11977,149 @@ mod tests {
     fn the_dispatch_hold_still_pauses_a_slot_that_is_not_charging() {
         let mut owners = Owners::new();
         // Charging switched off: the slot times alone charge nothing.
-        let mut disabled = in_charge_slot(dispatch_snap_at(BatteryMode::Eco, 4, 1000));
+        let mut disabled = in_charge_slot(reserve_dispatch_snap_at(BatteryMode::Eco, 4, 1000));
         disabled.enable_charge = false;
         assert_eq!(owners.poll(&disabled, true).len(), 1);
 
         // Charging paused by HR 318 (the charge cap, a remote pause).
         for mode in [1, 3] {
             let mut owners = Owners::new();
-            let mut capped = in_charge_slot(dispatch_snap_at(BatteryMode::Eco, 4, 1000));
+            let mut capped = in_charge_slot(reserve_dispatch_snap_at(BatteryMode::Eco, 4, 1000));
             capped.battery_pause_mode = mode;
             assert_eq!(owners.poll(&capped, true).len(), 1, "pause mode {mode}");
         }
+    }
+
+    // ---- #529 phase 4: the charge cap on the shared record ----
+
+    use crate::modbus::registers::{
+        HR_BATTERY_PAUSE_MODE, HR_BATTERY_PAUSE_SLOT_1_END, HR_BATTERY_PAUSE_SLOT_1_START,
+    };
+
+    fn pause_regs(writes: &[(&'static str, Vec<RegisterWrite>)]) -> Vec<(u16, u16)> {
+        writes
+            .iter()
+            .flat_map(|(_, w)| w.iter())
+            .filter(|w| {
+                [
+                    HR_BATTERY_PAUSE_MODE,
+                    HR_BATTERY_PAUSE_SLOT_1_START,
+                    HR_BATTERY_PAUSE_SLOT_1_END,
+                ]
+                .contains(&w.address)
+            })
+            .map(|w| (w.address, w.value))
+            .collect()
+    }
+
+    fn pause_batch(mode: u16, start: u16, end: u16) -> Vec<(u16, u16)> {
+        vec![
+            (HR_BATTERY_PAUSE_SLOT_1_START, start),
+            (HR_BATTERY_PAUSE_SLOT_1_END, end),
+            (HR_BATTERY_PAUSE_MODE, mode),
+        ]
+    }
+
+    const CAP_WANTS: crate::inverter::charge_cap::ChargeCapRequest =
+        crate::inverter::charge_cap::ChargeCapRequest {
+            wants: true,
+            hold_still: false,
+        };
+
+    #[test]
+    fn the_cap_and_the_dispatch_hold_share_hr318_and_let_go_separately() {
+        use crate::inverter::native_pause::{OWNER_CHARGE, OWNER_DISCHARGE};
+        let mut owners = Owners::new();
+        owners.load_config.enabled = false;
+        owners.charge = CAP_WANTS;
+
+        // The cap pauses charging over the user's 16:00-19:00 window.
+        let writes = owners.poll(&aio_snap(0, 1600, 1900, AIO_TS), false);
+        assert_eq!(pause_regs(&writes), pause_batch(1, 0, 2359), "{writes:?}");
+        assert_eq!(writes[0].0, NATIVE_CHARGE_CAP_LABEL);
+        let record = owners.native_hold.clone().expect("captured");
+        assert_eq!(record.owners, OWNER_CHARGE);
+        assert_eq!(record.prior(), (0, 1600, 1900));
+
+        // A smart charge starts: discharge joins, mode 3, same prior.
+        let writes = owners.poll(&aio_snap(1, 0, 2359, AIO_TS + 30), true);
+        assert_eq!(pause_regs(&writes), pause_batch(3, 0, 2359), "{writes:?}");
+        let record = owners.native_hold.clone().expect("kept");
+        assert_eq!(record.owners, OWNER_CHARGE | OWNER_DISCHARGE);
+        assert_eq!(
+            record.prior(),
+            (0, 1600, 1900),
+            "the user's window, not the cap's"
+        );
+
+        // The smart charge ends: back to charge-only, the cap still holding.
+        let writes = owners.poll(&aio_snap(3, 0, 2359, AIO_TS + 60), false);
+        assert_eq!(pause_regs(&writes), pause_batch(1, 0, 2359), "{writes:?}");
+        assert_eq!(owners.native_hold.as_ref().unwrap().owners, OWNER_CHARGE);
+
+        // The cap lets go: the user's window comes back.
+        owners.charge = Default::default();
+        let writes = owners.poll(&aio_snap(1, 0, 2359, AIO_TS + 90), false);
+        assert_eq!(
+            pause_regs(&writes),
+            vec![
+                (HR_BATTERY_PAUSE_MODE, 0),
+                (HR_BATTERY_PAUSE_SLOT_1_START, 1600),
+                (HR_BATTERY_PAUSE_SLOT_1_END, 1900),
+            ],
+            "mode first: {writes:?}"
+        );
+        assert!(owners
+            .poll(&aio_snap(0, 1600, 1900, AIO_TS + 120), false)
+            .is_empty());
+        assert_eq!(owners.native_hold, None);
+    }
+
+    #[test]
+    fn the_cap_letting_go_under_the_dispatch_hold_leaves_discharge_paused() {
+        use crate::inverter::native_pause::OWNER_DISCHARGE;
+        let mut owners = Owners::new();
+        owners.load_config.enabled = false;
+        owners.charge = CAP_WANTS;
+        owners.poll(&aio_snap(0, 1600, 1900, AIO_TS), true);
+        owners.poll(&aio_snap(3, 0, 2359, AIO_TS + 30), true);
+        assert_eq!(owners.native_hold.as_ref().unwrap().applied_mode, 3);
+
+        owners.charge = Default::default();
+        let writes = owners.poll(&aio_snap(3, 0, 2359, AIO_TS + 60), true);
+        assert_eq!(pause_regs(&writes), pause_batch(2, 0, 2359), "{writes:?}");
+        let record = owners.native_hold.clone().expect("kept");
+        assert_eq!(record.owners, OWNER_DISCHARGE);
+        assert_eq!(record.prior(), (0, 1600, 1900));
+    }
+
+    #[test]
+    fn the_caps_pause_waits_untouched_while_another_controller_has_hr318() {
+        let mut owners = Owners::new();
+        owners.load_config.enabled = false;
+        owners.charge = CAP_WANTS;
+        owners.poll(&aio_snap(0, 1600, 1900, AIO_TS), false);
+        owners.poll(&aio_snap(1, 0, 2359, AIO_TS + 30), false);
+        let before = owners.native_hold.clone();
+        assert!(before.is_some());
+
+        // A remote pause (the external pause) writes mode 2.
+        owners.external_pause = true;
+        owners.charge = crate::inverter::charge_cap::ChargeCapRequest {
+            wants: true,
+            hold_still: true,
+        };
+        assert!(owners
+            .poll(&aio_snap(2, 0, 2359, AIO_TS + 60), false)
+            .is_empty());
+        assert_eq!(owners.native_hold, before);
+
+        // Calibration lifts HR 318 to 0 while it runs: nothing is put back.
+        owners.external_pause = false;
+        assert!(owners
+            .poll(&aio_snap(0, 1600, 1900, AIO_TS + 90), false)
+            .is_empty());
+        assert_eq!(owners.native_hold, before);
     }
 
     #[test]
@@ -11319,10 +12127,10 @@ mod tests {
         let mut owners = Owners::new();
         let slot = in_charge_slot(aio_snap(0, 0, 0, AIO_TS));
         assert!(owners.poll(&slot, true).is_empty());
-        assert_eq!(owners.dispatch_native, None);
+        assert_eq!(owners.native_hold, None);
         assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
         assert_eq!(owners.poll(&aio_snap(0, 0, 0, AIO_TS + 30), true).len(), 1);
-        assert!(owners.dispatch_native.is_some());
+        assert!(owners.native_hold.is_some());
     }
 
     #[test]
@@ -11350,9 +12158,11 @@ mod tests {
     }
 
     #[test]
-    fn an_aio_hold_does_not_share_the_reserve_pause_with_the_limiters() {
-        // The load limiter pausing during an AIO dispatch must restore its
-        // own reserve when it lets go; the hold's HR 318 pause is separate.
+    fn a_native_load_limiter_does_not_touch_the_reserve_mid_dispatch() {
+        // The AIO hold pauses with HR 318, so a load limiter pausing during
+        // the dispatch joins the same discharge owner. Releasing it writes no
+        // reserve: the dispatch still owns the pause, and a stale pre-#529
+        // reserve baseline is never used on the native path.
         let mut owners = Owners::new();
         let snap = |reserve, home_power, t| InverterSnapshot {
             home_power,
@@ -11367,21 +12177,1430 @@ mod tests {
         let writes = owners.poll(&snap(23, 500, 0), true);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, "Dispatch hold");
-        assert!(owners.dispatch_native.is_some());
+        assert!(owners.native_hold.is_some());
         assert_eq!(owners.saved, None, "the reserve is not the hold's");
 
-        owners.load_state = LoadLimiterState::Paused;
+        owners.load_state = LoadLimiterState::LowLoadPending { consecutive: 99 };
         owners.saved = Some(LoadLimiterSaved { reserve: 23 });
-        owners.load_state = LoadLimiterState::LowLoadPending { consecutive: 0 };
-        let mut snap_paused = snap(100, 500, 30);
+        let mut snap_paused = snap(4, 500, 30);
         snap_paused.battery_pause_mode_raw = Some(2);
         snap_paused.battery_pause_slot_end_raw = Some(2359);
         let writes = owners.poll(&snap_paused, true);
-        let load = writes
+        assert!(writes.is_empty(), "{writes:?}");
+        assert!(owners.native_hold.is_some());
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
+        assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 23 }));
+    }
+
+    fn aio_load_snap(home_power: i32, timestamp: i64) -> InverterSnapshot {
+        InverterSnapshot {
+            home_power,
+            ..aio_snap(0, 0, 0, timestamp)
+        }
+    }
+
+    fn confirmed_native_load(mut snap: InverterSnapshot) -> InverterSnapshot {
+        let timestamp = snap.timestamp;
+        snap.battery_pause_mode_raw = Some(2);
+        snap.battery_pause_slot_start_raw = Some(0);
+        snap.battery_pause_slot_end_raw = Some(2359);
+        snap.battery_pause_registers_observed_at = Some(timestamp);
+        snap
+    }
+
+    #[test]
+    fn an_upgrade_finishes_a_reserve_pause_saved_with_no_baseline() {
+        // Code review (11 Dec) #5: an older HEM left the limiter pausing with
+        // reserve 100 and no saved reserve. After the upgrade it must still
+        // put the reserve back, not move to the native path and strand it.
+        for temperature in [false, true] {
+            let mut owners = Owners::new();
+            owners.temperature_config = TemperatureLimiterConfig {
+                enabled: true,
+                ..Default::default()
+            };
+            if temperature {
+                owners.temperature_state = TemperatureLimiterState::PausedFromRestart;
+            } else {
+                owners.load_state = LoadLimiterState::PausedFromRestart;
+            }
+            let mut snap = aio_load_snap(500, 1000);
+            snap.battery_mode = BatteryMode::EcoPaused;
+            snap.battery_reserve = 100;
+            let mut writes = Vec::new();
+            for t in [1000, 1060, 1120, 1180, 1240] {
+                snap.timestamp = t;
+                snap.battery_pause_registers_observed_at = Some(t);
+                writes.extend(owners.poll(&snap, false));
+            }
+            assert!(
+                writes
+                    .iter()
+                    .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 4)),
+                "temperature={temperature}: {writes:?}"
+            );
+            assert!(owners.native_hold.is_none(), "temperature={temperature}");
+        }
+    }
+
+    #[test]
+    fn a_native_load_limiter_pauses_and_restores_without_the_reserve() {
+        let mut owners = Owners::new();
+        assert!(owners.poll(&aio_load_snap(4000, 1000), false).is_empty());
+        let start = owners.poll(&aio_load_snap(4000, 1001), false);
+        assert_eq!(start.len(), 1);
+        assert_eq!(start[0].0, NATIVE_LOAD_LIMITER_LABEL);
+        assert_eq!(
+            values(&start[0].1),
+            vec![(319, 0), (320, 2359), (318, 2)],
+            "window first, then mode; never HR 110"
+        );
+        assert_eq!(owners.load_state, LoadLimiterState::Paused);
+        assert_eq!(
+            owners.native_hold.as_ref().map(|hold| hold.owners),
+            Some(crate::inverter::native_pause::OWNER_DISCHARGE)
+        );
+        assert_eq!(owners.saved, None, "a native pause has no reserve baseline");
+
+        // Fresh read-back confirms the pause: nothing more is sent.
+        assert!(owners
+            .poll(&confirmed_native_load(aio_load_snap(4000, 1030)), false)
+            .is_empty());
+
+        // The load drops: one poll of recovery still holds, the next releases.
+        let mut low = confirmed_native_load(aio_load_snap(500, 1060));
+        low.timestamp = 1060;
+        low.battery_pause_registers_observed_at = Some(1060);
+        assert!(owners.poll(&low, false).is_empty());
+        assert_eq!(
+            owners.load_state,
+            LoadLimiterState::LowLoadPending { consecutive: 1 }
+        );
+        let mut low = confirmed_native_load(aio_load_snap(500, 1090));
+        low.timestamp = 1090;
+        low.battery_pause_registers_observed_at = Some(1090);
+        let release = owners.poll(&low, false);
+        assert_eq!(release.len(), 1);
+        assert_eq!(release[0].0, NATIVE_LOAD_LIMITER_LABEL);
+        assert_eq!(
+            values(&release[0].1),
+            vec![(318, 0), (319, 0), (320, 0)],
+            "mode first, then the window; never HR 110"
+        );
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert_eq!(owners.saved, None);
+
+        // Fresh read-back of the prior registers drops the record.
+        assert!(owners.poll(&aio_load_snap(500, 1120), false).is_empty());
+        assert!(owners.native_hold.is_none());
+    }
+
+    #[test]
+    fn a_native_load_limiter_reasserts_a_fresh_lapse_in_every_active_state() {
+        // 9 Dec 16:42/17:08: the pause was reverted, the state moved through
+        // LowLoadPending, and the card said paused while the battery
+        // discharged. A fresh read that doesn't show HEM's mode is answered
+        // on that poll, whatever the active state.
+        for state in [
+            LoadLimiterState::Paused,
+            LoadLimiterState::LowLoadPending { consecutive: 0 },
+            LoadLimiterState::PausedFromRestart,
+        ] {
+            let mut owners = Owners::new();
+            assert!(owners.poll(&aio_load_snap(4000, 2000), false).is_empty());
+            assert_eq!(owners.poll(&aio_load_snap(4000, 2001), false).len(), 1);
+            owners.load_state = state.clone();
+            let writes = owners.poll(&aio_load_snap(4000, 2030), false);
+            assert_eq!(writes.len(), 1, "{state:?}: {writes:?}");
+            assert_eq!(writes[0].0, NATIVE_LOAD_LIMITER_LABEL);
+            assert_eq!(
+                values(&writes[0].1),
+                vec![(319, 0), (320, 2359), (318, 2)],
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_restart_mid_native_pause_re_pauses_high_and_restores_low() {
+        let capture = || crate::inverter::native_pause::NativePauseHold {
+            inverter_serial: "AIO-1".into(),
+            device_type_code: "8001".into(),
+            firmware_version: String::new(),
+            prior_mode: 0,
+            prior_start: 0,
+            prior_end: 0,
+            owners: crate::inverter::native_pause::OWNER_DISCHARGE,
+            applied_mode: 2,
+            applied_start: 0,
+            applied_end: 2359,
+            mode_only: false,
+            unreadable: false,
+            dispatch_hold: false,
+            discharge_held: false,
+        };
+        // The load is still high: keep the persisted pause, no new write.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        owners.native_hold = Some(capture());
+        let high = confirmed_native_load(aio_load_snap(4000, 5000));
+        assert!(owners.poll(&high, false).is_empty());
+        assert_eq!(owners.load_state, LoadLimiterState::Paused);
+        assert!(owners.native_hold.is_some());
+
+        // The load has dropped while HEM was down: release and restore.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        owners.native_hold = Some(capture());
+        let low = confirmed_native_load(aio_load_snap(500, 6000));
+        let writes = owners.poll(&low, false);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, NATIVE_LOAD_LIMITER_LABEL);
+        assert_eq!(values(&writes[0].1), vec![(318, 0), (319, 0), (320, 0)]);
+        // Released at once like any other release (review, 10 Dec, #5); the
+        // record carries the restore until it reads back.
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert_eq!(owners.native_hold.as_ref().map(|hold| hold.owners), Some(0));
+        assert!(owners.poll(&aio_load_snap(500, 6030), false).is_empty());
+        assert!(owners.native_hold.is_none());
+    }
+
+    #[test]
+    fn a_stale_read_does_not_reassert_a_native_load_pause() {
+        let mut owners = Owners::new();
+        assert!(owners.poll(&aio_load_snap(4000, 3000), false).is_empty());
+        assert_eq!(owners.poll(&aio_load_snap(4000, 3001), false).len(), 1);
+        let mut stale = aio_load_snap(4000, 3030);
+        stale.battery_pause_registers_observed_at = Some(3000);
+        assert!(owners.poll(&stale, false).is_empty());
+    }
+
+    #[test]
+    fn disabling_the_native_load_limiter_releases_the_pause_at_once_in_the_state_machine() {
+        let mut owners = Owners::new();
+        assert!(owners.poll(&aio_load_snap(4000, 4000), false).is_empty());
+        assert_eq!(owners.poll(&aio_load_snap(4000, 4001), false).len(), 1);
+        owners.load_config.enabled = false;
+        let confirmed = confirmed_native_load(aio_load_snap(4000, 4030));
+        let writes = owners.poll(&confirmed, false);
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].0, NATIVE_LOAD_LIMITER_LABEL);
+        assert_eq!(values(&writes[0].1), vec![(318, 0), (319, 0), (320, 0)]);
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+    }
+
+    fn gen3_dispatch_snap(mode: BatteryMode, reserve: u8, timestamp: i64) -> InverterSnapshot {
+        InverterSnapshot {
+            timestamp,
+            battery_mode: mode,
+            battery_reserve: reserve,
+            device_type: DeviceType::Gen3Hybrid,
+            device_type_code: "2001".into(),
+            inverter_serial: "G3-1".into(),
+            battery_pause_mode_raw: Some(0),
+            battery_pause_slot_start_raw: Some(0),
+            battery_pause_slot_end_raw: Some(0),
+            battery_pause_registers_observed_at: Some(timestamp),
+            ..Default::default()
+        }
+    }
+
+    fn writes_register(batches: &[(&'static str, Vec<RegisterWrite>)], address: u16) -> bool {
+        batches
             .iter()
-            .find(|(label, _)| *label == "Load limiter")
-            .expect("the load limiter restores its reserve mid-dispatch");
-        assert!(has_write(&load.1, HR_BATTERY_SOC_RESERVE, 23));
+            .any(|(_, writes)| writes.iter().any(|w| w.address == address))
+    }
+
+    #[test]
+    fn a_gen3_dispatch_hold_pauses_with_hr318_and_leaves_the_reserve_alone() {
+        // #529 phase 4: the reserve = 100 hold trickle-charged the battery on
+        // every model it ran on. Wherever HR 318 works the hold pauses with
+        // it, as on the AIO, and the reserve is never written.
+        let mut owners = Owners::new();
+        let mut snap = gen3_dispatch_snap(BatteryMode::Eco, 23, 1000);
+        snap.battery_pause_slot_start_raw = Some(1600);
+        snap.battery_pause_slot_end_raw = Some(1900);
+        let start = owners.poll(&snap, true);
+        assert_eq!(start.len(), 1, "{start:?}");
+        assert_eq!(start[0].0, DISPATCH_HOLD_LABEL);
+        assert_eq!(values(&start[0].1), vec![(319, 0), (320, 2359), (318, 2)]);
+        assert!(!writes_register(&start, HR_BATTERY_SOC_RESERVE));
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
+        assert!(owners
+            .native_hold
+            .as_ref()
+            .is_some_and(|hold| hold.dispatch_hold));
+
+        let mut held = gen3_dispatch_snap(BatteryMode::Eco, 23, 1030);
+        held.battery_pause_mode_raw = Some(2);
+        held.battery_pause_slot_end_raw = Some(2359);
+        assert!(owners.poll(&held, true).is_empty());
+
+        held.timestamp = 1060;
+        held.battery_pause_registers_observed_at = Some(1060);
+        let end = owners.poll(&held, false);
+        assert_eq!(values(&end[0].1), vec![(318, 0), (319, 1600), (320, 1900)]);
+        assert!(!writes_register(&end, HR_BATTERY_SOC_RESERVE));
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Releasing);
+        assert_eq!(owners.saved, None);
+    }
+
+    #[test]
+    fn a_load_limiter_native_pause_is_not_reported_as_the_dispatch_hold() {
+        // Code review #2: on an AIO any native record moved the dispatch hold
+        // to Holding/Releasing, so the load limiter's pause refused Force and
+        // Pause with "dispatch hold restoring".
+        let mut owners = Owners::new();
+        owners.poll(&aio_load_snap(4000, 1000), false);
+        assert_eq!(owners.poll(&aio_load_snap(4000, 1001), false).len(), 1);
+        assert!(owners.native_hold.is_some());
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
+        owners.poll(&confirmed_native_load(aio_load_snap(4000, 1030)), false);
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
+
+        // A dispatch joining the limiter's pause is the hold's too.
+        owners.poll(&confirmed_native_load(aio_load_snap(4000, 1060)), true);
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
+        // The dispatch ends with the limiter still holding: not the hold's.
+        owners.poll(&confirmed_native_load(aio_load_snap(4000, 1090)), false);
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
+
+        // The limiter releases: still not the hold's restore.
+        owners.load_config.enabled = false;
+        let release = owners.poll(&confirmed_native_load(aio_load_snap(500, 1120)), false);
+        assert!(
+            writes_register(&release, crate::modbus::registers::HR_BATTERY_PAUSE_MODE),
+            "{release:?}"
+        );
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
+    }
+
+    #[test]
+    fn a_refused_native_load_pause_backs_off_instead_of_resending_every_poll() {
+        // Code review #3: the lapse reassert bypassed the #431 back-off.
+        let mut owners = Owners::new();
+        owners.poll(&aio_load_snap(4000, 1000), false);
+        assert_eq!(owners.poll(&aio_load_snap(4000, 1001), false).len(), 1);
+        assert!(owners
+            .poll(&confirmed_native_load(aio_load_snap(4000, 1030)), false)
+            .is_empty());
+        // The pause lapses and the inverter keeps refusing it.
+        assert_eq!(owners.poll(&aio_load_snap(4000, 1060), false).len(), 1);
+        assert_eq!(owners.poll(&aio_load_snap(4000, 1090), false).len(), 1);
+        for t in [1120, 1150, 1300] {
+            let writes = owners.poll(&aio_load_snap(4000, t), false);
+            assert!(writes.is_empty(), "t={t}: {writes:?}");
+        }
+        assert_eq!(owners.poll(&aio_load_snap(4000, 1390), false).len(), 1);
+    }
+
+    fn gen3_load_snap(home_power: i32, timestamp: i64) -> InverterSnapshot {
+        InverterSnapshot {
+            home_power,
+            soc: 50,
+            firmware_version: "310".into(),
+            ..gen3_dispatch_snap(BatteryMode::Eco, 4, timestamp)
+        }
+    }
+
+    fn gen3_reserve_snap(reserve: u8, home_power: i32, timestamp: i64) -> InverterSnapshot {
+        InverterSnapshot {
+            battery_reserve: reserve,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            soc: 37,
+            ..gen3_load_snap(home_power, timestamp)
+        }
+    }
+
+    fn writes_reserve(batches: &[(&'static str, Vec<RegisterWrite>)], reserve: u16) -> bool {
+        batches
+            .iter()
+            .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, reserve))
+    }
+
+    /// A load limiter pausing through the reserve when HEM was upgraded (an
+    /// older HEM started it under the external pause): it finishes there.
+    fn reserve_pause_from_before(owners: &mut Owners) {
+        owners.load_state = LoadLimiterState::Paused;
+        owners.saved = Some(LoadLimiterSaved { reserve: 20 });
+    }
+
+    #[test]
+    fn a_reserve_load_pause_the_dispatch_hold_joins_still_puts_the_reserve_back() {
+        // Review, 10 Dec, #4: the hold's native record has a discharge owner,
+        // which made the reserve-path limiter look native; its saved reserve
+        // was never written back.
+        let mut owners = Owners::new();
+        reserve_pause_from_before(&mut owners);
+        // The hold shares the reserve pause instead, as the temperature
+        // limiter and the dashboard Pause do.
+        let start = owners.poll(&gen3_reserve_snap(37, 4000, 1000), true);
+        assert!(pause_regs(&start).is_empty(), "{start:?}");
+        assert!(owners.native_hold.is_none());
+        assert!(owners.dispatch_state.is_actively_pausing());
+        let raised = |home_power, timestamp| InverterSnapshot {
+            battery_mode: BatteryMode::EcoPaused,
+            ..gen3_reserve_snap(100, home_power, timestamp)
+        };
+        owners.poll(&raised(500, 1030), true);
+        owners.poll(&raised(500, 1060), true);
+        // The smart charge ends with the load low: the user's 20 comes back.
+        let mut release = Vec::new();
+        for t in [1090, 1120, 1150] {
+            release.extend(owners.poll(&raised(500, t), false));
+        }
+        assert!(writes_reserve(&release, 20), "{release:?}");
+        assert!(pause_regs(&release).is_empty(), "{release:?}");
+        assert!(owners.native_hold.is_none());
+    }
+
+    #[test]
+    fn a_reserve_load_pause_under_the_external_pause_puts_the_reserve_back() {
+        // Review (10 Dec) #2: the external pause counted as a reserve
+        // co-owner, so the release wrote nothing; it never restores HR 110.
+        let mut owners = Owners::new();
+        owners.external_pause = true;
+        reserve_pause_from_before(&mut owners);
+        let held = owners.poll(&gen3_reserve_snap(37, 4000, 1000), false);
+        assert!(owners.native_hold.is_none(), "{held:?}");
+        owners.poll(&gen3_reserve_snap(37, 500, 1060), false);
+        let release = owners.poll(&gen3_reserve_snap(37, 500, 1090), false);
+        assert!(writes_reserve(&release, 20), "{release:?}");
+    }
+
+    #[test]
+    fn a_reserve_load_pause_finishes_on_the_reserve_when_the_external_pause_ends() {
+        // Review (10 Dec) #2: moving to HR 318 mid-pause left reserve = SOC.
+        let mut owners = Owners::new();
+        owners.external_pause = true;
+        reserve_pause_from_before(&mut owners);
+        owners.poll(&gen3_reserve_snap(37, 4000, 1000), false);
+        owners.external_pause = false;
+        let held = owners.poll(&gen3_reserve_snap(37, 4000, 1060), false);
+        assert!(
+            !writes_register(&held, crate::modbus::registers::HR_BATTERY_PAUSE_MODE),
+            "{held:?}"
+        );
+        assert!(owners.native_hold.is_none());
+        owners.poll(&gen3_reserve_snap(37, 500, 1090), false);
+        let release = owners.poll(&gen3_reserve_snap(37, 500, 1120), false);
+        assert!(writes_reserve(&release, 20), "{release:?}");
+    }
+
+    #[test]
+    fn under_the_external_pause_the_load_limiter_waits_then_pauses_natively() {
+        // #529 phase 5: a model with HR 318 never pauses with the reserve.
+        // The external pause owns HR 318 while it runs, so the limiter starts
+        // nothing (no reserve = SOC, no record over another pause) and takes
+        // HR 318 once it ends.
+        let mut owners = Owners::new();
+        owners.external_pause = true;
+        for t in [1000, 1030, 1060] {
+            let writes = owners.poll(&gen3_load_snap(4000, t), false);
+            assert!(writes.is_empty(), "t={t}: {writes:?}");
+            assert!(owners.native_hold.is_none());
+            assert_eq!(owners.saved, None);
+        }
+        owners.external_pause = false;
+        let writes = owners.poll(&gen3_load_snap(4000, 1090), false);
+        assert!(
+            writes_register(&writes, crate::modbus::registers::HR_BATTERY_PAUSE_MODE),
+            "{writes:?}"
+        );
+        assert!(
+            !writes_register(&writes, HR_BATTERY_SOC_RESERVE),
+            "{writes:?}"
+        );
+        assert!(owners.native_hold.is_some());
+    }
+
+    #[test]
+    fn an_eco_paused_with_no_record_is_left_alone_and_never_reserve_paused() {
+        // A reserve-100 pause another app (or an older HEM) left already
+        // stops discharge: the limiter waits natively rather than taking it
+        // over on the reserve path.
+        let mut owners = Owners::new();
+        let paused = |t| InverterSnapshot {
+            battery_mode: BatteryMode::EcoPaused,
+            ..gen3_reserve_snap(100, 4000, t)
+        };
+        for t in [1000, 1030, 1060] {
+            let writes = owners.poll(&paused(t), false);
+            assert!(
+                !writes_register(&writes, HR_BATTERY_SOC_RESERVE),
+                "t={t}: {writes:?}"
+            );
+        }
+        assert_eq!(owners.saved, None);
+    }
+
+    #[test]
+    fn a_native_start_waiting_for_its_record_stays_native() {
+        // Re-audit of the #2 fix: Paused with no record yet (no fresh read)
+        // must not drop to the reserve path, whose release would write 4
+        // over the user's reserve.
+        let mut owners = Owners::new();
+        owners.poll(&gen3_load_snap(4000, 1000), false);
+        let stale = InverterSnapshot {
+            battery_pause_registers_observed_at: None,
+            ..gen3_load_snap(4000, 1001)
+        };
+        let writes = owners.poll(&stale, false);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(owners.load_state, LoadLimiterState::Paused);
+        let writes = owners.poll(&stale, false);
+        assert!(
+            !writes_register(&writes, HR_BATTERY_SOC_RESERVE),
+            "{writes:?}"
+        );
+        assert_eq!(owners.saved, None);
+        let start = owners.poll(&gen3_load_snap(4000, 1060), false);
+        assert!(writes_register(
+            &start,
+            crate::modbus::registers::HR_BATTERY_PAUSE_MODE
+        ));
+    }
+
+    #[test]
+    fn a_reserve_load_pause_back_from_a_restart_puts_the_reserve_back() {
+        // Review (10 Dec) #2: the native restart path took the reserve-path
+        // pause's Eco registers as already restored.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        owners.saved = Some(LoadLimiterSaved { reserve: 20 });
+        let writes = owners.poll(&gen3_reserve_snap(37, 500, 1000), false);
+        assert!(writes_reserve(&writes, 20), "{writes:?}");
+    }
+
+    #[test]
+    fn a_reserve_pause_back_from_a_restart_is_not_restored_by_soc_drift() {
+        // Review (10 Dec, 3rd) #1: the pause held reserve 60 at SOC 60; the
+        // SOC drifted to 64 while HEM was down, so the reserve no longer
+        // "held the SOC" and counted as restored. The saved 10 was dropped.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        owners.saved = Some(LoadLimiterSaved { reserve: 10 });
+        let snap = InverterSnapshot {
+            soc: 64,
+            ..gen3_reserve_snap(60, 500, 1000)
+        };
+        let writes = owners.poll(&snap, false);
+        assert!(writes_reserve(&writes, 10), "{writes:?}");
+        assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 10 }));
+    }
+
+    #[test]
+    fn a_restart_with_no_baseline_leaves_the_users_own_reserve_alone() {
+        // Re-audit of #1: without a saved baseline the restore would be 4,
+        // written over a reserve the user set that no longer holds the SOC.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        owners.saved = None;
+        let snap = InverterSnapshot {
+            timestamp: 1000,
+            ..gen1_fallback_snap(20, 60, 500)
+        };
+        let writes = owners.poll(&snap, false);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        // A reserve still holding the SOC is HEM's pause: put back to 4.
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        let snap = InverterSnapshot {
+            timestamp: 1030,
+            ..gen1_fallback_snap(59, 60, 500)
+        };
+        let writes = owners.poll(&snap, false);
+        assert!(writes_reserve(&writes, 4), "{writes:?}");
+    }
+
+    #[test]
+    fn a_temperature_reserve_pause_back_from_a_restart_is_not_restored_by_soc_drift() {
+        let config = TemperatureLimiterConfig {
+            enabled: true,
+            ..TemperatureLimiterConfig::default()
+        };
+        let mut state = TemperatureLimiterState::PausedFromRestart;
+        let mut saved = Some(LoadLimiterSaved { reserve: 10 });
+        let snap = InverterSnapshot {
+            inverter_temperature: 20.0,
+            ..gen1_fallback_snap(60, 64, 500)
+        };
+        let writes = check_temperature_limiter(&snap, &config, &mut state, &mut saved, false)
+            .expect("restore");
+        assert!(has_write(&writes, HR_BATTERY_SOC_RESERVE, 10), "{writes:?}");
+        assert_eq!(saved, Some(LoadLimiterSaved { reserve: 10 }));
+        // Once the restore reads back, it settles.
+        let restored = InverterSnapshot {
+            inverter_temperature: 20.0,
+            ..gen1_fallback_snap(10, 64, 500)
+        };
+        assert!(
+            check_temperature_limiter(&restored, &config, &mut state, &mut saved, false).is_none()
+        );
+        assert_eq!(state, TemperatureLimiterState::Idle);
+        assert_eq!(saved, None);
+    }
+
+    #[test]
+    fn a_limiter_left_holding_the_dispatch_holds_100_brings_it_down_to_the_soc() {
+        // Review (10 Dec, 3rd) #2: on a Gen3 the reserve dispatch hold pauses
+        // at 100. A load limiter that joined it took 100 as its own pause, so
+        // when the dispatch ended the battery kept charging towards 100%.
+        let held = |reserve: u8, home_power: i32, t: i64| InverterSnapshot {
+            battery_mode: BatteryMode::from_registers(1, false, u16::from(reserve)),
+            ..gen3_reserve_snap(reserve, home_power, t)
+        };
+        let mut owners = Owners::new();
+        owners.dispatch_state = DispatchHoldState::Holding;
+        owners.saved = Some(LoadLimiterSaved { reserve: 20 });
+        owners.poll(&held(100, 4000, 1000), true);
+        owners.poll(&held(100, 4000, 1030), true);
+        assert!(owners.load_state.is_actively_pausing());
+        // While the car's hold still holds 100, nobody fights it.
+        let during = owners.poll(&held(100, 4000, 1060), true);
+        assert!(!writes_reserve(&during, 37), "{during:?}");
+
+        // The dispatch ends; the limiter now holds the SOC, not 100.
+        let after = owners.poll(&held(100, 4000, 1090), false);
+        assert!(writes_reserve(&after, 37), "{after:?}");
+        assert!(!writes_reserve(&after, 20), "{after:?}");
+        // And keeps asking until it reads back.
+        let retried = owners.poll(&held(100, 4000, 1120), false);
+        assert!(writes_reserve(&retried, 37), "{retried:?}");
+        assert!(owners.poll(&held(37, 4000, 1150), false).is_empty());
+    }
+
+    #[test]
+    fn a_temperature_pause_left_holding_the_dispatch_holds_100_brings_it_down_to_the_soc() {
+        let mut owners = hot_owners();
+        owners.dispatch_state = DispatchHoldState::Holding;
+        owners.saved = Some(LoadLimiterSaved { reserve: 20 });
+        owners.temperature_state = TemperatureLimiterState::Paused;
+        let held = |reserve: u8, t: i64| InverterSnapshot {
+            inverter_temperature: 65.0,
+            battery_mode: BatteryMode::from_registers(1, false, u16::from(reserve)),
+            ..gen3_reserve_snap(reserve, 500, t)
+        };
+        let during = owners.poll(&held(100, 1000), true);
+        assert!(!writes_reserve(&during, 37), "{during:?}");
+        owners.poll(&held(100, 1030), false);
+        let after = owners.poll(&held(100, 1060), false);
+        assert!(writes_reserve(&after, 37), "{after:?}");
+    }
+
+    #[test]
+    fn a_refused_native_pause_backs_off_on_a_model_with_a_reserve_dispatch_hold() {
+        // Review (10 Dec) #1: off the AIO the reserve dispatch hold shared
+        // the retry and reset it every poll with no dispatch running, so the
+        // native pause was resent every poll and never gave up.
+        let mut owners = Owners::new();
+        owners.poll(&gen3_load_snap(4000, 1000), false);
+        assert_eq!(owners.poll(&gen3_load_snap(4000, 1001), false).len(), 1);
+        assert_eq!(owners.poll(&gen3_load_snap(4000, 1030), false).len(), 1);
+        for t in [1060, 1090, 1200] {
+            let writes = owners.poll(&gen3_load_snap(4000, t), false);
+            assert!(writes.is_empty(), "t={t}: {writes:?}");
+        }
+        assert!(owners.native_retry.failing());
+        assert!(!owners.dispatch_retry.failing(), "not the car's hold");
+    }
+
+    #[test]
+    fn a_refused_native_restore_gives_up_on_a_model_with_a_reserve_dispatch_hold() {
+        let mut owners = Owners::new();
+        owners.poll(&gen3_load_snap(4000, 1000), false);
+        owners.poll(&gen3_load_snap(4000, 1001), false);
+        owners.poll(&confirmed_native_load(gen3_load_snap(4000, 1030)), false);
+        // Load drops; the restore is never taken.
+        let mut t = 1060;
+        while owners.native_hold.is_some() && t < 1060 + 20 * 60 {
+            owners.poll(&confirmed_native_load(gen3_load_snap(500, t)), false);
+            t += 30;
+        }
+        assert!(
+            owners.native_hold.is_none(),
+            "the restore gives up after 15 minutes"
+        );
+        // The limiter has let go by then; the alert is the native pause's,
+        // never the car's.
+        assert_eq!(
+            owners.native_retry.take_gave_up_source().as_deref(),
+            Some("native_pause")
+        );
+    }
+
+    #[test]
+    fn a_native_pause_and_a_reserve_dispatch_hold_keep_separate_retries() {
+        // Both can hold at once on a Gen3: the load limiter on HR 318 and the
+        // hold on the reserve.
+        let mut owners = Owners::new();
+        owners.poll(&gen3_load_snap(4000, 1000), false);
+        owners.poll(&gen3_load_snap(4000, 1001), false);
+        let paused = confirmed_native_load(gen3_load_snap(4000, 1030));
+        owners.poll(&paused, true);
+        assert_eq!(owners.dispatch_state, DispatchHoldState::Holding);
+        assert!(!owners.native_retry.failing());
+    }
+
+    #[test]
+    fn an_aio_reserve_dispatch_hold_from_an_older_hem_finishes_on_the_reserve() {
+        // Review (10 Dec) #6: on the AIO the hold went straight to the native
+        // path, so a reserve hold persisted by an older HEM was mapped to
+        // Idle and reserve 100 was never put back.
+        let mut owners = Owners::new();
+        owners.dispatch_state = DispatchHoldState::Releasing;
+        owners.saved = Some(LoadLimiterSaved { reserve: 20 });
+        let snap = InverterSnapshot {
+            battery_mode: BatteryMode::EcoPaused,
+            battery_reserve: 100,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            ..aio_snap(0, 0, 0, 1000)
+        };
+        let writes = owners.poll(&snap, false);
+        assert!(
+            writes
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 20)),
+            "{writes:?}"
+        );
+        assert!(owners.native_hold.is_none(), "no native pause started");
+    }
+
+    #[test]
+    fn a_limiter_back_from_a_restart_settles_once_it_releases() {
+        // Review (10 Dec) #5: with no record and the battery moved off Eco
+        // while HEM was down, the native `PausedFromRestart` returned Release
+        // every poll and never left. With no record the pause was a reserve
+        // one (a record is saved before any HR 318 write), so it finishes on
+        // the reserve path and settles once Eco reads back.
+        let mut owners = Owners::new();
+        owners.load_state = LoadLimiterState::PausedFromRestart;
+        let snap = InverterSnapshot {
+            battery_mode: BatteryMode::TimedDemand,
+            ..aio_load_snap(500, 1000)
+        };
+        let writes = owners.poll(&snap, false);
+        assert!(
+            !writes_register(&writes, crate::modbus::registers::HR_BATTERY_PAUSE_MODE),
+            "{writes:?}"
+        );
+        assert!(owners.native_hold.is_none());
+        let restored = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_power_mode: 1,
+            battery_reserve: 4,
+            ..aio_load_snap(500, 1030)
+        };
+        owners.poll(&restored, false);
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert!(!owners.load_state.is_actively_pausing());
+    }
+
+    #[test]
+    fn a_stuck_limiter_restore_on_the_aio_is_not_blamed_on_the_car() {
+        // Review (10 Dec) #4: once the limiter was Idle, `dispatch_native`
+        // made the restore the dispatch hold's: its label, its arbiter owner
+        // and the "after a smart charge" give-up alert.
+        let mut owners = Owners::new();
+        owners.poll(&aio_load_snap(4000, 1000), false);
+        owners.poll(&aio_load_snap(4000, 1001), false);
+        owners.poll(&confirmed_native_load(aio_load_snap(4000, 1030)), false);
+        let mut t = 1060;
+        while owners.native_hold.is_some() && t < 1060 + 20 * 60 {
+            let writes = owners.poll(&confirmed_native_load(aio_load_snap(500, t)), false);
+            assert!(
+                writes
+                    .iter()
+                    .all(|(label, _)| *label != DISPATCH_HOLD_LABEL),
+                "t={t}: {writes:?}"
+            );
+            t += 30;
+        }
+        assert!(owners.native_hold.is_none());
+        assert_ne!(
+            owners.native_retry.take_gave_up_source().as_deref(),
+            Some("dispatch_hold")
+        );
+    }
+
+    // ---- Phase 3: temperature limiter and dashboard Pause on the record ----
+
+    fn hot_owners() -> Owners {
+        let mut owners = Owners::new();
+        owners.temperature_config = TemperatureLimiterConfig {
+            enabled: true,
+            confirmation_readings: 1,
+            ..TemperatureLimiterConfig::default()
+        };
+        owners.load_config.enabled = false;
+        owners
+    }
+
+    fn aio_temp_snap(temperature: f32, timestamp: i64) -> InverterSnapshot {
+        InverterSnapshot {
+            inverter_temperature: temperature,
+            soc: 50,
+            battery_reserve: 20,
+            ..aio_load_snap(500, timestamp)
+        }
+    }
+
+    #[test]
+    fn the_temperature_limiter_pauses_on_hr318_without_touching_the_reserve() {
+        let mut owners = hot_owners();
+        let start = owners.poll(&aio_temp_snap(65.0, 1000), false);
+        assert_eq!(start.len(), 1, "{start:?}");
+        assert_eq!(start[0].0, NATIVE_TEMPERATURE_LIMITER_LABEL);
+        assert_eq!(values(&start[0].1), vec![(319, 0), (320, 2359), (318, 2)]);
+        assert!(!writes_register(&start, HR_BATTERY_SOC_RESERVE));
+        assert_eq!(owners.temperature_state, TemperatureLimiterState::Paused);
+        assert_eq!(owners.saved, None);
+
+        assert!(owners
+            .poll(&confirmed_native_load(aio_temp_snap(65.0, 1030)), false)
+            .is_empty());
+        let restore = owners.poll(&confirmed_native_load(aio_temp_snap(50.0, 1060)), false);
+        assert_eq!(values(&restore[0].1), vec![(318, 0), (319, 0), (320, 0)]);
+        assert!(!writes_register(&restore, HR_BATTERY_SOC_RESERVE));
+        assert_eq!(owners.temperature_state, TemperatureLimiterState::Idle);
+        owners.poll(&aio_temp_snap(50.0, 1090), false);
+        assert!(owners.native_hold.is_none());
+    }
+
+    #[test]
+    fn the_temperature_limiter_pauses_from_any_mode_on_hr318() {
+        // A safety owner: it pauses a Timed Export too, as its reserve path
+        // always did, but leaves the mode alone.
+        let mut owners = hot_owners();
+        let snap = InverterSnapshot {
+            battery_mode: BatteryMode::TimedExport,
+            battery_power_mode: 0,
+            enable_discharge: true,
+            ..aio_temp_snap(65.0, 1000)
+        };
+        let start = owners.poll(&snap, false);
+        assert!(
+            writes_register(&start, crate::modbus::registers::HR_BATTERY_PAUSE_MODE),
+            "{start:?}"
+        );
+        assert!(!writes_register(&start, HR_BATTERY_POWER_MODE));
+    }
+
+    #[test]
+    fn the_temperature_and_load_limiters_share_the_native_pause() {
+        let mut owners = hot_owners();
+        owners.load_config.enabled = true;
+        let hot_and_loaded = |t| InverterSnapshot {
+            home_power: 4000,
+            ..confirmed_native_load(aio_temp_snap(65.0, t))
+        };
+        owners.poll(&aio_temp_snap(65.0, 1000), false);
+        owners.poll(&hot_and_loaded(1030), false);
+        owners.poll(&hot_and_loaded(1060), false);
+        assert_eq!(owners.load_state, LoadLimiterState::Paused);
+        assert_eq!(owners.temperature_state, TemperatureLimiterState::Paused);
+
+        // Cooled, but the load is still high: no restore.
+        let cool_loaded = InverterSnapshot {
+            home_power: 4000,
+            ..confirmed_native_load(aio_temp_snap(50.0, 1090))
+        };
+        let writes = owners.poll(&cool_loaded, false);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(owners.temperature_state, TemperatureLimiterState::Idle);
+        assert_eq!(
+            owners.native_hold.as_ref().map(|hold| hold.owners),
+            Some(crate::inverter::native_pause::OWNER_DISCHARGE)
+        );
+    }
+
+    #[test]
+    fn a_temperature_pause_back_from_a_restart_rejoins_or_releases() {
+        let mut owners = hot_owners();
+        owners.poll(&aio_temp_snap(65.0, 1000), false);
+        let record = owners.native_hold.clone();
+
+        let mut hot = hot_owners();
+        hot.temperature_state = TemperatureLimiterState::PausedFromRestart;
+        hot.native_hold = record.clone();
+        assert!(hot
+            .poll(&confirmed_native_load(aio_temp_snap(65.0, 5000)), false)
+            .is_empty());
+        assert_eq!(hot.temperature_state, TemperatureLimiterState::Paused);
+
+        let mut cool = hot_owners();
+        cool.temperature_state = TemperatureLimiterState::PausedFromRestart;
+        cool.native_hold = record;
+        let restore = cool.poll(&confirmed_native_load(aio_temp_snap(50.0, 5000)), false);
+        assert_eq!(values(&restore[0].1), vec![(318, 0), (319, 0), (320, 0)]);
+        assert_eq!(cool.temperature_state, TemperatureLimiterState::Idle);
+    }
+
+    #[test]
+    fn the_temperature_fallback_holds_the_soc_not_100() {
+        let mut owners = hot_owners();
+        let snap = InverterSnapshot {
+            inverter_temperature: 65.0,
+            ..gen1_fallback_snap(20, 37, 500)
+        };
+        let start = owners.poll(&snap, false);
+        assert!(
+            start
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 37)),
+            "{start:?}"
+        );
+        assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 20 }));
+        // Applied: SOC creep doesn't rewrite it.
+        let held = InverterSnapshot {
+            inverter_temperature: 65.0,
+            ..gen1_fallback_snap(37, 38, 500)
+        };
+        assert!(owners.poll(&held, false).is_empty());
+    }
+
+    #[test]
+    fn the_dashboard_pause_holds_the_native_pause_until_resume() {
+        let mut owners = Owners::new();
+        owners.manual_pause = true;
+        let start = owners.poll(&aio_load_snap(500, 1000), false);
+        assert_eq!(start.len(), 1, "{start:?}");
+        assert_eq!(start[0].0, NATIVE_MANUAL_PAUSE_LABEL);
+        assert_eq!(values(&start[0].1), vec![(319, 0), (320, 2359), (318, 2)]);
+        assert!(owners
+            .poll(&confirmed_native_load(aio_load_snap(500, 1030)), false)
+            .is_empty());
+        // Resume clears the flag (and the API queues the restore); the poll
+        // then finishes the restore.
+        owners.manual_pause = false;
+        let restore = owners.poll(&confirmed_native_load(aio_load_snap(500, 1060)), false);
+        assert_eq!(values(&restore[0].1), vec![(318, 0), (319, 0), (320, 0)]);
+    }
+
+    #[test]
+    fn a_pause_started_under_force_owes_back_forces_baseline() {
+        // Code review (11 Dec) #4: Force Discharge cleared HR 318; a pause
+        // starting meanwhile must owe back the user's window Force will put
+        // back, not Force's temporary mode 0.
+        let mut owners = Owners::new();
+        owners.manual_pause = true;
+        owners.borrowed_prior = Some((2, 1900, 1600));
+        let start = owners.poll(&aio_load_snap(500, 1000), false);
+        assert_eq!(values(&start[0].1), vec![(319, 0), (320, 2359), (318, 2)]);
+        assert_eq!(
+            owners.native_hold.as_ref().map(|h| h.prior()),
+            Some((2, 1900, 1600))
+        );
+    }
+
+    #[test]
+    fn the_dashboard_pause_waits_for_the_external_pause_to_end() {
+        // Like the limiters: never a second owner of HR 318 over the
+        // external pause's own capture.
+        let mut owners = Owners::new();
+        owners.manual_pause = true;
+        owners.external_pause = true;
+        let writes = owners.poll(&aio_load_snap(500, 1000), false);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert!(owners.native_hold.is_none());
+        owners.external_pause = false;
+        assert_eq!(owners.poll(&aio_load_snap(500, 1030), false).len(), 1);
+    }
+
+    #[test]
+    fn the_dashboard_pause_outlasts_a_limiter_it_joined() {
+        // Review (10 Dec) #3 on the native path: the limiter letting go must
+        // not restore a pause the user asked for.
+        let mut owners = Owners::new();
+        owners.poll(&aio_load_snap(4000, 1000), false);
+        owners.poll(&aio_load_snap(4000, 1001), false);
+        owners.manual_pause = true;
+        owners.poll(&confirmed_native_load(aio_load_snap(4000, 1030)), false);
+        owners.poll(&confirmed_native_load(aio_load_snap(500, 1060)), false);
+        let writes = owners.poll(&confirmed_native_load(aio_load_snap(500, 1090)), false);
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(
+            owners.native_hold.as_ref().map(|hold| hold.owners),
+            Some(crate::inverter::native_pause::OWNER_DISCHARGE)
+        );
+    }
+
+    #[test]
+    fn the_stamp_names_the_temperature_and_manual_owners() {
+        let mut snap = aio_snap(2, 0, 2359, 1000);
+        let hold = crate::inverter::native_pause::NativePauseHold {
+            owners: crate::inverter::native_pause::OWNER_DISCHARGE,
+            dispatch_hold: false,
+            discharge_held: false,
+            ..crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+                &crate::inverter::native_pause::DispatchHoldNative {
+                    inverter_serial: "AIO-1".into(),
+                    device_type_code: "8001".into(),
+                    prior_mode: 0,
+                    prior_slot_start: 0,
+                    prior_slot_end: 0,
+                },
+            )
+        };
+        stamp_native_pause_fields(&mut snap, Some(&hold), false, true, false, true);
+        assert_eq!(
+            snap.native_pause_owners,
+            vec![
+                "temperature_limiter".to_string(),
+                "manual_pause".to_string()
+            ]
+        );
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("temperature_limiter")
+        );
+        assert!(snap.discharge_paused_at(12 * 60));
+    }
+
+    fn gen1_fallback_snap(reserve: u8, soc: u8, home_power: i32) -> InverterSnapshot {
+        InverterSnapshot {
+            home_power,
+            soc,
+            battery_reserve: reserve,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            battery_mode: BatteryMode::from_registers(1, false, u16::from(reserve)),
+            device_type: DeviceType::Gen1Hybrid,
+            firmware_version: "100".into(),
+            inverter_serial: "G1-1".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_reserve_release_that_does_not_land_is_retried_with_its_baseline() {
+        // Code review (11 Dec, 2nd) #2: the release went Idle and dropped the
+        // saved reserve before any read-back, so a lost write left the
+        // reserve at the SOC with nothing to put it back.
+        let mut owners = Owners::new();
+        owners.load_config.trigger_delay_minutes = 1;
+        let mut t = 1000;
+        let mut poll = |owners: &mut Owners, snap: InverterSnapshot| {
+            t += 60;
+            owners.poll(
+                &InverterSnapshot {
+                    timestamp: t,
+                    ..snap
+                },
+                false,
+            )
+        };
+        poll(&mut owners, gen1_fallback_snap(20, 60, 4000));
+        poll(&mut owners, gen1_fallback_snap(20, 60, 4000));
+        assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 20 }));
+        // Paused at reserve 60 (the SOC); the load drops and the release goes.
+        let mut release = Vec::new();
+        for _ in 0..4 {
+            release = poll(&mut owners, gen1_fallback_snap(60, 60, 500));
+            if !release.is_empty() {
+                break;
+            }
+        }
+        assert!(
+            release
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 20)),
+            "{release:?}"
+        );
+        // The write was lost: the reserve still reads 60.
+        assert_eq!(
+            owners.saved,
+            Some(LoadLimiterSaved { reserve: 20 }),
+            "kept until it lands"
+        );
+        assert!(owners.load_state.is_actively_pausing());
+        let retry = poll(&mut owners, gen1_fallback_snap(60, 60, 500));
+        assert!(
+            retry
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 20)),
+            "{retry:?}"
+        );
+        // It lands: done.
+        assert!(poll(&mut owners, gen1_fallback_snap(20, 60, 500)).is_empty());
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert_eq!(owners.saved, None);
+    }
+
+    #[test]
+    fn a_reserve_release_yields_to_a_mode_chosen_before_it_is_confirmed() {
+        // Code review (11 Dec, 3rd) #5: the retry wrote Eco over a Timed
+        // Demand the user chose before the release's read-back.
+        for disabled in [false, true] {
+            let mut owners = Owners::new();
+            owners.load_config.trigger_delay_minutes = 1;
+            let mut t = 1000;
+            let mut poll = |owners: &mut Owners, snap: InverterSnapshot| {
+                t += 60;
+                owners.poll(
+                    &InverterSnapshot {
+                        timestamp: t,
+                        ..snap
+                    },
+                    false,
+                )
+            };
+            poll(&mut owners, gen1_fallback_snap(20, 60, 4000));
+            poll(&mut owners, gen1_fallback_snap(20, 60, 4000));
+            if disabled {
+                owners.load_config.enabled = false;
+                assert!(!poll(&mut owners, gen1_fallback_snap(60, 60, 4000)).is_empty());
+            } else {
+                let mut release = Vec::new();
+                for _ in 0..4 {
+                    release = poll(&mut owners, gen1_fallback_snap(60, 60, 500));
+                    if !release.is_empty() {
+                        break;
+                    }
+                }
+                assert!(!release.is_empty());
+            }
+            assert_eq!(owners.load_state, LoadLimiterState::PausedFromRestart);
+
+            // The user picks Timed Demand (and a reserve of their own).
+            let timed = InverterSnapshot {
+                enable_discharge: true,
+                battery_mode: BatteryMode::from_registers(1, true, 30),
+                ..gen1_fallback_snap(30, 60, 500)
+            };
+            let writes = poll(&mut owners, timed);
+            assert!(writes.is_empty(), "disabled={disabled}: {writes:?}");
+            assert_eq!(
+                owners.load_state,
+                LoadLimiterState::Idle,
+                "disabled={disabled}"
+            );
+            assert_eq!(owners.saved, None, "disabled={disabled}");
+        }
+    }
+
+    #[test]
+    fn the_fallback_pause_is_reasserted_when_the_reserve_is_put_back() {
+        // Code review #5: the fallback's registers decode as plain Eco, so
+        // "mode 1 and discharge off" was true whatever the reserve said.
+        let mut owners = Owners::new();
+        owners.poll(&gen1_fallback_snap(20, 37, 4000), false);
+        let start = owners.poll(&gen1_fallback_snap(20, 37, 4000), false);
+        assert!(
+            start
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 37)),
+            "{start:?}"
+        );
+        assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 20 }));
+        assert!(owners
+            .poll(&gen1_fallback_snap(37, 37, 4000), false)
+            .is_empty());
+        assert!(
+            owners
+                .poll(&gen1_fallback_snap(37, 38, 4000), false)
+                .is_empty(),
+            "a point of SOC drift is not a lapse"
+        );
+
+        let lapsed = owners.poll(&gen1_fallback_snap(4, 37, 4000), false);
+        assert!(
+            lapsed
+                .iter()
+                .any(|(_, w)| has_write(w, HR_BATTERY_SOC_RESERVE, 37)),
+            "{lapsed:?}"
+        );
+    }
+
+    #[test]
+    fn a_native_load_pause_survives_a_misread_firmware_version() {
+        // Code review #9, through the poll: an empty firmware string must not
+        // drop the record or switch the limiter onto the reserve path.
+        let snap = |home_power, timestamp| InverterSnapshot {
+            home_power,
+            device_type: DeviceType::ACCoupled,
+            device_type_code: "3001".into(),
+            firmware_version: "212".into(),
+            inverter_serial: "AC-1".into(),
+            battery_mode: BatteryMode::Eco,
+            battery_reserve: 4,
+            battery_pause_mode_raw: Some(0),
+            battery_pause_registers_observed_at: Some(timestamp),
+            timestamp,
+            ..Default::default()
+        };
+        let mut owners = Owners::new();
+        owners.poll(&snap(4000, 1000), false);
+        assert_eq!(owners.poll(&snap(4000, 1001), false).len(), 1);
+        let mut misread = snap(4000, 1030);
+        misread.firmware_version = String::new();
+        misread.battery_pause_mode_raw = Some(2);
+        let writes = owners.poll(&misread, false);
+        assert!(
+            !writes_register(&writes, HR_BATTERY_SOC_RESERVE),
+            "no reserve pause over a native one: {writes:?}"
+        );
+        assert!(
+            writes.is_empty(),
+            "the confirmed pause is neither restored nor rewritten: {writes:?}"
+        );
+        assert_eq!(
+            owners.native_hold.as_ref().map(|hold| hold.owners),
+            Some(crate::inverter::native_pause::OWNER_DISCHARGE)
+        );
+        assert_eq!(owners.load_state, LoadLimiterState::Paused);
+    }
+
+    #[test]
+    fn a_reserve_path_owner_is_stamped_as_the_pause_source() {
+        // Code review #7: the fallback's registers decode as Eco, so without
+        // the owner the snapshot showed no pause and the runtime counted the
+        // battery as free to discharge.
+        let mut snap = gen1_fallback_snap(37, 37, 4000);
+        stamp_native_pause_fields(&mut snap, None, true, false, false, false);
+        assert_eq!(snap.discharge_pause_source.as_deref(), Some("load_limiter"));
+        assert!(snap.discharge_paused_at(12 * 60));
+
+        let mut snap = gen1_fallback_snap(37, 37, 4000);
+        stamp_native_pause_fields(&mut snap, None, false, true, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("temperature_limiter")
+        );
+
+        let mut snap = gen1_fallback_snap(4, 37, 4000);
+        stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+        assert_eq!(snap.discharge_pause_source, None);
+        assert!(!snap.discharge_paused_at(12 * 60));
+    }
+
+    #[test]
+    fn a_native_limiter_waiting_for_its_capture_is_not_stamped_as_pausing() {
+        // Review (10 Dec, 3rd round) #6: with HR 318 reads stale the native
+        // limiter is Paused with no record, and the battery still discharges.
+        // Only registers that hold the battery name a reserve-path owner.
+        let mut snap = InverterSnapshot {
+            battery_power_mode: 1,
+            enable_discharge: true,
+            ..gen3_load_snap(4000, 1000)
+        };
+        stamp_native_pause_fields(&mut snap, None, true, false, false, false);
+        assert_eq!(snap.discharge_pause_source, None);
+        assert!(!snap.discharge_paused_at(12 * 60));
+        // Eco with discharge off but the user's own low reserve is no pause.
+        let mut snap = gen1_fallback_snap(4, 37, 4000);
+        stamp_native_pause_fields(&mut snap, None, false, true, false, false);
+        assert_eq!(snap.discharge_pause_source, None);
+        // The old reserve pause at 100 is.
+        let mut snap = InverterSnapshot {
+            battery_mode: BatteryMode::EcoPaused,
+            ..gen1_fallback_snap(100, 37, 4000)
+        };
+        stamp_native_pause_fields(&mut snap, None, false, false, true, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("dispatch_hold")
+        );
+    }
+
+    #[test]
+    fn the_stamp_marks_windowless_models_with_unknown_firmware_mode_only() {
+        // Review (10 Dec, 3rd round) #4: the backend blocks all day on these
+        // with an unknown firmware, but the stamp said "not mode-only", so
+        // the page checked the window and disagreed.
+        for device_type in [
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::Gen1Hybrid,
+        ] {
+            let mut snap = InverterSnapshot {
+                device_type,
+                firmware_version: String::new(),
+                battery_pause_mode: 2,
+                battery_pause_slot: ScheduleSlot {
+                    enabled: true,
+                    start_hour: 1,
+                    start_minute: 0,
+                    end_hour: 2,
+                    end_minute: 0,
+                    target_soc: 4,
+                },
+                ..Default::default()
+            };
+            stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+            assert!(snap.battery_pause_mode_only, "{device_type:?}");
+            assert!(hr318_blocks_discharge(&snap, 12 * 60), "{device_type:?}");
+        }
+        // A model with a window keeps it when the firmware is unknown.
+        let mut snap = InverterSnapshot {
+            device_type: DeviceType::Gen3Hybrid,
+            firmware_version: String::new(),
+            ..Default::default()
+        };
+        stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+        assert!(!snap.battery_pause_mode_only);
+    }
+
+    #[test]
+    fn a_dashboard_pause_waiting_to_start_is_stamped_as_requested() {
+        // Review (10 Dec, 3rd round) #3: the saved Pause is waiting (behind the
+        // external pause, say) with no record; the page must still see it.
+        let mut snap = aio_load_snap(500, 1000);
+        stamp_native_pause_fields(&mut snap, None, false, false, false, true);
+        assert!(snap.manual_pause_requested);
+        assert!(snap.native_pause_owners.is_empty());
+        stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+        assert!(!snap.manual_pause_requested);
+    }
+
+    #[test]
+    fn an_all_day_pause_hem_does_not_hold_stays_the_users_timed_discharge() {
+        // Review comment on #529: another controller (Predbat, say) arming
+        // the same all-day window HEM uses was labelled HEM's own pause, so
+        // the schedule card and battery-mode rows dropped it.
+        let mut snap = aio_snap(2, 0, 2359, 1000);
+        stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("timed_discharge")
+        );
+
+        // HEM's own pause while it is being put back (no owners left, the
+        // registers not yet read back restored) is still HEM's.
+        let restoring = crate::inverter::native_pause::NativePauseHold {
+            owners: 0,
+            applied_mode: 2,
+            applied_start: 0,
+            applied_end: 2359,
+            ..crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+                &crate::inverter::native_pause::DispatchHoldNative {
+                    inverter_serial: "AIO-1".into(),
+                    device_type_code: "8001".into(),
+                    prior_mode: 0,
+                    prior_slot_start: 0,
+                    prior_slot_end: 0,
+                },
+            )
+        };
+        let mut snap = aio_snap(2, 0, 2359, 1000);
+        stamp_native_pause_fields(&mut snap, Some(&restoring), false, false, false, false);
+        assert_eq!(snap.discharge_pause_source.as_deref(), Some("native_pause"));
+    }
+
+    #[test]
+    fn a_mode_only_pause_hem_does_not_hold_stays_the_users() {
+        // Review (10 Dec) #10: on a model with no window any armed mode was
+        // labelled HEM's, hiding a pause set from the GivEnergy app.
+        let ac3 = || InverterSnapshot {
+            device_type: DeviceType::ACCoupled,
+            firmware_version: "212".into(),
+            inverter_serial: "AC3-1".into(),
+            battery_mode: BatteryMode::Eco,
+            battery_pause_mode_raw: Some(2),
+            ..Default::default()
+        };
+        let mut snap = ac3();
+        stamp_native_pause_fields(&mut snap, None, false, false, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("timed_discharge")
+        );
+
+        // HEM's own record being put back is still HEM's.
+        let restoring = crate::inverter::native_pause::NativePauseHold {
+            owners: 0,
+            applied_mode: 2,
+            mode_only: true,
+            ..crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+                &crate::inverter::native_pause::DispatchHoldNative {
+                    inverter_serial: "AC3-1".into(),
+                    device_type_code: "3001".into(),
+                    prior_mode: 0,
+                    prior_slot_start: 0,
+                    prior_slot_end: 0,
+                },
+            )
+        };
+        let mut snap = ac3();
+        stamp_native_pause_fields(&mut snap, Some(&restoring), false, false, false, false);
+        assert_eq!(snap.discharge_pause_source.as_deref(), Some("native_pause"));
+    }
+
+    #[test]
+    fn the_caps_record_never_makes_a_mode_only_timed_discharge_hems() {
+        // Code review (11 Dec) #2: on a model with no window, the cap's
+        // charge-only record waiting behind the user's Timed Discharge made
+        // it read as HEM's pause, and the page locked the user out of it.
+        let mut snap = InverterSnapshot {
+            device_type: DeviceType::ACCoupled,
+            firmware_version: "212".into(),
+            inverter_serial: "AC3-1".into(),
+            battery_mode: BatteryMode::Eco,
+            battery_pause_mode_raw: Some(2),
+            ..Default::default()
+        };
+        let cap = crate::inverter::native_pause::NativePauseHold {
+            owners: crate::inverter::native_pause::OWNER_CHARGE,
+            applied_mode: 1,
+            mode_only: true,
+            discharge_held: false,
+            ..crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+                &crate::inverter::native_pause::DispatchHoldNative {
+                    inverter_serial: "AC3-1".into(),
+                    device_type_code: "3001".into(),
+                    prior_mode: 0,
+                    prior_slot_start: 0,
+                    prior_slot_end: 0,
+                },
+            )
+        };
+        stamp_native_pause_fields(&mut snap, Some(&cap), false, false, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("timed_discharge")
+        );
+        // The cap's restore, likewise.
+        let restoring = crate::inverter::native_pause::NativePauseHold { owners: 0, ..cap };
+        stamp_native_pause_fields(&mut snap, Some(&restoring), false, false, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("timed_discharge")
+        );
+    }
+
+    #[test]
+    fn a_charge_only_owner_is_not_a_discharge_pause() {
+        let mut snap = aio_snap(1, 0, 2359, 1000);
+        let hold = crate::inverter::native_pause::NativePauseHold {
+            owners: crate::inverter::native_pause::OWNER_CHARGE,
+            applied_mode: 1,
+            ..crate::inverter::native_pause::NativePauseHold::from_legacy_dispatch(
+                &crate::inverter::native_pause::DispatchHoldNative {
+                    inverter_serial: "AIO-1".into(),
+                    device_type_code: "8001".into(),
+                    prior_mode: 0,
+                    prior_slot_start: 0,
+                    prior_slot_end: 0,
+                },
+            )
+        };
+        stamp_native_pause_fields(&mut snap, Some(&hold), false, false, false, false);
+        assert_eq!(snap.native_pause_owners, vec!["charge_cap".to_string()]);
+        assert_eq!(snap.discharge_pause_source.as_deref(), Some("charge_pause"));
+        assert!(!snap.discharge_paused_at(12 * 60));
+
+        // The user's Timed Discharge (16:00-19:00, so a 19:00-16:00 pause
+        // window) replaced the cap's pause, which waits on the record: the
+        // registers are the user's, not HEM's.
+        let mut snap = aio_snap(2, 1900, 1600, 1000);
+        stamp_native_pause_fields(&mut snap, Some(&hold), false, false, false, false);
+        assert_eq!(
+            snap.discharge_pause_source.as_deref(),
+            Some("timed_discharge")
+        );
     }
 
     #[test]
@@ -11389,7 +13608,7 @@ mod tests {
         let mut owners = Owners::new();
         let eco = |timestamp| InverterSnapshot {
             timestamp,
-            ..load_snap(BatteryMode::Eco, 4, 500)
+            ..reserve_load_snap(BatteryMode::Eco, 4, 500)
         };
         assert_eq!(owners.poll(&eco(970), true).len(), 1);
         assert_eq!(owners.poll(&eco(1030), true).len(), 1);
@@ -11408,7 +13627,7 @@ mod tests {
         // car's dispatch starts. The battery is already paused and stays so:
         // the starting hold re-writes the pause (a no-op here) and never a
         // restore.
-        let writes = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 500), true);
+        let writes = owners.poll(&reserve_load_snap(BatteryMode::EcoPaused, 100, 500), true);
         assert_eq!(last_value(&writes, HR_BATTERY_SOC_RESERVE), Some(100));
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert_eq!(writes[0].0, "Dispatch hold");
@@ -11417,7 +13636,7 @@ mod tests {
         assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 23 }));
 
         // The dispatch ends: the original reserve comes back.
-        let writes = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 500), false);
+        let writes = owners.poll(&reserve_load_snap(BatteryMode::EcoPaused, 100, 500), false);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, "Dispatch hold");
         assert!(has_write(&writes[0].1, HR_BATTERY_SOC_RESERVE, 23));
@@ -11443,10 +13662,19 @@ mod tests {
         owners.dispatch_state = DispatchHoldState::Holding;
         owners.saved = Some(LoadLimiterSaved { reserve: 23 });
 
-        let writes = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 7000), false);
-        assert!(writes.is_empty(), "{writes:?}");
+        // The limiter keeps the battery paused, but at its SOC: the hold's
+        // 100 would keep charging it (review 10 Dec, 3rd round, #2).
+        let mut snap = load_snap(BatteryMode::EcoPaused, 100, 7000);
+        snap.soc = 42;
+        let writes = owners.poll(&snap, false);
         assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
         assert_eq!(owners.load_state, LoadLimiterState::Paused);
+        assert_eq!(
+            last_value(&writes, HR_BATTERY_SOC_RESERVE),
+            Some(42),
+            "{writes:?}"
+        );
+        assert_eq!(last_value(&writes, HR_ENABLE_DISCHARGE), Some(0));
         assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 23 }));
     }
 
@@ -11461,14 +13689,45 @@ mod tests {
         assert_eq!(writes.len(), 1, "{writes:?}");
         assert!(has_write(&writes[0].1, HR_BATTERY_SOC_RESERVE, 23));
         assert!(!owners.dispatch_state.is_actively_pausing());
-        assert!(!owners.load_state.is_actively_pausing());
+        // The limiter waits for the restore to read back, then lets go
+        // without writing again.
+        assert_eq!(owners.load_state, LoadLimiterState::PausedFromRestart);
+        let writes = owners.poll(&load_snap(BatteryMode::Eco, 23, 500), false);
+        assert!(writes.is_empty(), "{writes:?}");
+        assert_eq!(owners.load_state, LoadLimiterState::Idle);
+        assert_eq!(owners.saved, None);
+    }
+
+    #[test]
+    fn the_ac_three_phase_load_limiter_pauses_on_the_reserve() {
+        // Review finding 5: HR 318 there is for Timed Discharge only.
+        let ac3 = |home_power, timestamp| {
+            let mut snap = aio_load_snap(home_power, timestamp);
+            snap.device_type = DeviceType::ACThreePhase;
+            snap.firmware_version = "612".into();
+            snap
+        };
+        let mut owners = Owners::new();
+        assert!(owners.poll(&ac3(4000, 1000), false).is_empty());
+        let start = owners.poll(&ac3(4000, 1001), false);
+        assert_eq!(start.len(), 1, "{start:?}");
+        assert_ne!(start[0].0, NATIVE_LOAD_LIMITER_LABEL);
+        assert!(
+            !start[0]
+                .1
+                .iter()
+                .any(|w| w.address == HR_BATTERY_PAUSE_MODE),
+            "{start:?}"
+        );
+        assert!(owners.native_hold.is_none());
+        assert!(owners.saved.is_some(), "the reserve baseline is saved");
     }
 
     #[test]
     fn the_dispatch_hold_works_with_the_other_limiters_off() {
         let mut owners = Owners::new();
         owners.load_config.enabled = false;
-        let writes = owners.poll(&load_snap(BatteryMode::Eco, 23, 7000), true);
+        let writes = owners.poll(&reserve_load_snap(BatteryMode::Eco, 23, 7000), true);
         assert_eq!(writes.len(), 1);
         assert_eq!(writes[0].0, "Dispatch hold");
         assert!(has_write(&writes[0].1, HR_BATTERY_SOC_RESERVE, 100));
@@ -11571,7 +13830,7 @@ mod tests {
 
         // The inverter has cooled, so the temperature limiter writes its
         // restore, in the same poll that the car's dispatch starts.
-        let mut snap = load_snap(BatteryMode::EcoPaused, 100, 500);
+        let mut snap = reserve_load_snap(BatteryMode::EcoPaused, 100, 500);
         snap.inverter_temperature = 40.0;
         let writes = owners.poll(&snap, true);
 
@@ -11593,14 +13852,17 @@ mod tests {
         owners.saved = Some(LoadLimiterSaved { reserve: 23 });
 
         // The dispatch has just ended and the hold writes its restore, as the
-        // house load crosses the limiter's threshold.
-        let writes = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 7000), false);
+        // house load crosses the limiter's threshold. The fallback holds the
+        // current SOC, not 100.
+        let mut snap = load_snap(BatteryMode::EcoPaused, 100, 7000);
+        snap.soc = 42;
+        let writes = owners.poll(&snap, false);
 
         assert_eq!(owners.load_state, LoadLimiterState::Paused);
         assert_eq!(
             last_value(&writes, HR_BATTERY_SOC_RESERVE),
-            Some(100),
-            "the battery must end the poll paused, not restored: {writes:?}"
+            Some(42),
+            "the battery must end the poll paused at its current SOC: {writes:?}"
         );
         assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 23 }));
     }
@@ -11613,9 +13875,18 @@ mod tests {
         owners.dispatch_state = DispatchHoldState::Holding;
         owners.load_state = LoadLimiterState::HighLoadPending { consecutive: 0 };
         owners.saved = Some(LoadLimiterSaved { reserve: 23 });
-        let _ = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 7000), false);
-        // Next poll: the pause was applied; the hold sees the limiter owns it.
-        let writes = owners.poll(&load_snap(BatteryMode::EcoPaused, 100, 7000), false);
+        let mut snap = load_snap(BatteryMode::EcoPaused, 100, 7000);
+        snap.soc = 42;
+        let _ = owners.poll(&snap, false);
+        // Next poll: the limiter's pause at the SOC was applied.
+        let held = InverterSnapshot {
+            battery_mode: BatteryMode::Eco,
+            battery_reserve: 42,
+            battery_power_mode: 1,
+            enable_discharge: false,
+            ..snap
+        };
+        let writes = owners.poll(&held, false);
         assert!(writes.is_empty(), "{writes:?}");
         assert_eq!(owners.dispatch_state, DispatchHoldState::Idle);
         assert_eq!(owners.saved, Some(LoadLimiterSaved { reserve: 23 }));

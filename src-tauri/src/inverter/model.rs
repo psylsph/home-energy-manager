@@ -50,7 +50,12 @@ pub enum BatteryMode {
     Unknown,
     /// eco=1, discharge=false, reserve!=100
     Eco,
-    /// eco=1, discharge=false, reserve==100; discharge is held but charging remains available
+    /// eco=1, discharge=false, reserve==100; discharge is held but charging remains available.
+    ///
+    /// The reserve-100 pause: HEM's fallback on models without HR 318
+    /// (`PauseRegisterSupport::Unsupported`) and what older versions, other
+    /// apps or the user leave behind. Where HR 318 works HEM pauses with it
+    /// instead and the mode reads Eco (#529); see `InverterSnapshot::discharge_paused_at`.
     EcoPaused,
     /// eco=1, discharge=true
     TimedDemand,
@@ -918,6 +923,15 @@ impl DeviceType {
         )
     }
 
+    /// Whether HEM's own pauses (the limiters, the dispatch hold, the
+    /// dashboard Pause and the Charge Cap) use HR 318 on this model rather
+    /// than the reserve. The AC three-phase has HR 318 only for Timed
+    /// Discharge (#433): GivTCP gives it no pause and nothing here has run
+    /// one on real hardware, so a safety pause there stays on the reserve.
+    pub fn pauses_battery_natively(&self, arm_fw: u16) -> bool {
+        !matches!(self, Self::ACThreePhase) && self.supports_pause_mode(arm_fw)
+    }
+
     /// Whether this device supports the full portal-style pause window
     /// (`battery_pause_mode` HR318 plus `battery_pause_slot` HR319-320).
     ///
@@ -1125,6 +1139,33 @@ impl InverterSnapshot {
         for slot in self.discharge_slots.iter_mut().skip(discharge as usize) {
             *slot = ScheduleSlot::default();
         }
+    }
+
+    /// Whether discharge is paused now, by any mechanism: the reserve
+    /// fallback (`EcoPaused`), HEM's shared native pause, or the user's/remote
+    /// HR 318 pause window. Callers that mean "paused" should use this rather
+    /// than comparing [`BatteryMode`], which cannot see HR 318 (issue #529).
+    pub fn discharge_paused_at(&self, minute_of_day: u16) -> bool {
+        // The charge cap's owner pauses charging, not discharge. A reserve
+        // owner (`load_limiter`, `temperature_limiter`, `dispatch_hold`) is
+        // stamped as the source with no native owner, and its registers
+        // decode as Eco, so the source is what says it is paused.
+        self.discharge_paused_by_owner()
+            || crate::inverter::state_machines::hr318_blocks_discharge(self, minute_of_day)
+    }
+
+    /// The part of [`Self::discharge_paused_at`] that needs no clock: the
+    /// reserve sentinel, a native discharge owner, or a reserve-path owner.
+    pub fn discharge_paused_by_owner(&self) -> bool {
+        self.battery_mode == BatteryMode::EcoPaused
+            || self
+                .native_pause_owners
+                .iter()
+                .any(|owner| owner != "charge_cap")
+            || matches!(
+                self.discharge_pause_source.as_deref(),
+                Some("load_limiter" | "temperature_limiter" | "dispatch_hold")
+            )
     }
 }
 
@@ -1620,6 +1661,29 @@ pub struct InverterSnapshot {
     /// can't be read back, so the charge cap can't start.
     #[serde(default)]
     pub battery_pause_read_failing: bool,
+    /// This model takes HR 318 but ignores or rejects the HR 319/320 window
+    /// ([`PauseRegisterSupport::ModeOnly`]), so an armed mode blocks all day.
+    /// Stamped by the poll for the frontend's shared pause helper (issue #529).
+    #[serde(default)]
+    pub battery_pause_mode_only: bool,
+    /// HEM features holding the shared native pause (issue #529). Empty when
+    /// none. Values: `charge_cap`, `load_limiter`, `temperature_limiter`,
+    /// `dispatch_hold`, `native_pause`.
+    #[serde(default)]
+    pub native_pause_owners: Vec<String>,
+    /// The pause set on the inverter and why, for the UI and the runtime card
+    /// (issue #529): an owner name, `reserve`, `timed_discharge`,
+    /// `charge_pause` or `native_pause`. `None` when nothing is set. An armed
+    /// Timed Discharge reads `timed_discharge` all day, outside its pause
+    /// window too; whether discharge is held right now is the status's
+    /// `discharge_pause.active`.
+    #[serde(default)]
+    pub discharge_pause_source: Option<String>,
+    /// The dashboard Pause is saved and wanted (issue #529, phase 3), whether
+    /// or not the native record holds it yet: it waits behind the external
+    /// pause or a reserve-path owner. The page offers Resume either way.
+    #[serde(default)]
+    pub manual_pause_requested: bool,
     /// Exact raw HR242 (charge slot 1's own target SOC) from the latest read
     /// of the HR240-299 block, kept whether or not slot 1 is enabled. On
     /// 10-slot inverters the firmware stops charging at the lower of the
@@ -1836,6 +1900,10 @@ impl InverterSnapshot {
             battery_pause_slot_end_raw: None,
             battery_pause_registers_observed_at: None,
             battery_pause_read_failing: false,
+            battery_pause_mode_only: false,
+            native_pause_owners: Vec::new(),
+            discharge_pause_source: None,
+            manual_pause_requested: false,
             raw_charge_slot_1_target_soc: None,
             enable_ammeter: false,
             enable_reversed_ct_clamp: false,
@@ -3220,6 +3288,11 @@ mod tests {
             DeviceType::ACThreePhase.pause_register_support(0),
             PauseRegisterSupport::ModeAndWindow
         );
+        // Timed Discharge only there: HEM's own pauses keep the reserve.
+        assert!(!DeviceType::ACThreePhase.pauses_battery_natively(999));
+        assert!(DeviceType::Gen3Hybrid.pauses_battery_natively(310));
+        assert!(DeviceType::ACCoupled.pauses_battery_natively(200));
+        assert!(!DeviceType::ACCoupled.pauses_battery_natively(199));
         assert_eq!(
             DeviceType::Gen2Hybrid.pause_register_support(0),
             PauseRegisterSupport::ModeAndWindow

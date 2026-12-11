@@ -1163,12 +1163,39 @@ pub fn build_dispatch_hold_failing_message() -> String {
         .to_string()
 }
 
+/// Notification text for a battery pause the inverter won't take, worded for
+/// the feature that owns it (code review #10). Only the dispatch hold is about
+/// the car's smart charge; a load or temperature limiter pause is not.
+pub fn build_hold_failing_message(source: Option<&str>) -> String {
+    let owner = match source {
+        Some("dispatch_hold") => return build_dispatch_hold_failing_message(),
+        Some("load_limiter") => "for the Load Discharge Limiter",
+        Some("temperature_limiter") => "for the temperature limiter",
+        Some("manual_pause") => "as you asked",
+        _ => "for HEM's battery pause",
+    };
+    format!(
+        "⚠️ Couldn't pause the battery {owner}, so it may still be discharging. HEM keeps \
+         trying while the pause is needed."
+    )
+}
+
 /// Notification text for a restore after a smart charge the inverter didn't
 /// take in 15 minutes, which HEM has given up. `detail` is what to put back.
 pub fn build_dispatch_hold_gave_up_message(detail: &str) -> String {
     format!(
         "⚠️ Couldn't put the battery settings back after your car's smart charge, and HEM has \
          stopped trying, so the battery may still be paused. Set it back to: {detail}."
+    )
+}
+
+/// Notification text for a shared native pause (the load or temperature
+/// limiter, or a manual native pause) whose restore the inverter didn't take
+/// in 15 minutes (issue #529). `detail` is what to put back.
+pub fn build_native_pause_gave_up_message(detail: &str) -> String {
+    format!(
+        "⚠️ Couldn't put the battery's pause settings back, and HEM has stopped trying, so \
+         the battery may still be paused. Set it back to: {detail}."
     )
 }
 
@@ -2511,6 +2538,21 @@ pub fn spawn_telegram_poller(state: std::sync::Arc<crate::inverter::poll::AppSta
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_failing_pause_alert_names_the_feature_that_owns_it() {
+        // Code review #10: a load-limiter pause the inverter wouldn't take
+        // was reported as the car's smart charge.
+        let dispatch = super::build_hold_failing_message(Some("dispatch_hold"));
+        assert!(dispatch.contains("smart charge"), "{dispatch}");
+        for source in [Some("load_limiter"), Some("native_pause"), None] {
+            let text = super::build_hold_failing_message(source);
+            assert!(!text.contains("car"), "{source:?}: {text}");
+            assert!(text.contains("pause"), "{source:?}: {text}");
+        }
+        assert!(super::build_hold_failing_message(Some("load_limiter"))
+            .contains("Load Discharge Limiter"));
+    }
 
     #[test]
     fn the_spread_charge_alert_says_what_to_put_back() {
@@ -4655,6 +4697,10 @@ mod tests {
             .with(crate::server::logs::LogCaptureLayer::new(ring.clone()));
         let _guard =
             tracing::dispatcher::set_default(&tracing::dispatcher::Dispatch::new(subscriber));
+        // Another test thread can cache this callsite's interest as "never"
+        // before the default is set, dropping the line (flaky in the full
+        // suite); re-evaluate it now, as sanitizer.rs does.
+        tracing::callsite::rebuild_interest_cache();
 
         let mut config = alerts_config();
         config.batt_temp_min = 10.0;
@@ -5120,6 +5166,19 @@ mod tests {
             text.contains("Set it back to: pause discharging from 16:00 to 19:00."),
             "{text}"
         );
+    }
+
+    #[test]
+    fn the_native_pause_gave_up_message_does_not_blame_the_car() {
+        let text = build_native_pause_gave_up_message("pause discharging from 16:00 to 19:00");
+        assert!(text.contains("battery's pause settings"), "{text}");
+        assert!(text.contains("stopped trying"), "{text}");
+        assert!(text.contains("may still be paused"), "{text}");
+        assert!(
+            text.contains("pause discharging from 16:00 to 19:00"),
+            "{text}"
+        );
+        assert!(!text.contains("smart charge"), "{text}");
     }
 
     #[test]

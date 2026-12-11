@@ -196,7 +196,13 @@ pub async fn start_calibration(
         &*state.auto_winter_run.lock().await,
         &plan_snap,
     );
-    let plan = match calibration::build_plan(&plan_snap) {
+    let native_pause = state
+        .native_pause_hold
+        .lock()
+        .await
+        .clone()
+        .filter(|hold| hold.inverter_serial == snap.inverter_serial);
+    let plan = match calibration::build_plan(&plan_snap, native_pause.as_ref()) {
         Ok(plan) => plan,
         Err(e) => return reply(StatusCode::BAD_REQUEST, &e),
     };

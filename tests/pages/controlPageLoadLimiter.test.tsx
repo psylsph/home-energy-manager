@@ -277,7 +277,9 @@ describe('<ControlPage/> — Load Discharge Limiter status (issue #158)', () => 
 
     expect(within(loadSection).getByText('Load Threshold')).toBeDefined();
     expect(within(loadSection).getByText(/Load limiter only operates in/)).toBeDefined();
-    expect(within(loadSection).getByRole('button', { name: 'Save' })).toBeDefined();
+    // Switching it on saves at once (#529 review); Save comes back after.
+    expect(await within(loadSection).findByRole('button', { name: /Saved?$/ })).toBeDefined();
+    expect(apiPost).toHaveBeenCalledWith('/api/load-limiter', expect.objectContaining({ enabled: true }));
     expect(within(temperatureSection).getByText('Pause Threshold')).toBeDefined();
     expect(within(temperatureSection).getByRole('button', { name: 'Save' })).toBeDefined();
     expect(within(winterSection).getByText('Cold Threshold')).toBeDefined();
@@ -371,6 +373,98 @@ describe('<ControlPage/> — Load Discharge Limiter status (issue #158)', () => 
       expect(apiGet).toHaveBeenCalledWith('/api/load-limiter');
     });
     expect(loadLimiterMock.enabled).toBe(false);
+  });
+
+  it('shows "Paused (Native)", releases at once on toggle-off, and reports the outcome', async () => {
+    loadLimiterMock.enabled = true;
+    useInverterStore.setState({
+      snapshot: makeSnapshot({
+        battery_mode: 'eco',
+        battery_reserve: 4,
+        battery_pause_mode: 2,
+        battery_pause_slot: {
+          enabled: true,
+          start_hour: 0,
+          start_minute: 0,
+          end_hour: 23,
+          end_minute: 59,
+          target_soc: 100,
+        },
+        native_pause_owners: ['load_limiter'],
+        discharge_pause_source: 'load_limiter',
+        load_limiter_active: true,
+        home_power: 10000,
+      }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    vi.mocked(apiPost).mockResolvedValueOnce({
+      ok: true,
+      message: 'Load limiter disabled; discharge stays paused because the temperature limiter is active',
+    });
+    render(<ControlPage />);
+
+    const section = await loadLimiterSection();
+    expect(within(section).getByText('Paused (Native)')).toBeDefined();
+
+    // Toggle-off is the safety release: it POSTs immediately, before Save.
+    fireEvent.click(within(section).getByRole('switch', { name: 'Enable Load Discharge Limiter' }));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith('/api/load-limiter', { enabled: false });
+    });
+    expect(
+      within(section).getByText(/discharge stays paused because the temperature limiter is active/),
+    ).toBeDefined();
+    // Save was not needed for the release.
+    expect(vi.mocked(apiPost).mock.calls.filter(
+      ([path]) => path === '/api/load-limiter',
+    )).toHaveLength(1);
+  });
+
+  it('saves the toggle in both directions, so off then on never leaves it off on disk', async () => {
+    // #529 review: off posted at once but on only edited the draft, so a
+    // reload after off-then-on showed the limiter off again.
+    loadLimiterMock.enabled = true;
+    useInverterStore.setState({
+      snapshot: makeSnapshot({ battery_mode: 'eco' }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    vi.mocked(apiPost).mockResolvedValue({ ok: true, message: 'Load limiter disabled' });
+    render(<ControlPage />);
+
+    const section = await loadLimiterSection();
+    const toggle = within(section).getByRole('switch', { name: 'Enable Load Discharge Limiter' });
+    await waitFor(() => expect(within(section).getByText('Load Threshold')).toBeDefined());
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith('/api/load-limiter', { enabled: false });
+    });
+    fireEvent.click(toggle);
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenLastCalledWith(
+        '/api/load-limiter',
+        expect.objectContaining({ enabled: true }),
+      );
+    });
+  });
+
+  it('turns the toggle back off when saving it on fails', async () => {
+    loadLimiterMock.enabled = false;
+    useInverterStore.setState({
+      snapshot: makeSnapshot({ battery_mode: 'eco' }),
+      developerMode: false,
+      connectionState: 'connected',
+    });
+    vi.mocked(apiPost).mockRejectedValueOnce(new Error('Settings could not be saved'));
+    render(<ControlPage />);
+
+    const section = await loadLimiterSection();
+    const toggle = within(section).getByRole('switch', { name: 'Enable Load Discharge Limiter' });
+    await waitFor(() => expect(toggle.getAttribute('aria-checked')).toBe('false'));
+    fireEvent.click(toggle);
+    await waitFor(() => expect(within(section).getByText('Settings could not be saved')).toBeDefined());
+    expect(toggle.getAttribute('aria-checked')).toBe('false');
   });
 
   it('shows "Paused" when the limiter is active in eco_paused mode with load still high', async () => {

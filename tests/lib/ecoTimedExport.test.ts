@@ -541,6 +541,38 @@ describe('hr318BlocksDischarge (shared pause-window logic)', () => {
         expect(hr318BlocksDischarge(state, 3 * 60 + 59)).toBe(true);
     });
 
+    it('runs a window ending at 23:59 to midnight (code review, 11 Dec, #7)', () => {
+        const state = snapshot({
+            battery_pause_mode: 2,
+            battery_pause_mode_only: false,
+            battery_pause_slot: slot({ start_hour: 0, end_hour: 23, end_minute: 59, enabled: true }),
+        });
+        expect(hr318BlocksDischarge(state, 0)).toBe(true);
+        expect(hr318BlocksDischarge(state, 23 * 60 + 59)).toBe(true);
+        const shorter = snapshot({
+            battery_pause_mode: 2,
+            battery_pause_mode_only: false,
+            battery_pause_slot: slot({ start_hour: 0, end_hour: 23, end_minute: 58, enabled: true }),
+        });
+        expect(hr318BlocksDischarge(shorter, 23 * 60 + 58)).toBe(false);
+        // Only HEM's own 00:00 start: a user's window keeps its own end, and
+        // 23:59-23:59 is still empty (code review, 11 Dec, 2nd round, #6).
+        for (const [start_hour, start_minute] of [[16, 0], [23, 59]]) {
+            const users = snapshot({
+                battery_pause_mode: 2,
+                battery_pause_mode_only: false,
+                battery_pause_slot: slot({
+                    start_hour,
+                    start_minute,
+                    end_hour: 23,
+                    end_minute: 59,
+                    enabled: true,
+                }),
+            });
+            expect(hr318BlocksDischarge(users, 23 * 60 + 59)).toBe(false);
+        }
+    });
+
     it('does not block when HR318 is 1 (pause charge only)', () => {
         const state = snapshot({
             battery_pause_mode: 1,
@@ -723,4 +755,42 @@ describe('deriveTimedExportButton (single toggle, dynamic label)', () => {
         expect(button.variant).toBe('pending');
         expect(button.label).toBe('Applying…');
     });
+});
+
+describe('hr318BlocksDischarge — capability flag (issue #529)', () => {
+  it('treats a mode-only model as blocked all day from the backend flag', () => {
+    const snap = snapshot({
+      device_type_code: '3001',
+      battery_pause_mode: 2,
+      battery_pause_mode_only: true,
+      battery_pause_slot: {
+        enabled: false,
+        start_hour: 0,
+        start_minute: 0,
+        end_hour: 0,
+        end_minute: 0,
+        target_soc: 100,
+      },
+    });
+    expect(hr318BlocksDischarge(snap, 12 * 60)).toBe(true);
+    expect(hr318BlocksDischarge(snap, 3 * 60)).toBe(true);
+  });
+
+  it('does not use the flag for a window-capable model', () => {
+    const snap = snapshot({
+      device_type_code: '2001',
+      battery_pause_mode: 2,
+      battery_pause_mode_only: false,
+      battery_pause_slot: {
+        enabled: true,
+        start_hour: 19,
+        start_minute: 0,
+        end_hour: 16,
+        end_minute: 0,
+        target_soc: 100,
+      },
+    });
+    expect(hr318BlocksDischarge(snap, 20 * 60)).toBe(true);
+    expect(hr318BlocksDischarge(snap, 17 * 60)).toBe(false);
+  });
 });
