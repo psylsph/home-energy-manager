@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.32.0] - 2026-12-13
+
+### Added
+
+- **A Battery Cutoff setting for Gen 1 inverters that ignore Minimum SOC.** On a Gen 1 running the original 4xx firmware, the battery drains straight past Minimum SOC because the inverter only stops at its Battery Cutoff. On those inverters the Control page now shows a Battery Cutoff setting just under Minimum SOC, so you can choose where the battery stops without the GivEnergy app. It can't be set below 4%, and it stays hidden on every other inverter.
+
+### Fixed
+
+- **Battery calibration won't start when it could never finish.** If the inverter's Battery Cutoff is above 10%, the calibration cycle can't empty the battery, so it now explains this and asks you to lower the cutoff first instead of exporting for a day and giving up.
+
 ## [1.31.0] - 2026-12-11
 
 ### Fixed
