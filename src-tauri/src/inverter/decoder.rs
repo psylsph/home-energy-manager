@@ -984,6 +984,13 @@ fn decode_holding_60_119(data: &[u16], snap: &mut InverterSnapshot, raw: &mut Ra
     snap.battery_reserve = (get_reg(data, 110 - 60) as u8).clamp(4, 100);
     raw.battery_soc_reserve = snap.battery_reserve as u16;
 
+    // Battery Cutoff: HR(114) → index 54 (#540). Kept as read, 0-3 included;
+    // a word over 255 saturates so the sanitizer sees it out of range rather
+    // than a wrapped, plausible value. Decoded whatever this frame's HR 0
+    // says: the poll's settled model drops it where HR 114 isn't the cutoff
+    // (`DeviceType::reads_battery_cutoff`), so one corrupt HR 0 can't.
+    snap.battery_cutoff = Some(u8::try_from(get_reg(data, 114 - 60)).unwrap_or(u8::MAX));
+
     // Battery charge/discharge limits for DC-coupled hybrids: HR(111/112).
     // AC-coupled inverters and the Gateway use HR(313/314) from the AC config
     // block instead; HR(111/112) can read as 0 on AC models and must not
@@ -2925,6 +2932,74 @@ mod tests {
         );
 
         vec![input_block, holding_block, holding_60]
+    }
+
+    // --- Battery Cutoff, HR 114 (#540) ---
+
+    /// `test_blocks()` with HR 0 (device type code) and HR 114 replaced.
+    fn cutoff_blocks(dtc: u16, cutoff: u16) -> Vec<BlockRead> {
+        let mut blocks = test_blocks();
+        for block in &mut blocks {
+            if block.block.register_type == RegisterType::Holding && block.block.start == 0 {
+                block.data[0] = dtc;
+            }
+            if block.block.register_type == RegisterType::Holding && block.block.start == 60 {
+                block.data[114 - 60] = cutoff;
+            }
+        }
+        blocks
+    }
+
+    #[test]
+    fn hr_114_battery_cutoff_decodes_as_read() {
+        let snap = decode_snapshot(&test_blocks());
+        assert_eq!(snap.battery_cutoff, Some(25));
+        assert_eq!(
+            decode_snapshot(&cutoff_blocks(0x2001, 15)).battery_cutoff,
+            Some(15)
+        );
+    }
+
+    #[test]
+    fn hr_114_below_4_is_kept_not_clamped() {
+        // Set by another app: shown as it is (invariant 3), unlike HR 110.
+        assert_eq!(
+            decode_snapshot(&cutoff_blocks(0x2001, 0)).battery_cutoff,
+            Some(0)
+        );
+        assert_eq!(
+            decode_snapshot(&cutoff_blocks(0x2001, 3)).battery_cutoff,
+            Some(3)
+        );
+    }
+
+    #[test]
+    fn hr_114_out_of_u8_range_saturates_for_the_sanitizer() {
+        // A corrupt word must not wrap to a plausible value (300 -> 44).
+        assert_eq!(
+            decode_snapshot(&cutoff_blocks(0x2001, 300)).battery_cutoff,
+            Some(u8::MAX)
+        );
+    }
+
+    #[test]
+    fn hr_114_decodes_whatever_model_the_frame_reads_as() {
+        // One corrupt HR 0 can make a Gen 1 frame read as three-phase or
+        // batteryless; the poll's settled model decides whether HR 114 is
+        // kept (`lock_snapshot_device_identity`), not this frame (#540).
+        for dtc in [0x4001, 0x6001, 0x7001, 0x5001] {
+            assert_eq!(
+                decode_snapshot(&cutoff_blocks(dtc, 15)).battery_cutoff,
+                Some(15),
+                "DTC {dtc:#06x}"
+            );
+        }
+    }
+
+    #[test]
+    fn hr_114_does_not_change_the_reserve_decode() {
+        let snap = decode_snapshot(&cutoff_blocks(0x2001, 15));
+        assert_eq!(snap.battery_reserve, 4, "HR 110 stays as read");
     }
 
     #[test]

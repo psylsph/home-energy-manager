@@ -267,6 +267,16 @@ pub fn build_plan(
             device.display_name()
         ));
     }
+    // The inverter stops discharging at its Battery Cutoff (#540), and the
+    // cycle only takes a stall at or below STALL_SOC as empty, so a higher
+    // cutoff would leave it exporting until the phase times out. HEM never
+    // writes the cutoff itself, so the user lowers it.
+    if let Some(cutoff) = snapshot.battery_cutoff.filter(|c| *c > STALL_SOC) {
+        return Err(format!(
+            "The inverter stops discharging at its Battery Cutoff ({cutoff}%), so the cycle \
+             couldn't empty the battery. Lower the Battery Cutoff to {STALL_SOC}% or less first"
+        ));
+    }
     let charge_revert = force_charge_revert_from_snapshot(snapshot, device)
         .ok_or_else(|| "Couldn't read the current charge settings".to_string())?;
     let discharge_revert = force_discharge_revert_from_snapshot(snapshot, device)
@@ -938,6 +948,26 @@ mod tests {
             &restored,
             &regs(&plan.restore)
         ));
+    }
+
+    #[test]
+    fn refuses_while_the_battery_cutoff_would_stop_the_discharge() {
+        // #540: the inverter stops discharging at its Battery Cutoff, and the
+        // cycle only takes a stall at or below STALL_SOC as empty, so a higher
+        // cutoff would leave it exporting until the phase times out. HEM never
+        // lowers the cutoff itself; the user is told to.
+        let mut snap = baseline();
+        snap.battery_cutoff = Some(20);
+        let err = build_plan(&snap, None).expect_err("refused");
+        assert!(err.contains("Battery Cutoff"), "{err}");
+        assert!(err.contains("20%"), "{err}");
+        assert!(err.contains("10%"), "{err}");
+
+        for fine in [Some(STALL_SOC), Some(4), Some(0), None] {
+            let mut snap = baseline();
+            snap.battery_cutoff = fine;
+            assert!(build_plan(&snap, None).is_ok(), "{fine:?}");
+        }
     }
 
     #[test]

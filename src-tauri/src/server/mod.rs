@@ -81,6 +81,7 @@ const BATTERY_CONTROL_PATHS: &[&str] = &[
     "/api/control/charge-slot",
     "/api/control/discharge-slot",
     "/api/control/reserve",
+    "/api/control/battery-cutoff",
     "/api/control/charge-rate",
     "/api/control/discharge-rate",
     "/api/control/eps",
@@ -261,6 +262,7 @@ fn create_router_at(
         .route("/api/control/charge-slot", post(api::set_charge_slot))
         .route("/api/control/discharge-slot", post(api::set_discharge_slot))
         .route("/api/control/reserve", post(api::set_reserve))
+        .route("/api/control/battery-cutoff", post(api::set_battery_cutoff))
         .route("/api/control/charge-rate", post(api::set_charge_rate))
         .route("/api/control/discharge-rate", post(api::set_discharge_rate))
         .route("/api/control/eps", post(api::set_eps))
@@ -1204,6 +1206,14 @@ mod tests {
             );
         })
         .await;
+    }
+
+    #[test]
+    fn the_battery_cutoff_is_a_guarded_battery_control() {
+        // #540: HR 114 is a battery setting, so a Gateway refuses it too;
+        // `gateway_battery_controls_are_refused_without_queuing_writes` sends
+        // every listed path through the router.
+        assert!(BATTERY_CONTROL_PATHS.contains(&"/api/control/battery-cutoff"));
     }
 
     #[tokio::test]

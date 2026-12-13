@@ -184,6 +184,13 @@ export interface InverterSnapshot {
   enable_reversed_ct_clamp: boolean;
   meter_type: number;
   supports_battery_calibration: boolean;
+  /** Battery Cutoff HR 114 (issue #540): the SOC the inverter stops
+   * discharging at in every mode. Shown as read, even below 4. Null when not
+   * read (three-phase, Gateway, batteryless) or the read was corrupt. */
+  battery_cutoff?: number | null;
+  /** The Control page offers the Battery Cutoff: a Gen 1 on 4xx firmware,
+   * which ignores Minimum SOC. Stamped by the poll loop. */
+  supports_battery_cutoff?: boolean;
   ac_eps_enabled: boolean;
   ac_export_priority: number;
   /** Battery pause mode HR318: 0 disabled, 1 pause charge, 2 pause discharge, 3 pause both. */

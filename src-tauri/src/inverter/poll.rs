@@ -1316,6 +1316,10 @@ fn lock_snapshot_device_identity(
     // The slots published follow the settled model, not this frame's HR 0
     // and HR 21 (issue #519).
     snapshot.publish_used_slots();
+    // So does HR 114: the Battery Cutoff only where it is one (#540).
+    if !known_device_type.reads_battery_cutoff() {
+        snapshot.battery_cutoff = None;
+    }
 
     if known_device_type == DeviceType::HybridHvGen3 {
         let raw_dtc = u16::from_str_radix(known_device_type_code, 16).unwrap_or(0);
@@ -1775,6 +1779,10 @@ struct ModelIdentity {
     /// model - or one that flaps between codes - logs once per value rather
     /// than on every poll or transition.
     reported_unidentified: std::collections::BTreeSet<u16>,
+    /// Whether the Battery Cutoff control is offered (#540), decided from the
+    /// frame the model was confirmed from, like the model itself, so one
+    /// corrupt HR 21 can't hide or show it.
+    battery_cutoff_control: bool,
 }
 
 impl ModelIdentity {
@@ -1821,6 +1829,8 @@ impl ModelIdentity {
                         "Model detection: HR(0) is not a known code - classified by family prefix only"
                     );
                 }
+                self.battery_cutoff_control = snapshot.battery_cutoff_control();
+                snapshot.supports_battery_cutoff = self.battery_cutoff_control;
                 return self.confirm(snapshot, client);
             }
             DetectionObservation::Unidentified { raw_dtc } => {
@@ -1873,6 +1883,8 @@ impl ModelIdentity {
                 snapshot.device_type_display = cached_type.display_name().to_string();
             }
         }
+        snapshot.supports_battery_cutoff =
+            self.device_type.is_some() && self.battery_cutoff_control;
         IdentifyOutcome::Continue
     }
 
@@ -10306,6 +10318,58 @@ mod tests {
         let identity = ModelIdentity::default();
         assert!(identity.confirmed().is_none());
         assert!(identity.reported_unidentified.is_empty());
+    }
+
+    #[test]
+    fn the_settled_model_decides_whether_hr_114_is_kept() {
+        // #540: a Gen 1 frame whose HR 0 misreads as three-phase still keeps
+        // its cutoff, and a confirmed three-phase drops HR 114.
+        let mut snap = snapshot_decoded_as(0x4001, 451);
+        snap.battery_cutoff = Some(15);
+        lock_snapshot_device_identity(&mut snap, DeviceType::Gen1Hybrid, "2001");
+        assert_eq!(snap.battery_cutoff, Some(15));
+
+        let mut snap = snapshot_decoded_as(0x4001, 0);
+        snap.battery_cutoff = Some(15);
+        lock_snapshot_device_identity(&mut snap, DeviceType::ThreePhase, "4001");
+        assert_eq!(snap.battery_cutoff, None);
+    }
+
+    #[test]
+    fn the_battery_cutoff_control_follows_the_confirmed_firmware() {
+        // #540: decided once, from the frame the model was confirmed from, so
+        // one corrupt HR 21 neither hides the control on a 4xx nor shows it on
+        // other firmware.
+        let mut identity = ModelIdentity::default();
+        let mut client = unconnected_client();
+        let mut snap = snapshot_decoded_as(0x2001, 451);
+        identity.identify(&mut snap, &mut client);
+        assert!(snap.supports_battery_cutoff);
+        for corrupt in [0, 18, 252] {
+            let mut later = snapshot_decoded_as(0x2001, corrupt);
+            identity.identify(&mut later, &mut client);
+            assert!(later.supports_battery_cutoff, "ARM read as {corrupt}");
+        }
+
+        let mut identity = ModelIdentity::default();
+        let mut snap = snapshot_decoded_as(0x2001, 252);
+        identity.identify(&mut snap, &mut client);
+        assert!(!snap.supports_battery_cutoff);
+        let mut later = snapshot_decoded_as(0x2001, 451);
+        identity.identify(&mut later, &mut client);
+        assert!(
+            !later.supports_battery_cutoff,
+            "a stray 4xx read never offers it"
+        );
+    }
+
+    #[test]
+    fn nothing_offers_the_battery_cutoff_before_the_model_is_known() {
+        let mut identity = ModelIdentity::default();
+        let mut client = unconnected_client();
+        let mut snap = snapshot_decoded_as(0x0000, 451);
+        identity.identify(&mut snap, &mut client);
+        assert!(!snap.supports_battery_cutoff);
     }
 
     #[test]

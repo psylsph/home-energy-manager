@@ -701,6 +701,12 @@ INSTALL.md.
 
 ---
 
+### My Gen 1 battery drains past its Minimum SOC
+
+Some Gen 1 inverters on the original 4xx firmware ignore Minimum SOC and keep discharging down to their Battery Cutoff, usually 4%. On those inverters HEM shows a **Battery Cutoff** setting on the Control page, directly under Minimum SOC. Set it to the lowest SOC you want the battery to reach and the inverter stops discharging there in every mode, exports included. Charging isn't affected. HEM won't set it below 4%.
+
+**Please don't update the inverter firmware to fix this**, even if it's offered. GivEnergy has shut down, so if an update goes wrong there's nobody left to help recover the inverter.
+
 ### Something else?
 
 Open an issue on [GitHub](https://github.com/psylsph/home-energy-manager/issues) and we'll help you out.

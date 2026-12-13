@@ -201,6 +201,10 @@ pub const HR_CHARGE_SLOT_1_END: u16 = 95;
 pub const HR_ENABLE_CHARGE: u16 = 96;
 /// Battery SOC reserve percentage (4-100).
 pub const HR_BATTERY_SOC_RESERVE: u16 = 110;
+/// Battery Cutoff (`battery_discharge_min_power_reserve` in givenergy-modbus):
+/// the SOC the inverter stops discharging at, in every mode. The register
+/// takes 0-100; HEM writes 4-100 and only when the user saves it (#540).
+pub const HR_BATTERY_DISCHARGE_CUTOFF: u16 = 114;
 /// Battery charge power limit as percentage (0-100, practical max ~50%).
 pub const HR_BATTERY_CHARGE_LIMIT: u16 = 111;
 /// Battery discharge power limit as percentage (0-100, practical max ~50%).
@@ -483,7 +487,7 @@ pub const HV_BCU_POLL_BLOCK: RegisterBlock = RegisterBlock {
 /// Sourced from the givenergy-modbus reference library's WRITE_SAFE_REGISTERS.
 pub const SAFE_WRITE_REGS: &[u16] = &[
     20, 27, 29, 31, 32, 35, 36, 37, 38, 39, 40, 44, 45, 50, 56, 57, 59, 94, 95, 96, 110, 111, 112,
-    116, 163, 166,
+    114, 116, 163, 166,
     // Battery heater controls (givenergy-modbus #167, confirmed via GE Android app)
     104, // ENABLE_BATTERY_SELF_HEATING — hardware/batch-gated
     172, // ENABLE_MANUAL_BATTERY_HEATER — likely hardware-gated like 104
@@ -991,6 +995,7 @@ mod tests {
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_CHARGE_TARGET_SOC)); // 1111
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_CHARGE_SLOT_1_START)); // 1113
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_CHARGE_SLOT_1_END)); // 1114
+        assert!(SAFE_WRITE_REGS.contains(&HR_BATTERY_DISCHARGE_CUTOFF)); // 114 (#540)
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_CHARGE_SLOT_2_START)); // 1115
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_CHARGE_SLOT_2_END)); // 1116
         assert!(SAFE_WRITE_REGS.contains(&HR_3PH_DISCHARGE_SLOT_1_START)); // 1118

@@ -9,6 +9,7 @@ import { useAction } from '../hooks/useAction';
 import { apiPost, apiGet } from '../lib/api';
 import {
   deviceHasBatteryControls,
+  deviceShowsBatteryCutoff,
   deviceSupportsEps,
   deviceSupportsTimedDischarge,
   deviceUsesHr50ActivePowerRate,
@@ -172,6 +173,9 @@ const MODE_CONFIRMATION_TIMEOUT_MS = 90_000;
 const RESERVE_SOC_MIN = 4;
 const RESERVE_SOC_MAX = 100;
 const RESERVE_SOC_STEP = 1;
+/** HEM never sets the Battery Cutoff below 4%, though HR 114 takes 0 (#540). */
+const CUTOFF_SOC_MIN = 4;
+const CUTOFF_SOC_MAX = 100;
 
 function ActionButton({
   label,
@@ -2630,6 +2634,7 @@ export default function ControlPage() {
 
   // Battery limits: local draft state while dragging, otherwise from snapshot
   const [draftReserve, setDraftReserve] = useState<number | null>(null);
+  const [draftCutoff, setDraftCutoff] = useState<number | null>(null);
   const [draftCharge, setDraftCharge] = useState<LimitDraft | null>(null);
   const [draftDischarge, setDraftDischarge] = useState<LimitDraft | null>(null);
   const [draftActivePower, setDraftActivePower] = useState<LimitDraft | null>(null);
@@ -3015,6 +3020,17 @@ export default function ControlPage() {
   // Show draft while dragging; once snapshot confirms the saved value, use snapshot.
   // Default to null (no data) until the first snapshot arrives to avoid showing
   // misleading 100% values that then jump to real values.
+  const showBatteryCutoff = deviceShowsBatteryCutoff(snapshot);
+  const inverterCutoff = snapshot?.battery_cutoff ?? null;
+  // The slider never goes below 4, but a cutoff another app set lower is
+  // still shown as the inverter holds it (#540).
+  const cutoffSoc = Math.max(CUTOFF_SOC_MIN, Math.min(CUTOFF_SOC_MAX,
+    (draftCutoff != null && inverterCutoff !== draftCutoff)
+      ? draftCutoff
+      : inverterCutoff ?? CUTOFF_SOC_MIN));
+  const cutoffShown = draftCutoff == null || inverterCutoff === draftCutoff
+    ? inverterCutoff
+    : cutoffSoc;
   const reserveSoc = (draftReserve != null && snapshot?.battery_reserve !== draftReserve)
     ? Math.max(RESERVE_SOC_MIN, Math.min(RESERVE_SOC_MAX, draftReserve))
     : Math.max(RESERVE_SOC_MIN, Math.min(RESERVE_SOC_MAX, snapshot?.battery_reserve ?? RESERVE_SOC_MIN));
@@ -3140,6 +3156,7 @@ export default function ControlPage() {
   // the quick actions).
   const forceDischargeActive = forceDischargeActiveForState;
   const [reserveSaving, setReserveSaving] = useState(false);
+  const [cutoffSaving, setCutoffSaving] = useState(false);
   // Every in-flight read-back wait (power controls, charge slots, Timed
   // Discharge; they can overlap), so closing the page cancels all of them,
   // including one whose POST is still in flight.
@@ -3155,6 +3172,7 @@ export default function ControlPage() {
   const [dischargeRateSaving, setDischargeRateSaving] = useState(false);
   const [activePowerSaving, setActivePowerSaving] = useState(false);
   const powerControlSaving = reserveSaving
+    || cutoffSaving
     || chargeRateSaving
     || dischargeRateSaving
     || activePowerSaving;
@@ -3627,6 +3645,18 @@ export default function ControlPage() {
       setReserveSaving,
       () => setDraftReserve(null),
       RESERVE_CONFIRM_HINT,
+    );
+  };
+
+  const handleCutoffSave = async () => {
+    const soc = cutoffSoc;
+    await savePowerControl(
+      'Battery Cutoff',
+      '/api/control/battery-cutoff',
+      { soc },
+      (snap) => snap.battery_cutoff === soc,
+      setCutoffSaving,
+      () => setDraftCutoff(null),
     );
   };
 
@@ -4371,6 +4401,76 @@ export default function ControlPage() {
               </button>
             </div>
           </div>
+
+          {/* Battery Cutoff (#540): only where the firmware ignores Minimum SOC */}
+          {showBatteryCutoff && (
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="flex items-center gap-1">
+                  <label htmlFor="battery-cutoff" className="text-text-secondary text-sm">
+                    Battery Cutoff
+                  </label>
+                  <HelpTip label="Battery Cutoff">
+                    Sets the inverter&apos;s Battery Cutoff: the SOC where it stops discharging
+                    altogether, in every mode, including exports, Force Discharge and calibration.
+                    It is separate from Minimum SOC, the level Eco mode keeps in reserve. This
+                    inverter&apos;s firmware ignores Minimum SOC and drains down to the cutoff
+                    instead, so set the cutoff to the lowest SOC you want the battery to reach.
+                    Charging is not affected. HEM won&apos;t set it below 4%.
+                  </HelpTip>
+                </span>
+                <span data-testid="battery-cutoff-value" className="font-mono text-text-primary text-sm">
+                  {cutoffShown == null ? '—' : `${cutoffShown}%`}
+                </span>
+              </div>
+              <div className="flex items-center gap-3">
+                <input
+                  id="battery-cutoff"
+                  type="range"
+                  min={0}
+                  max={LOGARITHMIC_RANGE_MAX}
+                  step={1}
+                  value={logarithmicValueToPosition(cutoffSoc, CUTOFF_SOC_MIN, CUTOFF_SOC_MAX)}
+                  aria-valuemin={CUTOFF_SOC_MIN}
+                  aria-valuemax={CUTOFF_SOC_MAX}
+                  aria-valuenow={cutoffSoc}
+                  aria-valuetext={`${cutoffSoc}%`}
+                  onChange={(e) => setDraftCutoff(logarithmicPositionToValue(
+                    Number(e.target.value),
+                    CUTOFF_SOC_MIN,
+                    CUTOFF_SOC_MAX,
+                    1,
+                  ))}
+                  onKeyDown={(e) => {
+                    if (!['ArrowLeft', 'ArrowDown', 'ArrowRight', 'ArrowUp'].includes(e.key)) return;
+                    e.preventDefault();
+                    const direction = e.key === 'ArrowLeft' || e.key === 'ArrowDown' ? -1 : 1;
+                    setDraftCutoff(Math.max(
+                      CUTOFF_SOC_MIN,
+                      Math.min(CUTOFF_SOC_MAX, cutoffSoc + direction),
+                    ));
+                  }}
+                  className="flex-1"
+                />
+                <button
+                  onClick={handleCutoffSave}
+                  // Unknown and untouched: Save would write 4% blind.
+                  disabled={cutoffSaving || (inverterCutoff == null && draftCutoff == null)}
+                  className="px-3 py-1.5 bg-accent/20 text-accent rounded-lg text-xs font-medium hover:bg-accent/30 transition disabled:opacity-50"
+                >
+                  {cutoffSaving ? 'Applying…' : 'Save'}
+                </button>
+              </div>
+              <p className="text-text-secondary text-xs">
+                The inverter stops discharging at this SOC, even for exports
+              </p>
+              {inverterCutoff != null && inverterCutoff < CUTOFF_SOC_MIN && (
+                <p className="text-warning text-xs">
+                  Set below 4% by another app; saving sets 4% or more
+                </p>
+              )}
+            </div>
+          )}
 
           {/* Charge Power Limit */}
           <div className="space-y-1">

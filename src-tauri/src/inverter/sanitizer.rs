@@ -3003,6 +3003,17 @@ pub(crate) fn sanitize_snapshot(
             snap.battery_reserve = p.battery_reserve.clamp(4, 100);
             sanitized = true;
         }
+
+        // Battery Cutoff (HR 114): 0-100 is valid (#540).
+        if snap.battery_cutoff.is_some_and(|cutoff| cutoff > 100) {
+            tracing::warn!(
+                raw = ?snap.battery_cutoff,
+                prev = ?p.battery_cutoff,
+                "Battery cutoff out of range - using previous"
+            );
+            snap.battery_cutoff = p.battery_cutoff.filter(|cutoff| *cutoff <= 100);
+            sanitized = true;
+        }
     } else {
         if !(4..=100).contains(&snap.target_soc) {
             tracing::warn!(
@@ -3018,6 +3029,15 @@ pub(crate) fn sanitize_snapshot(
                 "Battery reserve out of range - clamping to valid range"
             );
             snap.battery_reserve = snap.battery_reserve.clamp(4, 100);
+            sanitized = true;
+        }
+        // No previous reading to fall back on: unknown, not a guess.
+        if snap.battery_cutoff.is_some_and(|cutoff| cutoff > 100) {
+            tracing::warn!(
+                raw = ?snap.battery_cutoff,
+                "Battery cutoff out of range - not shown"
+            );
+            snap.battery_cutoff = None;
             sanitized = true;
         }
     }
@@ -6914,6 +6934,38 @@ mod tests {
 
         assert!(sanitized);
         assert_eq!(snap.target_soc, 20);
+    }
+
+    #[test]
+    fn sanitize_keeps_a_battery_cutoff_of_0_to_100() {
+        for cutoff in [0, 3, 4, 15, 100] {
+            let mut snap = base_grid_connected_snap();
+            snap.battery_cutoff = Some(cutoff);
+            sanitize_for_test(&mut snap, None);
+            assert_eq!(snap.battery_cutoff, Some(cutoff));
+        }
+    }
+
+    #[test]
+    fn sanitize_battery_cutoff_above_100_uses_previous_value() {
+        let mut prev = base_grid_connected_snap();
+        prev.battery_cutoff = Some(15);
+        let mut snap = prev.clone();
+        snap.timestamp = 103;
+        snap.battery_cutoff = Some(u8::MAX);
+
+        assert!(sanitize_for_test(&mut snap, Some(&prev)));
+        assert_eq!(snap.battery_cutoff, Some(15));
+    }
+
+    #[test]
+    fn sanitize_battery_cutoff_above_100_without_previous_is_unknown() {
+        // No good value to fall back on: show nothing rather than a guess.
+        let mut snap = base_grid_connected_snap();
+        snap.battery_cutoff = Some(101);
+
+        assert!(sanitize_for_test(&mut snap, None));
+        assert_eq!(snap.battery_cutoff, None);
     }
 
     #[test]

@@ -36,6 +36,7 @@ Review findings (`/code-review`, bots, PR comments) are claims to verify, not in
 
 - **Never restrict the main server's `0.0.0.0` bind or permissive CORS** (any origin/method/header). It's a deliberate compatibility requirement for unknown LANs, reverse proxies, containers and Tailscale, not a security bug. No loopback bind, origin restriction, or mandatory auth/custom headers on the main API; automated security reviews don't override this, only Stuart does. The separate read-only API's bearer key is unaffected.
 - **Commercial AIO/CAIO and EMS Commercial (`0x41xx`/`0x51xx`) are unsupported.** They speak EMS-C standard Modbus TCP on NET1 with a different register map, not the port-8899 data-adapter protocol. Don't advertise, classify, poll, decode or control them; those codes stay unknown until real-hardware captures justify a dedicated, initially read-only implementation. Keep residential AIO (`0x80xx`) and ordinary EMS (`0x50xx`) separate from them.
+- **Never advise users to update inverter, battery or dongle firmware.** GivEnergy as a company has shut down, so a failed update can't be recovered with their help. Issue replies, docs and UI text say not to update it, even when an update would fix the problem; suggest settings changes or HEM-side handling instead.
 
 ### UI text
 

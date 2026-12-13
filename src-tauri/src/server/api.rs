@@ -5791,6 +5791,51 @@ pub async fn set_reserve(
     }
 }
 
+/// POST /api/control/battery-cutoff — set the Battery Cutoff (HR 114), the
+/// SOC the inverter stops discharging at, 4-100 (issue #540).
+///
+/// Only where the control is offered (a Gen 1 on 4xx firmware, which ignores
+/// Minimum SOC; [`DeviceType::battery_cutoff_control`], published by the poll
+/// as `supports_battery_cutoff` once the model is confirmed, so this frame's
+/// HR 21 doesn't decide it): 409 elsewhere, and while no snapshot says what is
+/// connected. Below 4 is refused, never
+/// raised to 4, so a caller can't think it set 0%.
+pub async fn set_battery_cutoff(
+    State(state): State<Arc<AppState>>,
+    Json(body): Json<serde_json::Value>,
+) -> (StatusCode, Json<Value>) {
+    let soc = match body.get("soc") {
+        Some(value) => match parse_soc_json(value, "Battery cutoff") {
+            Ok(soc) => u16::from(soc),
+            Err(error) => return error_response(&error),
+        },
+        None => return error_response("Missing 'soc' field (4-100)"),
+    };
+    let offered = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.supports_battery_cutoff);
+    if !offered {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "ok": false,
+                "error": "Battery Cutoff is only offered on Gen 1 firmware that ignores Minimum SOC"
+            })),
+        );
+    }
+    match (ControlCommand::SetBatteryCutoff { cutoff: soc }).encode() {
+        Ok(writes) => {
+            tracing::info!("SetBatteryCutoff encoded: {:?}", writes);
+            queue_owned_writes(&state, writes, DischargeControlOwner::ManualMode).await;
+            ok_response(&format!("Battery cutoff set to {}%", soc))
+        }
+        Err(e) => error_response(&format!("Validation error: {}", e)),
+    }
+}
+
 /// POST /api/control/charge-rate — set battery charge limit percentage.
 pub async fn set_charge_rate(
     State(state): State<Arc<AppState>>,
@@ -19579,6 +19624,108 @@ pub(crate) mod tests {
                 let writes = drain_pending_writes(&state).await;
                 assert_eq!(writes[0].address, HR_BATTERY_SOC_RESERVE, "{dt:?}");
             }
+        })
+        .await;
+    }
+
+    // --- Battery Cutoff (#540) ---
+
+    /// A connected snapshot with the cutoff flag stamped as the poll would
+    /// from a model confirmed on this firmware.
+    async fn make_cutoff_state(device_type: DeviceType, arm_fw: u16) -> Arc<AppState> {
+        let state = make_state_with_device_and_fw(device_type, arm_fw).await;
+        if let Some(snapshot) = state.latest_snapshot.lock().await.as_mut() {
+            snapshot.supports_battery_cutoff = snapshot.battery_cutoff_control();
+        }
+        state
+    }
+
+    #[tokio::test]
+    async fn set_battery_cutoff_follows_the_published_flag_not_this_frame() {
+        // #540: the flag is settled from the confirmed model; this frame's
+        // HR 21 may be corrupt either way.
+        with_isolated_config_dir_async(|| async {
+            let state = make_state_with_device_and_fw(DeviceType::Gen1Hybrid, 0).await;
+            if let Some(snapshot) = state.latest_snapshot.lock().await.as_mut() {
+                snapshot.supports_battery_cutoff = true;
+            }
+            let (status, Json(reply)) =
+                set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 15 }))).await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            assert_eq!(drain_pending_writes(&state).await.len(), 1);
+
+            let state = make_state_with_device_and_fw(DeviceType::Gen1Hybrid, 451).await;
+            let (status, _) =
+                set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 15 }))).await;
+            assert_eq!(
+                status,
+                StatusCode::CONFLICT,
+                "not offered until the poll says so"
+            );
+            assert!(drain_pending_writes(&state).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn set_battery_cutoff_writes_hr_114_on_a_gen1_4xx() {
+        with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::HR_BATTERY_DISCHARGE_CUTOFF;
+            let state = make_cutoff_state(DeviceType::Gen1Hybrid, 451).await;
+            let (status, Json(body)) =
+                set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 15 }))).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let writes = drain_pending_writes(&state).await;
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].address, HR_BATTERY_DISCHARGE_CUTOFF);
+            assert_eq!(writes[0].value, 15);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn set_battery_cutoff_refuses_below_4_and_bad_input_without_writing() {
+        with_isolated_config_dir_async(|| async {
+            let state = make_cutoff_state(DeviceType::Gen1Hybrid, 451).await;
+            for body in [
+                json!({ "soc": 0 }),
+                json!({ "soc": 3 }),
+                json!({ "soc": 101 }),
+                json!({ "soc": "15" }),
+                json!({ "soc": -1 }),
+                json!({}),
+            ] {
+                let (status, Json(reply)) =
+                    set_battery_cutoff(State(state.clone()), Json(body.clone())).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{body}: {reply}");
+                assert_eq!(reply["ok"], false, "{body}");
+            }
+            assert!(drain_pending_writes(&state).await.is_empty());
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn set_battery_cutoff_is_refused_where_the_control_is_hidden() {
+        with_isolated_config_dir_async(|| async {
+            for (device, arm_fw) in [
+                (DeviceType::Gen1Hybrid, 252),
+                (DeviceType::Gen1Hybrid, 187),
+                (DeviceType::Gen3Hybrid, 451),
+                (DeviceType::ACCoupled, 451),
+            ] {
+                let state = make_cutoff_state(device, arm_fw).await;
+                let (status, Json(reply)) =
+                    set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 15 }))).await;
+                assert_eq!(status, StatusCode::CONFLICT, "{device:?} {arm_fw}: {reply}");
+                assert!(drain_pending_writes(&state).await.is_empty(), "{device:?}");
+            }
+            // No snapshot yet: nothing to decide from, so refused too.
+            let state = Arc::new(AppState::new());
+            let (status, _) =
+                set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 15 }))).await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert!(drain_pending_writes(&state).await.is_empty());
         })
         .await;
     }

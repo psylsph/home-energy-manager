@@ -915,6 +915,26 @@ impl DeviceType {
         })
     }
 
+    /// Whether HEM offers the Battery Cutoff control (HR 114, issue #540).
+    ///
+    /// Only on a Gen 1 running the original 4xx ARM firmware: owners report
+    /// it carries on discharging past Minimum SOC (HR 110) and stops only at
+    /// the cutoff, and GivEnergy's 1xx firmware log lists a "Reserve limit
+    /// fix". Setting the cutoff to the wanted floor makes the inverter itself
+    /// stop there. Everywhere else Minimum SOC works and the control stays
+    /// hidden. This is the one place the rule lives: the poll publishes it on
+    /// the snapshot and the API refuses the write where it is false.
+    pub fn battery_cutoff_control(&self, arm_fw: u16) -> bool {
+        matches!(self, Self::Gen1Hybrid) && arm_fw / 100 == GEN1_ORIGINAL_ARM_FW_CENTURY
+    }
+
+    /// Whether HR 114 is this model's Battery Cutoff (#540): single-phase
+    /// models with a battery. Three-phase keeps its cutoff at HR 1078, and the
+    /// batteryless models have nothing to cut off.
+    pub fn reads_battery_cutoff(&self) -> bool {
+        !self.uses_three_phase_schedule_slots() && !self.is_batteryless()
+    }
+
     /// Whether this device supports writing the native pause mode (HR318).
     pub fn supports_pause_mode(&self, arm_fw: u16) -> bool {
         !matches!(
@@ -987,6 +1007,12 @@ pub const GEN3_EXTENDED_SLOTS_MIN_ARM_FW: u16 = 303;
 /// Lowest AC-coupled ARM firmware GivTCP's users have confirmed takes the
 /// pause mode (`AC_PAUSE_MIN_ARM_FW` in GivTCP's `modbus_patches.py`).
 pub const AC_PAUSE_MIN_ARM_FW: u16 = 200;
+/// The original Gen 1 ARM firmware line, 4xx (eg. D0.450-A0.451, the last
+/// one GivEnergy published), whose inverters ignore the battery reserve and
+/// discharge to the cutoff (#540). The newer 1xx/2xx line has the fix: the
+/// numbering isn't chronological.
+const GEN1_ORIGINAL_ARM_FW_CENTURY: u16 = 4;
+
 /// Lowest Gen1 ARM firmware GivTCP pauses (`GEN1_PAUSE_MIN_ARM_FW`): the one
 /// that added real-time control. The Gen1 takes the mode alone.
 pub const GEN1_PAUSE_MIN_ARM_FW: u16 = 187;
@@ -1115,6 +1141,14 @@ pub struct BatteryModule {
 }
 
 impl InverterSnapshot {
+    /// [`DeviceType::battery_cutoff_control`] for this snapshot's model and
+    /// ARM firmware. A firmware string that doesn't parse never offers it.
+    pub fn battery_cutoff_control(&self) -> bool {
+        self.firmware_version
+            .parse::<u16>()
+            .is_ok_and(|arm_fw| self.device_type.battery_cutoff_control(arm_fw))
+    }
+
     /// Keep only the slots this model uses (issue #519): every slot past
     /// [`DeviceType::shown_slots`] is cleared and the counts the frontend
     /// adapts to are set. HEM still reads every slot register; nothing that
@@ -1604,6 +1638,16 @@ pub struct InverterSnapshot {
     /// single-phase LV models, whatever the BMS firmware (issue #477).
     #[serde(default)]
     pub supports_battery_calibration: bool,
+    /// Battery Cutoff (HR 114) as read: the SOC the inverter stops
+    /// discharging at. Kept as read, 0-3 included (another app may set them);
+    /// `None` when not read or on a model without it (three-phase, the
+    /// Gateway, batteryless models). Issue #540.
+    #[serde(default)]
+    pub battery_cutoff: Option<u8>,
+    /// Whether the Battery Cutoff control is offered: firmware that ignores
+    /// Minimum SOC (see [`DeviceType::battery_cutoff_control`]).
+    #[serde(default)]
+    pub supports_battery_cutoff: bool,
     pub inverter_serial: String,
     /// ARM firmware version (HR(21)). For 0x20xx hybrids the century
     /// (`arm_fw / 100`) determines generation: 3 → Gen3, 8/9 → Gen2,
@@ -1883,6 +1927,8 @@ impl InverterSnapshot {
             dispatch_hold_charge_slot: false,
             dispatch_charge_active: false,
             supports_battery_calibration: false,
+            battery_cutoff: None,
+            supports_battery_cutoff: false,
             inverter_serial: String::new(),
             firmware_version: String::new(),
             dsp_firmware_version: String::new(),
@@ -3276,6 +3322,69 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn hr_114_is_the_battery_cutoff_on_single_phase_battery_models_only() {
+        assert!(DeviceType::Gen1Hybrid.reads_battery_cutoff());
+        assert!(DeviceType::Gen3Hybrid.reads_battery_cutoff());
+        assert!(DeviceType::ACCoupled.reads_battery_cutoff());
+        assert!(!DeviceType::ThreePhase.reads_battery_cutoff());
+        assert!(!DeviceType::Gateway.reads_battery_cutoff());
+        assert!(!DeviceType::Ems.reads_battery_cutoff());
+    }
+
+    #[test]
+    fn battery_cutoff_control_is_offered_only_on_gen1_4xx_firmware() {
+        // Issue #540: the original Gen 1 firmware line (4xx, eg. 451) ignores
+        // the reserve but obeys the cutoff.
+        for arm_fw in [400, 449, 450, 451, 499] {
+            assert!(
+                DeviceType::Gen1Hybrid.battery_cutoff_control(arm_fw),
+                "Gen 1 ARM {arm_fw}"
+            );
+        }
+        // The 1xx/2xx line has GivEnergy's "Reserve limit fix".
+        for arm_fw in [0, 186, 187, 252, 399, 500] {
+            assert!(
+                !DeviceType::Gen1Hybrid.battery_cutoff_control(arm_fw),
+                "Gen 1 ARM {arm_fw}"
+            );
+        }
+        for device in [
+            DeviceType::Gen2Hybrid,
+            DeviceType::Gen3Hybrid,
+            DeviceType::Gen3HybridLegacyFw,
+            DeviceType::Gen3PlusHybrid,
+            DeviceType::PolarHybrid,
+            DeviceType::ACCoupled,
+            DeviceType::ACCoupledMk2,
+            DeviceType::AllInOne6kW,
+            DeviceType::HybridHvGen3,
+            DeviceType::AllInOneHybrid,
+            DeviceType::ThreePhase,
+            DeviceType::ACThreePhase,
+            DeviceType::Gateway,
+            DeviceType::Ems,
+            DeviceType::Unknown(0x2001),
+        ] {
+            assert!(!device.battery_cutoff_control(451), "{device:?}");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_offers_the_cutoff_from_its_own_firmware() {
+        let snap = |device_type, firmware_version: &str| InverterSnapshot {
+            device_type,
+            firmware_version: firmware_version.to_string(),
+            ..Default::default()
+        };
+        assert!(snap(DeviceType::Gen1Hybrid, "451").battery_cutoff_control());
+        assert!(!snap(DeviceType::Gen1Hybrid, "252").battery_cutoff_control());
+        // An unreadable firmware string never offers it.
+        assert!(!snap(DeviceType::Gen1Hybrid, "").battery_cutoff_control());
+        assert!(!snap(DeviceType::Gen1Hybrid, "D0.450").battery_cutoff_control());
+        assert!(!snap(DeviceType::Gen3Hybrid, "451").battery_cutoff_control());
     }
 
     #[test]

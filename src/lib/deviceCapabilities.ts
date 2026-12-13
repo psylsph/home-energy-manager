@@ -246,3 +246,16 @@ export function isGatewayDevice(code: string | null | undefined): boolean {
 export function deviceHasBatteryControls(code: string | null | undefined): boolean {
   return !isGatewayDevice(code);
 }
+
+/**
+ * Whether the Control page offers the Battery Cutoff (HR 114, issue #540).
+ * Only a Gen 1 on the original 4xx firmware, which ignores Minimum SOC and
+ * drains to the cutoff instead; the backend decides from the model and ARM
+ * firmware (`DeviceType::battery_cutoff_control`) and refuses the write
+ * anywhere else, so this only follows its flag.
+ */
+export function deviceShowsBatteryCutoff(
+  snapshot: Pick<InverterSnapshot, 'supports_battery_cutoff'> | null | undefined,
+): boolean {
+  return snapshot?.supports_battery_cutoff === true;
+}

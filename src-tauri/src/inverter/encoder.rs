@@ -26,6 +26,7 @@ use crate::modbus::registers::{
     HR_AC_BATTERY_DISCHARGE_LIMIT,
     HR_BATTERY_CALIBRATION_STAGE,
     HR_BATTERY_CHARGE_LIMIT,
+    HR_BATTERY_DISCHARGE_CUTOFF,
     HR_BATTERY_DISCHARGE_LIMIT,
     HR_BATTERY_PAUSE_MODE,
     HR_BATTERY_PAUSE_SLOT_1_END,
@@ -158,6 +159,9 @@ pub enum ControlCommand {
     SetEnableCharge { enabled: bool },
     /// Set battery SOC reserve (4-100).
     SetBatterySocReserve { reserve: u16 },
+    /// Set the Battery Cutoff (HR 114), the SOC the inverter stops
+    /// discharging at (4-100; issue #540). Only the user's save sends it.
+    SetBatteryCutoff { cutoff: u16 },
     /// Set charge target SOC (4-100).
     SetChargeTargetSoc { soc: u16 },
     /// Set the global charge target SOC register only (HR 116), without
@@ -336,6 +340,12 @@ impl ControlCommand {
                 // Reference bounds: [4-100]. Below 4% causes issues.
                 validate_range(*reserve, 4, 100, "SOC reserve")?;
                 vec![rw(HR_BATTERY_SOC_RESERVE, *reserve)]
+            }
+            ControlCommand::SetBatteryCutoff { cutoff } => {
+                // The register takes 0-100, but HEM never sets it below 4
+                // (GivTCP floors it there too).
+                validate_range(*cutoff, 4, 100, "battery cutoff")?;
+                vec![rw(HR_BATTERY_DISCHARGE_CUTOFF, *cutoff)]
             }
             ControlCommand::SetChargeTargetSoc { soc } => {
                 // Reference bounds: [4-100].
@@ -1197,6 +1207,46 @@ mod tests {
     }
 
     #[test]
+    fn set_battery_cutoff_writes_hr_114_alone() {
+        for cutoff in [4, 15, 100] {
+            let writes = ControlCommand::SetBatteryCutoff { cutoff }
+                .encode()
+                .unwrap();
+            assert_eq!(writes.len(), 1);
+            assert_eq!(writes[0].address, HR_BATTERY_DISCHARGE_CUTOFF);
+            assert_eq!(writes[0].value, cutoff);
+        }
+    }
+
+    #[test]
+    fn set_battery_cutoff_refuses_below_4_and_above_100() {
+        // 0-3 are valid register values, but HEM never sets them (#540).
+        for cutoff in [0, 1, 3, 101, 65535] {
+            assert!(
+                ControlCommand::SetBatteryCutoff { cutoff }
+                    .encode()
+                    .is_err(),
+                "{cutoff}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_other_command_writes_the_battery_cutoff() {
+        // Invariant (#540): only the user's Battery Cutoff save writes HR 114.
+        for cmd in sample_commands() {
+            if let Ok(writes) = cmd.encode() {
+                assert!(
+                    !writes
+                        .iter()
+                        .any(|w| w.address == HR_BATTERY_DISCHARGE_CUTOFF),
+                    "{cmd:?} writes HR 114"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn set_soc_reserve_validates() {
         // Now min 4, max 100
         assert!(ControlCommand::SetBatterySocReserve { reserve: 3 }
@@ -1382,10 +1432,10 @@ mod tests {
         assert!(!writes.iter().any(|w| w.address == HR_ENABLE_CHARGE));
     }
 
-    #[test]
-    fn all_writes_are_safe() {
-        // Verify all command encodings only produce whitelisted addresses
-        let commands: Vec<ControlCommand> = vec![
+    /// One of each command (bar the Battery Cutoff), for checks that must
+    /// hold across every encoding.
+    fn sample_commands() -> Vec<ControlCommand> {
+        vec![
             ControlCommand::SetBatteryPowerMode { mode: 0 },
             ControlCommand::SetBatteryPowerMode { mode: 1 },
             ControlCommand::SetEnableDischarge { enabled: true },
@@ -1451,7 +1501,14 @@ mod tests {
             ControlCommand::ThreePhaseForceCharge { target_soc: 100 },
             ControlCommand::ThreePhaseForceDischarge,
             ControlCommand::ThreePhaseCosyExit,
-        ];
+        ]
+    }
+
+    #[test]
+    fn all_writes_are_safe() {
+        // Verify all command encodings only produce whitelisted addresses
+        let mut commands = sample_commands();
+        commands.push(ControlCommand::SetBatteryCutoff { cutoff: 15 });
         for cmd in &commands {
             match cmd.encode() {
                 Ok(writes) => {

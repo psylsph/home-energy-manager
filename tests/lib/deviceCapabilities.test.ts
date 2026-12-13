@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fixture from '../fixtures/device-limit-matrix.json';
 import {
   deviceHasBatteryControls,
+  deviceShowsBatteryCutoff,
   isGatewayDevice,
   deviceSupportsEps,
   deviceSupportsExportLimit,
@@ -417,5 +418,18 @@ describe('deviceHasBatteryControls', () => {
     expect(deviceHasBatteryControls(undefined)).toBe(true);
     expect(deviceHasBatteryControls(null)).toBe(true);
     expect(deviceHasBatteryControls('')).toBe(true);
+  });
+});
+
+describe('deviceShowsBatteryCutoff (#540)', () => {
+  it('follows the backend flag', () => {
+    expect(deviceShowsBatteryCutoff({ supports_battery_cutoff: true })).toBe(true);
+    expect(deviceShowsBatteryCutoff({ supports_battery_cutoff: false })).toBe(false);
+  });
+
+  it('is false when the flag is missing or there is no snapshot', () => {
+    expect(deviceShowsBatteryCutoff({})).toBe(false);
+    expect(deviceShowsBatteryCutoff(null)).toBe(false);
+    expect(deviceShowsBatteryCutoff(undefined)).toBe(false);
   });
 });
