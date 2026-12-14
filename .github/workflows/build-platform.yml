@@ -66,6 +66,16 @@ jobs:
           # prebuilt binary and compiles from source instead.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          # The cargo-binstall bootstrap unpacks its own zip with `unzip`,
+          # which the windows-latest image dropped from Git Bash in 20261207.
+          # Windows' bsdtar reads zips, so stand it in when unzip is missing.
+          if ! command -v unzip >/dev/null 2>&1; then
+            shim_dir="$(cygpath -u "$RUNNER_TEMP")/unzip-shim"
+            mkdir -p "$shim_dir"
+            printf '#!/usr/bin/env bash\nexec "%s/System32/tar.exe" -xf "$@"\n' "$(cygpath -u "$SYSTEMROOT")" > "$shim_dir/unzip"
+            chmod +x "$shim_dir/unzip"
+            export PATH="$shim_dir:$PATH"
+          fi
           # --force bypasses binstall's "already installed" tracking, which
           # can go stale after a partial ~/.cargo cache restore and leave
           # `cargo tauri` unfindable ("no such command: tauri"). Retry to
