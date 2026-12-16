@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.33.0] - 2026-12-16
+
+### Fixed
+
+- **Exports stop at Minimum SOC on Gen 1 inverters that ignore it.** On a Gen 1 running the original 4xx firmware, a Timed Export, Export Once or Saving Session export no longer runs the battery down to the Battery Cutoff. HEM ends it at Minimum SOC or the Battery Cutoff, whichever is higher, and puts the inverter back in Eco until the next export window.
+- **Forecasts on those inverters drain to the Battery Cutoff.** The Forecast page, the Planner and the battery runtime on the Status page now show the battery running down to the Battery Cutoff, where it really stops, and say Battery Cutoff rather than reserve.
+
 ## [1.32.0] - 2026-12-13
 
 ### Added
