@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import fixture from '../fixtures/device-limit-matrix.json';
 import {
   deviceHasBatteryControls,
+  deviceIgnoresMinimumSoc,
   deviceShowsBatteryCutoff,
   effectiveReserveSoc,
   isGatewayDevice,
@@ -422,10 +423,14 @@ describe('deviceHasBatteryControls', () => {
   });
 });
 
-describe('deviceShowsBatteryCutoff (#540)', () => {
+describe('deviceShowsBatteryCutoff (#540, #542)', () => {
   it('follows the backend flag', () => {
     expect(deviceShowsBatteryCutoff({ supports_battery_cutoff: true })).toBe(true);
     expect(deviceShowsBatteryCutoff({ supports_battery_cutoff: false })).toBe(false);
+  });
+
+  it('does not follow the firmware quirk flag', () => {
+    expect(deviceShowsBatteryCutoff({ ignores_minimum_soc: true } as never)).toBe(false);
   });
 
   it('is false when the flag is missing or there is no snapshot', () => {
@@ -435,8 +440,18 @@ describe('deviceShowsBatteryCutoff (#540)', () => {
   });
 });
 
+describe('deviceIgnoresMinimumSoc (#541)', () => {
+  it('follows the backend flag only', () => {
+    expect(deviceIgnoresMinimumSoc({ ignores_minimum_soc: true })).toBe(true);
+    expect(deviceIgnoresMinimumSoc({ ignores_minimum_soc: false })).toBe(false);
+    expect(deviceIgnoresMinimumSoc({})).toBe(false);
+    expect(deviceIgnoresMinimumSoc(null)).toBe(false);
+    expect(deviceIgnoresMinimumSoc({ supports_battery_cutoff: true } as never)).toBe(false);
+  });
+});
+
 describe('effectiveReserveSoc', () => {
-  const snap = { battery_reserve: 16, battery_cutoff: 4, supports_battery_cutoff: true };
+  const snap = { battery_reserve: 16, battery_cutoff: 4, ignores_minimum_soc: true };
   it('is the Battery Cutoff where the firmware ignores Minimum SOC, either side of it (#541)', () => {
     expect(effectiveReserveSoc(snap)).toBe(4);
     expect(effectiveReserveSoc({ ...snap, battery_reserve: 4, battery_cutoff: 20 })).toBe(20);
@@ -445,10 +460,19 @@ describe('effectiveReserveSoc', () => {
       expect(effectiveReserveSoc({ ...snap, battery_cutoff: corrupt })).toBe(16);
     }
   });
-  it('is Minimum SOC with the cutoff unknown or the control not offered', () => {
+  it('is Minimum SOC with the cutoff unknown or the firmware honouring Minimum SOC', () => {
     expect(effectiveReserveSoc({ ...snap, battery_cutoff: null })).toBe(16);
     expect(effectiveReserveSoc({ ...snap, battery_cutoff: undefined })).toBe(16);
-    expect(effectiveReserveSoc({ ...snap, supports_battery_cutoff: false })).toBe(16);
-    expect(effectiveReserveSoc({ battery_reserve: 16, battery_cutoff: 4 })).toBe(16);
+    expect(effectiveReserveSoc({ ...snap, ignores_minimum_soc: false })).toBe(16);
+  });
+
+  it('stays on Minimum SOC where it works, whatever the cutoff (#542)', () => {
+    // The control is offered there, but nothing shows those models stopping at
+    // a cutoff above Minimum SOC on-grid, and one bad HR 114 read must not
+    // move the floor.
+    for (const battery_cutoff of [4, 20, 87]) {
+      expect(effectiveReserveSoc({ battery_reserve: 16, battery_cutoff, ignores_minimum_soc: false })).toBe(16);
+      expect(effectiveReserveSoc({ battery_reserve: 16, battery_cutoff })).toBe(16);
+    }
   });
 });

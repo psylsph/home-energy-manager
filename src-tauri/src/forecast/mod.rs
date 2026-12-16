@@ -2368,7 +2368,7 @@ pub(crate) mod tests {
         };
         let cutoff_model = |reserve: u8, cutoff: u8| InverterSnapshot {
             device_type: crate::inverter::model::DeviceType::Gen1Hybrid,
-            supports_battery_cutoff: true,
+            ignores_minimum_soc: true,
             battery_reserve: reserve,
             battery_cutoff: Some(cutoff),
             ..battery_snapshot()
@@ -2543,7 +2543,7 @@ pub(crate) mod tests {
     fn the_plan_uses_the_cutoff_where_the_firmware_ignores_the_reserve() {
         let rationale = overnight_plan_rationale(|snap| {
             snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
-            snap.supports_battery_cutoff = true;
+            snap.ignores_minimum_soc = true;
             snap.battery_reserve = 16;
             snap.battery_cutoff = Some(4);
         });
@@ -2563,7 +2563,7 @@ pub(crate) mod tests {
     fn the_plan_names_the_cutoff_when_it_takes_the_floor_from_the_payload() {
         let cutoff_model = |snap: &mut InverterSnapshot| {
             snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
-            snap.supports_battery_cutoff = true;
+            snap.ignores_minimum_soc = true;
             snap.battery_reserve = 16;
             snap.battery_cutoff = Some(4);
         };
@@ -3301,7 +3301,7 @@ pub(crate) mod tests {
             seed_midday_sun(&db, now);
             let mut snap = battery_snapshot();
             snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
-            snap.supports_battery_cutoff = supports_cutoff;
+            snap.ignores_minimum_soc = supports_cutoff;
             snap.battery_reserve = reserve;
             snap.battery_cutoff = Some(cutoff);
             snap.enable_discharge = true;
@@ -3351,7 +3351,7 @@ pub(crate) mod tests {
         let cutoff_model = |reserve: u8, cutoff: u8| {
             move |snap: &mut InverterSnapshot| {
                 snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
-                snap.supports_battery_cutoff = true;
+                snap.ignores_minimum_soc = true;
                 snap.battery_reserve = reserve;
                 snap.battery_cutoff = Some(cutoff);
             }

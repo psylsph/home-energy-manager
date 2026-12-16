@@ -129,7 +129,7 @@ impl CurrentSchedule {
     /// already gives every Gen 1 slot Minimum SOC as its floor. Call after
     /// [`Self::add_timed_export`].
     pub fn stop_exports_where_hem_ends_them(&mut self, snapshot: &InverterSnapshot) {
-        if !snapshot.supports_battery_cutoff {
+        if !snapshot.ignores_minimum_soc {
             return;
         }
         let stop = f64::from(snapshot.export_stop_reserve());
@@ -399,7 +399,7 @@ mod tests {
             let mut discharge = all_disabled();
             discharge[0] = slot(16, 30, 18, 0, reserve);
             let mut snap = schedule_snapshot(false, true, all_disabled(), discharge);
-            snap.supports_battery_cutoff = supports;
+            snap.ignores_minimum_soc = supports;
             snap.battery_reserve = reserve;
             snap.battery_cutoff = cutoff;
             let mut schedule = CurrentSchedule::from_snapshot(&snap, 3.0, 2.5);

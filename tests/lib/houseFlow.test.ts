@@ -530,7 +530,7 @@ describe('belowReserve', () => {
     expect(belowReserve({ ...base, soc: 60, battery_reserve: 100 })).toBe(false);
   });
   it('measures from the Battery Cutoff where the firmware ignores Minimum SOC (#541)', () => {
-    const cutoff = { ...base, supports_battery_cutoff: true };
+    const cutoff = { ...base, ignores_minimum_soc: true };
     // Minimum SOC 20%, cutoff 10%: at 15% it is still discharging normally.
     expect(belowReserve({ ...cutoff, battery_cutoff: 10 })).toBe(false);
     expect(belowReserve({ ...cutoff, battery_cutoff: 10, soc: 8 })).toBe(true);
@@ -539,9 +539,11 @@ describe('belowReserve', () => {
     // The cutoff unknown: Minimum SOC, as before.
     expect(belowReserve({ ...cutoff, battery_cutoff: null })).toBe(true);
     expect(belowReserve({ ...cutoff, battery_cutoff: undefined })).toBe(true);
-    // A model whose reserve works ignores HR 114.
+    // Where Minimum SOC works a cutoff below it changes nothing.
     expect(belowReserve({ ...base, battery_cutoff: 10 })).toBe(true);
-    expect(belowReserve({ ...base, supports_battery_cutoff: false, battery_cutoff: 10 })).toBe(true);
+    expect(belowReserve({ ...base, ignores_minimum_soc: false, battery_cutoff: 10 })).toBe(true);
+    // Nor does one above it (#542): the floor stays on Minimum SOC.
+    expect(belowReserve({ ...base, battery_cutoff: 30, soc: 25 })).toBe(false);
   });
   it('ignores a system with no battery or readings it cannot trust', () => {
     expect(belowReserve({ ...base, battery_capacity_kwh: 0 })).toBe(false);

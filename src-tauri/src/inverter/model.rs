@@ -915,16 +915,17 @@ impl DeviceType {
         })
     }
 
-    /// Whether HEM offers the Battery Cutoff control (HR 114, issue #540).
+    /// Whether this firmware ignores Minimum SOC (HR 110) and only stops
+    /// discharging at the Battery Cutoff (HR 114, issues #540, #541).
     ///
-    /// Only on a Gen 1 running the original 4xx ARM firmware: owners report
-    /// it carries on discharging past Minimum SOC (HR 110) and stops only at
-    /// the cutoff, and GivEnergy's 1xx firmware log lists a "Reserve limit
-    /// fix". Setting the cutoff to the wanted floor makes the inverter itself
-    /// stop there. Everywhere else Minimum SOC works and the control stays
-    /// hidden. This is the one place the rule lives: the poll publishes it on
-    /// the snapshot and the API refuses the write where it is false.
-    pub fn battery_cutoff_control(&self, arm_fw: u16) -> bool {
+    /// Only a Gen 1 running the original 4xx ARM firmware: owners report it
+    /// carries on discharging past Minimum SOC and stops only at the cutoff,
+    /// and GivEnergy's 1xx firmware log lists a "Reserve limit fix". There the
+    /// cutoff is the everyday floor, so the forecasts use it and HEM ends its
+    /// own exports itself. Everywhere else Minimum SOC works and the cutoff is
+    /// only the power-cut floor. This is the one place the rule lives: the
+    /// poll publishes it on the snapshot as `ignores_minimum_soc`.
+    pub fn ignores_minimum_soc(&self, arm_fw: u16) -> bool {
         matches!(self, Self::Gen1Hybrid) && arm_fw / 100 == GEN1_ORIGINAL_ARM_FW_CENTURY
     }
 
@@ -1141,18 +1142,18 @@ pub struct BatteryModule {
 }
 
 impl InverterSnapshot {
-    /// [`DeviceType::battery_cutoff_control`] for this snapshot's model and
-    /// ARM firmware. A firmware string that doesn't parse never offers it.
-    pub fn battery_cutoff_control(&self) -> bool {
+    /// [`DeviceType::ignores_minimum_soc`] for this snapshot's model and
+    /// ARM firmware. A firmware string that doesn't parse never does.
+    pub fn firmware_ignores_minimum_soc(&self) -> bool {
         self.firmware_version
             .parse::<u16>()
-            .is_ok_and(|arm_fw| self.device_type.battery_cutoff_control(arm_fw))
+            .is_ok_and(|arm_fw| self.device_type.ignores_minimum_soc(arm_fw))
     }
 
     /// The reserve the battery actually stops discharging at, for the
     /// forecasts, the Planner and the battery runtime (issue #541). Where the
-    /// firmware ignores Minimum SOC and the Battery Cutoff control is offered
-    /// (`supports_battery_cutoff`, #540) that is the cutoff as read, either
+    /// firmware ignores Minimum SOC (`ignores_minimum_soc`, #540) that is the
+    /// cutoff as read, either
     /// side of Minimum SOC; with the cutoff unknown, and on every other
     /// model, it is Minimum SOC. A cutoff under 4 is also left out: nothing
     /// sets one (HEM and GivTCP floor it at 4), so it is a misread or another
@@ -1176,7 +1177,7 @@ impl InverterSnapshot {
     /// Whether [`Self::effective_reserve_soc`] is the Battery Cutoff rather
     /// than Minimum SOC, so text about it can call it that (issue #541).
     pub fn reserve_is_battery_cutoff(&self) -> bool {
-        self.supports_battery_cutoff && self.battery_cutoff.is_some_and(|cutoff| cutoff >= 4)
+        self.ignores_minimum_soc && self.battery_cutoff.is_some_and(|cutoff| cutoff >= 4)
     }
 
     /// Keep only the slots this model uses (issue #519): every slot past
@@ -1674,8 +1675,15 @@ pub struct InverterSnapshot {
     /// Gateway, batteryless models). Issue #540.
     #[serde(default)]
     pub battery_cutoff: Option<u8>,
-    /// Whether the Battery Cutoff control is offered: firmware that ignores
-    /// Minimum SOC (see [`DeviceType::battery_cutoff_control`]).
+    /// Whether the firmware ignores Minimum SOC and stops discharging only at
+    /// the Battery Cutoff (a Gen 1 on 4xx firmware, see
+    /// [`DeviceType::ignores_minimum_soc`]), so the forecasts and HEM's
+    /// exports treat the cutoff as the floor (#541).
+    #[serde(default)]
+    pub ignores_minimum_soc: bool,
+    /// Whether the Control page offers the Battery Cutoff (#542): every
+    /// single-phase model with a battery ([`DeviceType::reads_battery_cutoff`]),
+    /// once the model is confirmed.
     #[serde(default)]
     pub supports_battery_cutoff: bool,
     pub inverter_serial: String,
@@ -1958,6 +1966,7 @@ impl InverterSnapshot {
             dispatch_charge_active: false,
             supports_battery_calibration: false,
             battery_cutoff: None,
+            ignores_minimum_soc: false,
             supports_battery_cutoff: false,
             inverter_serial: String::new(),
             firmware_version: String::new(),
@@ -3372,7 +3381,7 @@ mod tests {
             let mut snap = InverterSnapshot {
                 battery_reserve: reserve,
                 battery_cutoff: cutoff,
-                supports_battery_cutoff: supports,
+                ignores_minimum_soc: supports,
                 ..Default::default()
             };
             snap.device_type = DeviceType::Gen1Hybrid;
@@ -3396,6 +3405,38 @@ mod tests {
     }
 
     #[test]
+    fn offering_the_cutoff_control_leaves_the_floor_on_minimum_soc() {
+        // Issue #542: the Battery Cutoff control on a model where Minimum SOC
+        // works changes nothing the forecasts or HEM's exports see, either
+        // side of Minimum SOC. Nothing on real hardware yet shows these
+        // models stopping at a cutoff above it while the grid is up, and one
+        // corrupt HR 114 read must not move every inverter's floor.
+        for (reserve, cutoff) in [
+            (16, Some(4)),
+            (4, Some(20)),
+            (4, Some(87)),
+            (20, Some(20)),
+            (16, None),
+        ] {
+            let snap = InverterSnapshot {
+                device_type: DeviceType::Gen3Hybrid,
+                battery_reserve: reserve,
+                battery_cutoff: cutoff,
+                supports_battery_cutoff: true,
+                ignores_minimum_soc: false,
+                ..Default::default()
+            };
+            assert_eq!(
+                snap.effective_reserve_soc(),
+                reserve,
+                "{reserve}/{cutoff:?}"
+            );
+            assert_eq!(snap.export_stop_reserve(), reserve, "{reserve}/{cutoff:?}");
+            assert!(!snap.reserve_is_battery_cutoff(), "{reserve}/{cutoff:?}");
+        }
+    }
+
+    #[test]
     fn an_export_stops_at_the_higher_of_minimum_soc_and_the_cutoff() {
         // Issue #541: where the firmware ignores Minimum SOC HEM ends exports
         // itself, at Minimum SOC or the Battery Cutoff, whichever is higher.
@@ -3403,7 +3444,7 @@ mod tests {
             InverterSnapshot {
                 battery_reserve: reserve,
                 battery_cutoff: cutoff,
-                supports_battery_cutoff: supports,
+                ignores_minimum_soc: supports,
                 ..Default::default()
             }
             .export_stop_reserve()
@@ -3419,19 +3460,19 @@ mod tests {
     }
 
     #[test]
-    fn battery_cutoff_control_is_offered_only_on_gen1_4xx_firmware() {
+    fn only_gen1_4xx_firmware_ignores_minimum_soc() {
         // Issue #540: the original Gen 1 firmware line (4xx, eg. 451) ignores
         // the reserve but obeys the cutoff.
         for arm_fw in [400, 449, 450, 451, 499] {
             assert!(
-                DeviceType::Gen1Hybrid.battery_cutoff_control(arm_fw),
+                DeviceType::Gen1Hybrid.ignores_minimum_soc(arm_fw),
                 "Gen 1 ARM {arm_fw}"
             );
         }
         // The 1xx/2xx line has GivEnergy's "Reserve limit fix".
         for arm_fw in [0, 186, 187, 252, 399, 500] {
             assert!(
-                !DeviceType::Gen1Hybrid.battery_cutoff_control(arm_fw),
+                !DeviceType::Gen1Hybrid.ignores_minimum_soc(arm_fw),
                 "Gen 1 ARM {arm_fw}"
             );
         }
@@ -3452,23 +3493,23 @@ mod tests {
             DeviceType::Ems,
             DeviceType::Unknown(0x2001),
         ] {
-            assert!(!device.battery_cutoff_control(451), "{device:?}");
+            assert!(!device.ignores_minimum_soc(451), "{device:?}");
         }
     }
 
     #[test]
-    fn a_snapshot_offers_the_cutoff_from_its_own_firmware() {
+    fn a_snapshot_ignores_minimum_soc_from_its_own_firmware() {
         let snap = |device_type, firmware_version: &str| InverterSnapshot {
             device_type,
             firmware_version: firmware_version.to_string(),
             ..Default::default()
         };
-        assert!(snap(DeviceType::Gen1Hybrid, "451").battery_cutoff_control());
-        assert!(!snap(DeviceType::Gen1Hybrid, "252").battery_cutoff_control());
-        // An unreadable firmware string never offers it.
-        assert!(!snap(DeviceType::Gen1Hybrid, "").battery_cutoff_control());
-        assert!(!snap(DeviceType::Gen1Hybrid, "D0.450").battery_cutoff_control());
-        assert!(!snap(DeviceType::Gen3Hybrid, "451").battery_cutoff_control());
+        assert!(snap(DeviceType::Gen1Hybrid, "451").firmware_ignores_minimum_soc());
+        assert!(!snap(DeviceType::Gen1Hybrid, "252").firmware_ignores_minimum_soc());
+        // An unreadable firmware string never does.
+        assert!(!snap(DeviceType::Gen1Hybrid, "").firmware_ignores_minimum_soc());
+        assert!(!snap(DeviceType::Gen1Hybrid, "D0.450").firmware_ignores_minimum_soc());
+        assert!(!snap(DeviceType::Gen3Hybrid, "451").firmware_ignores_minimum_soc());
     }
 
     #[test]

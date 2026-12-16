@@ -1601,7 +1601,7 @@ async fn stop_at_floors(state: &Arc<AppState>, now: NaiveDateTime) {
         .lock()
         .await
         .as_ref()
-        .filter(|snapshot| snapshot.supports_battery_cutoff)
+        .filter(|snapshot| snapshot.ignores_minimum_soc)
         .map(|snapshot| {
             (
                 snapshot.soc,
@@ -3324,18 +3324,18 @@ mod tests {
     /// A Gen 1 at 80% with Minimum SOC 4%, Battery Cutoff 4% and the cutoff
     /// control offered (4xx firmware) or not, running a session export with a
     /// 20% floor from 18:00.
-    async fn gen1_session_export(supports_battery_cutoff: bool) -> Arc<AppState> {
-        gen1_session_export_with(supports_battery_cutoff, 4).await
+    async fn gen1_session_export(ignores_minimum_soc: bool) -> Arc<AppState> {
+        gen1_session_export_with(ignores_minimum_soc, 4).await
     }
 
     /// [`gen1_session_export`] with Minimum SOC at `reserve`.
-    async fn gen1_session_export_with(supports_battery_cutoff: bool, reserve: u8) -> Arc<AppState> {
+    async fn gen1_session_export_with(ignores_minimum_soc: bool, reserve: u8) -> Arc<AppState> {
         let state = make_state().await;
         {
             let mut snapshot = state.latest_snapshot.lock().await;
             let snapshot = snapshot.as_mut().unwrap();
             snapshot.device_type = DeviceType::Gen1Hybrid;
-            snapshot.supports_battery_cutoff = supports_battery_cutoff;
+            snapshot.ignores_minimum_soc = ignores_minimum_soc;
             snapshot.battery_reserve = reserve;
             snapshot.battery_cutoff = Some(4);
             snapshot.soc = 80;
@@ -3661,7 +3661,7 @@ mod tests {
                 let mut snapshot = state.latest_snapshot.lock().await;
                 let snapshot = snapshot.as_mut().unwrap();
                 snapshot.device_type = DeviceType::Gen1Hybrid;
-                snapshot.supports_battery_cutoff = true;
+                snapshot.ignores_minimum_soc = true;
                 snapshot.battery_reserve = 30;
                 snapshot.battery_cutoff = Some(25);
             }
@@ -3691,7 +3691,7 @@ mod tests {
                 .await
                 .as_mut()
                 .unwrap()
-                .supports_battery_cutoff = false;
+                .ignores_minimum_soc = false;
             assert_eq!(snapshot_stop_reserve(&state).await, Some(30));
         })
         .await;

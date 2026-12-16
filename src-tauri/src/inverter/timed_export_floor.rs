@@ -102,7 +102,7 @@ impl TimedExportFloor {
         if self.stopped_until.is_some() {
             return Some(index);
         }
-        if !snapshot.supports_battery_cutoff
+        if !snapshot.ignores_minimum_soc
             || booking_exporting
             || *machine != TimedExportState::Active
         {
@@ -180,7 +180,7 @@ mod tests {
     fn read(clock: &str, soc: u8, battery_power: i32) -> InverterSnapshot {
         InverterSnapshot {
             device_type: DeviceType::Gen1Hybrid,
-            supports_battery_cutoff: true,
+            ignores_minimum_soc: true,
             battery_reserve: 30,
             battery_cutoff: Some(4),
             inverter_time: clock.to_string(),
@@ -293,8 +293,8 @@ mod tests {
         };
         // Firmware that honours Minimum SOC stops there itself.
         let mut honours = (low("17:41", 2_600), low("17:42", 2_640));
-        honours.0.supports_battery_cutoff = false;
-        honours.1.supports_battery_cutoff = false;
+        honours.0.ignores_minimum_soc = false;
+        honours.1.ignores_minimum_soc = false;
         assert_eq!(twice(&c, &ACTIVE, honours.0, honours.1, false), None);
         // A booking ends its own export.
         assert_eq!(

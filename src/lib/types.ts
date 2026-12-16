@@ -188,8 +188,12 @@ export interface InverterSnapshot {
    * discharging at in every mode. Shown as read, even below 4. Null when not
    * read (three-phase, Gateway, batteryless) or the read was corrupt. */
   battery_cutoff?: number | null;
-  /** The Control page offers the Battery Cutoff: a Gen 1 on 4xx firmware,
-   * which ignores Minimum SOC. Stamped by the poll loop. */
+  /** The firmware ignores Minimum SOC and stops only at the Battery Cutoff
+   * (a Gen 1 on 4xx firmware, issues #540, #541), so the cutoff is the
+   * everyday floor. Stamped by the poll loop. */
+  ignores_minimum_soc?: boolean;
+  /** The Control page offers the Battery Cutoff: every single-phase model
+   * with a battery (issue #542). Stamped by the poll loop. */
   supports_battery_cutoff?: boolean;
   ac_eps_enabled: boolean;
   ac_export_priority: number;

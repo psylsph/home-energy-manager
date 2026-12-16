@@ -248,11 +248,11 @@ export function deviceHasBatteryControls(code: string | null | undefined): boole
 }
 
 /**
- * Whether the Control page offers the Battery Cutoff (HR 114, issue #540).
- * Only a Gen 1 on the original 4xx firmware, which ignores Minimum SOC and
- * drains to the cutoff instead; the backend decides from the model and ARM
- * firmware (`DeviceType::battery_cutoff_control`) and refuses the write
- * anywhere else, so this only follows its flag.
+ * Whether the Control page offers the Battery Cutoff (HR 114): every
+ * single-phase model with a battery (issue #542), not three-phase, the Gateway
+ * or batteryless models. The backend decides from the confirmed model
+ * (`DeviceType::reads_battery_cutoff`) and refuses the write anywhere else, so
+ * this only follows its flag.
  */
 export function deviceShowsBatteryCutoff(
   snapshot: Pick<InverterSnapshot, 'supports_battery_cutoff'> | null | undefined,
@@ -261,16 +261,28 @@ export function deviceShowsBatteryCutoff(
 }
 
 /**
+ * Whether the firmware ignores Minimum SOC and stops discharging only at the
+ * Battery Cutoff (a Gen 1 on 4xx firmware, issues #540, #541). Elsewhere the
+ * cutoff is only the power-cut floor.
+ */
+export function deviceIgnoresMinimumSoc(
+  snapshot: Pick<InverterSnapshot, 'ignores_minimum_soc'> | null | undefined,
+): boolean {
+  return snapshot?.ignores_minimum_soc === true;
+}
+
+/**
  * The reserve the battery actually stops discharging at (issue #541): the
  * Battery Cutoff as read where the firmware ignores Minimum SOC, otherwise
- * Minimum SOC. Nothing sets a cutoff under 4, so one falls back to Minimum
- * SOC too, the cautious side. Mirrors
+ * Minimum SOC, whatever HR 114 reads (#542 offers the control there, but the
+ * floor stays put). Nothing sets a cutoff under 4, so one falls back to
+ * Minimum SOC too, the cautious side. Mirrors
  * `InverterSnapshot::effective_reserve_soc`, so the house view and the
  * battery runtime agree.
  */
 export function effectiveReserveSoc(
-  snapshot: Pick<InverterSnapshot, 'battery_reserve' | 'battery_cutoff' | 'supports_battery_cutoff'>,
+  snapshot: Pick<InverterSnapshot, 'battery_reserve' | 'battery_cutoff' | 'ignores_minimum_soc'>,
 ): number {
   const cutoff = snapshot.battery_cutoff;
-  return deviceShowsBatteryCutoff(snapshot) && cutoff != null && cutoff >= 4 ? cutoff : snapshot.battery_reserve;
+  return deviceIgnoresMinimumSoc(snapshot) && cutoff != null && cutoff >= 4 ? cutoff : snapshot.battery_reserve;
 }

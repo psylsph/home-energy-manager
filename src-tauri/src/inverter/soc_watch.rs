@@ -678,12 +678,12 @@ mod tests {
     /// Minimum SOC works, HR 114 changes nothing.
     #[test]
     fn at_the_battery_cutoff_where_the_firmware_ignores_the_reserve_is_not_stuck() {
-        let parked = |supports_battery_cutoff: bool| {
+        let parked = |ignores_minimum_soc: bool| {
             let mut w = SocWatch::new();
             (0..STUCK_MINUTES_AT_2KW + 2)
                 .flat_map(|i| {
                     let s = InverterSnapshot {
-                        supports_battery_cutoff,
+                        ignores_minimum_soc,
                         battery_cutoff: Some(20),
                         ..live(20, 2000, i)
                     };

@@ -9,6 +9,7 @@ import { useAction } from '../hooks/useAction';
 import { apiPost, apiGet } from '../lib/api';
 import {
   deviceHasBatteryControls,
+  deviceIgnoresMinimumSoc,
   deviceShowsBatteryCutoff,
   deviceSupportsEps,
   deviceSupportsTimedDischarge,
@@ -3034,6 +3035,11 @@ export default function ControlPage() {
   const reserveSoc = (draftReserve != null && snapshot?.battery_reserve !== draftReserve)
     ? Math.max(RESERVE_SOC_MIN, Math.min(RESERVE_SOC_MAX, draftReserve))
     : Math.max(RESERVE_SOC_MIN, Math.min(RESERVE_SOC_MAX, snapshot?.battery_reserve ?? RESERVE_SOC_MIN));
+  // Where Minimum SOC works the cutoff is the power-cut floor (#542), and one
+  // above Minimum SOC leaves nothing kept back for a power cut. A Gen 1 on 4xx
+  // firmware ignores Minimum SOC, so there the cutoff is the everyday floor.
+  const cutoffIsEverydayFloor = deviceIgnoresMinimumSoc(snapshot);
+  const cutoffAboveMinimum = !cutoffIsEverydayFloor && cutoffShown != null && cutoffShown > reserveSoc;
   // AC-coupled family (0x30xx, per backend DeviceType::from_register) —
   // see lib/deviceCapabilities.ts.
   const isAcCoupled = isAcCoupledDevice(snapshot?.device_type_code);
@@ -4402,7 +4408,7 @@ export default function ControlPage() {
             </div>
           </div>
 
-          {/* Battery Cutoff (#540): only where the firmware ignores Minimum SOC */}
+          {/* Battery Cutoff (#540, #542): every single-phase battery model */}
           {showBatteryCutoff && (
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -4411,14 +4417,27 @@ export default function ControlPage() {
                     Battery Cutoff
                   </label>
                   <HelpTip label="Battery Cutoff">
-                    Sets the inverter&apos;s Battery Cutoff: the SOC where it stops discharging
-                    altogether, in every mode, including exports, Force Discharge and calibration.
-                    It is separate from Minimum SOC, the level Eco mode keeps in reserve. This
-                    inverter&apos;s firmware ignores Minimum SOC and drains down to the cutoff
-                    instead, so set the cutoff to the lowest SOC you want the battery to reach.
-                    HEM ends its own exports (Timed Export, Export Once and Saving Sessions) at
-                    Minimum SOC or the cutoff, whichever is higher. Charging is not affected.
-                    HEM won&apos;t set it below 4%.
+                    {cutoffIsEverydayFloor ? (
+                      <>
+                        Sets the inverter&apos;s Battery Cutoff: the SOC where it stops discharging
+                        altogether, in every mode, including exports, Force Discharge and calibration.
+                        It is separate from Minimum SOC, the level Eco mode keeps in reserve. This
+                        inverter&apos;s firmware ignores Minimum SOC and drains down to the cutoff
+                        instead, so set the cutoff to the lowest SOC you want the battery to reach.
+                        HEM ends its own exports (Timed Export, Export Once and Saving Sessions) at
+                        Minimum SOC or the cutoff, whichever is higher. Charging is not affected.
+                        HEM won&apos;t set it below 4%.
+                      </>
+                    ) : (
+                      <>
+                        Sets the inverter&apos;s Battery Cutoff: the SOC where it stops discharging
+                        altogether. Minimum SOC is the level it keeps while the grid is up. If the
+                        grid fails and EPS takes over, the battery carries on below Minimum SOC down
+                        to the cutoff, so the gap between the two is what&apos;s kept back for a
+                        power cut. Keep the cutoff at or below Minimum SOC. Charging is not affected.
+                        HEM won&apos;t set it below 4%.
+                      </>
+                    )}
                   </HelpTip>
                 </span>
                 <span data-testid="battery-cutoff-value" className="font-mono text-text-primary text-sm">
@@ -4464,11 +4483,18 @@ export default function ControlPage() {
                 </button>
               </div>
               <p className="text-text-secondary text-xs">
-                The inverter stops discharging at this SOC, even for exports
+                {cutoffIsEverydayFloor
+                  ? 'The inverter stops discharging at this SOC, even for exports'
+                  : 'How low the battery can go in a power cut; Minimum SOC applies otherwise'}
               </p>
+              {cutoffAboveMinimum && (
+                <p className="text-warning text-xs">
+                  Above Minimum SOC, so nothing is kept back for a power cut
+                </p>
+              )}
               {inverterCutoff != null && inverterCutoff < CUTOFF_SOC_MIN && (
                 <p className="text-warning text-xs">
-                  Set below 4% by another app; saving sets 4% or more
+                  Reads below 4%; saving sets 4% or more
                 </p>
               )}
             </div>

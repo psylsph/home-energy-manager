@@ -4,8 +4,9 @@ import { render, screen, cleanup, fireEvent, waitFor, act } from '@testing-libra
 // ---------------------------------------------------------------------------
 // Issue #540: a Gen 1 on the original 4xx firmware ignores Minimum SOC and
 // drains to its Battery Cutoff (HR 114). The Control page offers that cutoff
-// directly under Minimum SOC, only where the backend says the inverter needs
-// it, and never saves below 4% even though the register takes 0.
+// directly under Minimum SOC wherever the backend offers it, and never saves
+// below 4% even though the register takes 0. Issue #542: every single-phase
+// battery model gets it, as the floor the battery may reach in a power cut.
 // ---------------------------------------------------------------------------
 
 vi.mock('../../src/lib/api', () => ({
@@ -186,9 +187,26 @@ const GEN1_4XX = {
   device_type_display: 'Gen1 Hybrid',
   device_type_code: '2001',
   firmware_version: '451',
+  ignores_minimum_soc: true,
   supports_battery_cutoff: true,
   battery_cutoff: 20,
 } satisfies Partial<InverterSnapshot>;
+
+/** A Gen 3 whose Minimum SOC works (#542): Minimum SOC 20%, cutoff 4%. */
+const GEN3 = {
+  supports_battery_cutoff: true,
+  ignores_minimum_soc: false,
+  battery_reserve: 20,
+  battery_cutoff: 4,
+} satisfies Partial<InverterSnapshot>;
+
+function helpText(): string {
+  const help = screen.getByRole('button', { name: 'More about Battery Cutoff' });
+  expect(help.closest('label')).toBeNull();
+  return document.getElementById(help.getAttribute('aria-describedby') ?? '')?.textContent ?? '';
+}
+
+const ABOVE_MINIMUM = /Above Minimum SOC, so nothing is kept back for a power cut/;
 
 function show(overrides: Partial<InverterSnapshot> = {}) {
   useInverterStore.setState({
@@ -239,6 +257,51 @@ describe('<ControlPage/> — Battery Cutoff (#540)', () => {
     expect(screen.queryByLabelText('Battery Cutoff')).toBeNull();
   });
 
+  it('is offered where Minimum SOC works too, as the power-cut floor (#542)', () => {
+    show(GEN3);
+    const sliders = screen.getAllByRole('slider');
+    const cutoff = screen.getByLabelText('Battery Cutoff');
+    expect(sliders.indexOf(cutoff)).toBe(sliders.indexOf(screen.getByLabelText('Minimum SOC')) + 1);
+    expect(cutoff.getAttribute('aria-valuenow')).toBe('4');
+    const text = helpText();
+    expect(text).toMatch(/power cut/i);
+    expect(text).toMatch(/EPS/);
+    expect(text).toMatch(/Minimum SOC/);
+    expect(text).toMatch(/4%/);
+    expect(text).not.toMatch(/firmware ignores Minimum SOC/);
+    const hint = screen.getByText(/how low the battery can go in a power cut/i);
+    expect(hint.textContent!.split(/\s+/).length).toBeLessThanOrEqual(15);
+    expect(screen.queryByText(/inverter stops discharging at this SOC/i)).toBeNull();
+  });
+
+  it('saves the cutoff where Minimum SOC works (#542)', async () => {
+    show(GEN3);
+    const cutoff = screen.getByLabelText('Battery Cutoff');
+    fireEvent.change(cutoff, { target: { value: positionFor(10) } });
+    fireEvent.click(saveButtonFor(cutoff));
+    await waitFor(() => {
+      expect(apiPost).toHaveBeenCalledWith('/api/control/battery-cutoff', { soc: 10 });
+    });
+  });
+
+  it('warns when the cutoff is above Minimum SOC where Minimum SOC works (#542)', () => {
+    show({ ...GEN3, battery_cutoff: 30 });
+    expect(screen.getByText(ABOVE_MINIMUM)).toBeTruthy();
+  });
+
+  it('does not warn at or below Minimum SOC', () => {
+    for (const battery_cutoff of [4, 20]) {
+      show({ ...GEN3, battery_cutoff });
+      expect(screen.queryByText(ABOVE_MINIMUM), `cutoff ${battery_cutoff}`).toBeNull();
+      cleanup();
+    }
+  });
+
+  it('does not warn on firmware that ignores Minimum SOC, where the cutoff is the floor', () => {
+    show({ ...GEN1_4XX, battery_reserve: 4, battery_cutoff: 15 });
+    expect(screen.queryByText(ABOVE_MINIMUM)).toBeNull();
+  });
+
   it('sits directly under Minimum SOC and shows the inverter value', () => {
     show(GEN1_4XX);
     const sliders = screen.getAllByRole('slider');
@@ -252,10 +315,8 @@ describe('<ControlPage/> — Battery Cutoff (#540)', () => {
 
   it('explains what it sets behind an ⓘ outside the label', () => {
     show(GEN1_4XX);
-    const help = screen.getByRole('button', { name: 'More about Battery Cutoff' });
-    expect(help.closest('label')).toBeNull();
-    const tip = document.getElementById(help.getAttribute('aria-describedby') ?? '');
-    const text = tip?.textContent ?? '';
+    const text = helpText();
+    expect(text).toMatch(/firmware ignores Minimum SOC/);
     expect(text).toMatch(/Battery Cutoff/);
     expect(text).toMatch(/stops discharging/i);
     expect(text).toMatch(/Minimum SOC/);
@@ -298,7 +359,7 @@ describe('<ControlPage/> — Battery Cutoff (#540)', () => {
     show({ ...GEN1_4XX, battery_cutoff: 0 });
     const cutoff = screen.getByLabelText('Battery Cutoff');
     expect(screen.getByTestId('battery-cutoff-value').textContent).toBe('0%');
-    expect(screen.getByText('Set below 4% by another app; saving sets 4% or more')).toBeTruthy();
+    expect(screen.getByText('Reads below 4%; saving sets 4% or more')).toBeTruthy();
     expect(cutoff.getAttribute('aria-valuenow')).toBe('4');
     fireEvent.click(saveButtonFor(cutoff));
     await waitFor(() => {
@@ -309,7 +370,7 @@ describe('<ControlPage/> — Battery Cutoff (#540)', () => {
   it('does not show the below-4 note for a normal cutoff', () => {
     show(GEN1_4XX);
     expect(screen.getByTestId('battery-cutoff-value').textContent).toBe('20%');
-    expect(screen.queryByText(/Set below 4% by another app/)).toBeNull();
+    expect(screen.queryByText(/Reads below 4%/)).toBeNull();
   });
 
   it('will not save while the inverter value is unknown until a value is chosen', async () => {

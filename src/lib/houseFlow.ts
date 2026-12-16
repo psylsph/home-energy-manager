@@ -215,7 +215,7 @@ const CHARGING_W = -100;
 export function belowReserve(
   snapshot: Pick<
     InverterSnapshot,
-    'soc' | 'battery_reserve' | 'battery_cutoff' | 'supports_battery_cutoff' | 'battery_capacity_kwh' | 'battery_power'
+    'soc' | 'battery_reserve' | 'battery_cutoff' | 'ignores_minimum_soc' | 'battery_capacity_kwh' | 'battery_power'
   >,
 ): boolean {
   const { soc, battery_capacity_kwh: capacity, battery_power: power } = snapshot;

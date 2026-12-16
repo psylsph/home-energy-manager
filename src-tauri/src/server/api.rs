@@ -5794,11 +5794,11 @@ pub async fn set_reserve(
 /// POST /api/control/battery-cutoff — set the Battery Cutoff (HR 114), the
 /// SOC the inverter stops discharging at, 4-100 (issue #540).
 ///
-/// Only where the control is offered (a Gen 1 on 4xx firmware, which ignores
-/// Minimum SOC; [`DeviceType::battery_cutoff_control`], published by the poll
+/// Only where the control is offered (every single-phase model with a
+/// battery, #542; [`DeviceType::reads_battery_cutoff`], published by the poll
 /// as `supports_battery_cutoff` once the model is confirmed, so this frame's
-/// HR 21 doesn't decide it): 409 elsewhere, and while no snapshot says what is
-/// connected. Below 4 is refused, never
+/// HR 0 doesn't decide it): 409 on three-phase, the Gateway and batteryless
+/// models, and while no snapshot says what is connected. Below 4 is refused, never
 /// raised to 4, so a caller can't think it set 0%.
 pub async fn set_battery_cutoff(
     State(state): State<Arc<AppState>>,
@@ -5822,7 +5822,7 @@ pub async fn set_battery_cutoff(
             StatusCode::CONFLICT,
             Json(json!({
                 "ok": false,
-                "error": "Battery Cutoff is only offered on Gen 1 firmware that ignores Minimum SOC"
+                "error": "Battery Cutoff isn't offered on this inverter"
             })),
         );
     }
@@ -19641,12 +19641,13 @@ pub(crate) mod tests {
 
     // --- Battery Cutoff (#540) ---
 
-    /// A connected snapshot with the cutoff flag stamped as the poll would
+    /// A connected snapshot with the cutoff flags stamped as the poll would
     /// from a model confirmed on this firmware.
     async fn make_cutoff_state(device_type: DeviceType, arm_fw: u16) -> Arc<AppState> {
         let state = make_state_with_device_and_fw(device_type, arm_fw).await;
         if let Some(snapshot) = state.latest_snapshot.lock().await.as_mut() {
-            snapshot.supports_battery_cutoff = snapshot.battery_cutoff_control();
+            snapshot.ignores_minimum_soc = snapshot.firmware_ignores_minimum_soc();
+            snapshot.supports_battery_cutoff = device_type.reads_battery_cutoff();
         }
         state
     }
@@ -19717,13 +19718,41 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn set_battery_cutoff_is_refused_where_the_control_is_hidden() {
+    async fn set_battery_cutoff_writes_hr_114_on_every_single_phase_battery_model() {
+        // #542: not only the Gen 1 4xx; the cutoff is the power-cut floor.
         with_isolated_config_dir_async(|| async {
+            use crate::modbus::registers::HR_BATTERY_DISCHARGE_CUTOFF;
             for (device, arm_fw) in [
                 (DeviceType::Gen1Hybrid, 252),
                 (DeviceType::Gen1Hybrid, 187),
+                (DeviceType::Gen2Hybrid, 0),
                 (DeviceType::Gen3Hybrid, 451),
+                (DeviceType::HybridHvGen3, 0),
+                (DeviceType::AllInOne6kW, 0),
+                (DeviceType::AllInOneHybrid, 0),
                 (DeviceType::ACCoupled, 451),
+            ] {
+                let state = make_cutoff_state(device, arm_fw).await;
+                let (status, Json(reply)) =
+                    set_battery_cutoff(State(state.clone()), Json(json!({ "soc": 20 }))).await;
+                assert_eq!(status, StatusCode::OK, "{device:?} {arm_fw}: {reply}");
+                let writes = drain_pending_writes(&state).await;
+                assert_eq!(writes.len(), 1, "{device:?}");
+                assert_eq!(writes[0].address, HR_BATTERY_DISCHARGE_CUTOFF, "{device:?}");
+                assert_eq!(writes[0].value, 20, "{device:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn set_battery_cutoff_is_refused_where_the_control_is_hidden() {
+        with_isolated_config_dir_async(|| async {
+            for (device, arm_fw) in [
+                (DeviceType::ThreePhase, 0),
+                (DeviceType::ACThreePhase, 0),
+                (DeviceType::Gateway, 0),
+                (DeviceType::Ems, 0),
             ] {
                 let state = make_cutoff_state(device, arm_fw).await;
                 let (status, Json(reply)) =
@@ -25722,7 +25751,7 @@ pub(crate) mod tests {
                     let snap = snap.as_mut().unwrap();
                     snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
                     snap.firmware_version = "451".into();
-                    snap.supports_battery_cutoff = supports;
+                    snap.ignores_minimum_soc = supports;
                     snap.battery_reserve = reserve;
                     snap.battery_cutoff = Some(cutoff);
                 }

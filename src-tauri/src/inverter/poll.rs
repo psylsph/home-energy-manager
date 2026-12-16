@@ -1784,10 +1784,10 @@ struct ModelIdentity {
     /// model - or one that flaps between codes - logs once per value rather
     /// than on every poll or transition.
     reported_unidentified: std::collections::BTreeSet<u16>,
-    /// Whether the Battery Cutoff control is offered (#540), decided from the
-    /// frame the model was confirmed from, like the model itself, so one
-    /// corrupt HR 21 can't hide or show it.
-    battery_cutoff_control: bool,
+    /// Whether the firmware ignores Minimum SOC (#540, #541), decided from
+    /// the frame the model was confirmed from, like the model itself, so one
+    /// corrupt HR 21 can't flip it.
+    ignores_minimum_soc: bool,
 }
 
 impl ModelIdentity {
@@ -1834,8 +1834,9 @@ impl ModelIdentity {
                         "Model detection: HR(0) is not a known code - classified by family prefix only"
                     );
                 }
-                self.battery_cutoff_control = snapshot.battery_cutoff_control();
-                snapshot.supports_battery_cutoff = self.battery_cutoff_control;
+                self.ignores_minimum_soc = snapshot.firmware_ignores_minimum_soc();
+                snapshot.ignores_minimum_soc = self.ignores_minimum_soc;
+                snapshot.supports_battery_cutoff = snapshot.device_type.reads_battery_cutoff();
                 return self.confirm(snapshot, client);
             }
             DetectionObservation::Unidentified { raw_dtc } => {
@@ -1888,8 +1889,11 @@ impl ModelIdentity {
                 snapshot.device_type_display = cached_type.display_name().to_string();
             }
         }
-        snapshot.supports_battery_cutoff =
-            self.device_type.is_some() && self.battery_cutoff_control;
+        snapshot.ignores_minimum_soc = self.device_type.is_some() && self.ignores_minimum_soc;
+        // The Battery Cutoff control follows the settled model (#542).
+        snapshot.supports_battery_cutoff = self
+            .device_type
+            .is_some_and(|device_type| device_type.reads_battery_cutoff());
         IdentifyOutcome::Continue
     }
 
@@ -5643,7 +5647,7 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         // (issue #541).
                                         let local_now =
                                             crate::inverter::export_once::snapshot_local_now(&snapshot);
-                                        let booking_exporting = snapshot.supports_battery_cutoff
+                                        let booking_exporting = snapshot.ignores_minimum_soc
                                             && te_state == crate::inverter::state_machines::TimedExportState::Active
                                             && crate::inverter::export_once::booking_exporting(local_now)
                                                 .await;
@@ -10359,7 +10363,7 @@ mod tests {
     }
 
     #[test]
-    fn the_battery_cutoff_control_follows_the_confirmed_firmware() {
+    fn ignoring_minimum_soc_follows_the_confirmed_firmware() {
         // #540: decided once, from the frame the model was confirmed from, so
         // one corrupt HR 21 neither hides the control on a 4xx nor shows it on
         // other firmware.
@@ -10367,21 +10371,21 @@ mod tests {
         let mut client = unconnected_client();
         let mut snap = snapshot_decoded_as(0x2001, 451);
         identity.identify(&mut snap, &mut client);
-        assert!(snap.supports_battery_cutoff);
+        assert!(snap.ignores_minimum_soc);
         for corrupt in [0, 18, 252] {
             let mut later = snapshot_decoded_as(0x2001, corrupt);
             identity.identify(&mut later, &mut client);
-            assert!(later.supports_battery_cutoff, "ARM read as {corrupt}");
+            assert!(later.ignores_minimum_soc, "ARM read as {corrupt}");
         }
 
         let mut identity = ModelIdentity::default();
         let mut snap = snapshot_decoded_as(0x2001, 252);
         identity.identify(&mut snap, &mut client);
-        assert!(!snap.supports_battery_cutoff);
+        assert!(!snap.ignores_minimum_soc);
         let mut later = snapshot_decoded_as(0x2001, 451);
         identity.identify(&mut later, &mut client);
         assert!(
-            !later.supports_battery_cutoff,
+            !later.ignores_minimum_soc,
             "a stray 4xx read never offers it"
         );
     }
@@ -10392,7 +10396,48 @@ mod tests {
         let mut client = unconnected_client();
         let mut snap = snapshot_decoded_as(0x0000, 451);
         identity.identify(&mut snap, &mut client);
+        assert!(!snap.ignores_minimum_soc);
         assert!(!snap.supports_battery_cutoff);
+    }
+
+    #[test]
+    fn every_single_phase_battery_model_offers_the_battery_cutoff() {
+        // #542: the cutoff is the power-cut floor on every inverter, not only
+        // the Gen 1 4xx that ignores Minimum SOC. Only that one treats it as
+        // the everyday floor.
+        let mut client = unconnected_client();
+        for (dtc, arm_fw) in [(0x2001, 451), (0x2001, 252), (0x2001, 302), (0x3001, 0)] {
+            let mut identity = ModelIdentity::default();
+            let mut snap = snapshot_decoded_as(dtc, arm_fw);
+            assert!(
+                snap.device_type.reads_battery_cutoff(),
+                "{dtc:#06X} {arm_fw}"
+            );
+            identity.identify(&mut snap, &mut client);
+            assert!(snap.supports_battery_cutoff, "{:?}", snap.device_type);
+            assert_eq!(
+                snap.ignores_minimum_soc,
+                arm_fw == 451,
+                "{:?}",
+                snap.device_type
+            );
+            // Later polls keep it, whatever this frame's HR 0 and HR 21 say.
+            let mut later = snapshot_decoded_as(0x0000, 0);
+            identity.identify(&mut later, &mut client);
+            assert!(
+                later.supports_battery_cutoff,
+                "{:?} later",
+                snap.device_type
+            );
+        }
+        // Three-phase keeps its cutoff elsewhere and the Gateway has none of
+        // its own (#428), so neither is offered (#542).
+        for dtc in [0x4001, 0x7001] {
+            let mut identity = ModelIdentity::default();
+            let mut snap = snapshot_decoded_as(dtc, 0);
+            identity.identify(&mut snap, &mut client);
+            assert!(!snap.supports_battery_cutoff, "{:?}", snap.device_type);
+        }
     }
 
     #[test]
