@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.34.0] - 2026-12-16
+
+### Added
+
+- **Battery Cutoff on every single-phase inverter with a battery.** The Control page now shows the Battery Cutoff on all single-phase models, not just Gen 1 on 4xx firmware. It sets how low the battery can go in a power cut once EPS takes over, while Minimum SOC still applies with the grid up, and HEM warns if the cutoff is set above Minimum SOC because then nothing is kept back for a power cut. Three-phase inverters and the Gateway don't show it yet. (#542)
+
 ## [1.33.0] - 2026-12-16
 
 ### Fixed
