@@ -259,3 +259,18 @@ export function deviceShowsBatteryCutoff(
 ): boolean {
   return snapshot?.supports_battery_cutoff === true;
 }
+
+/**
+ * The reserve the battery actually stops discharging at (issue #541): the
+ * Battery Cutoff as read where the firmware ignores Minimum SOC, otherwise
+ * Minimum SOC. Nothing sets a cutoff under 4, so one falls back to Minimum
+ * SOC too, the cautious side. Mirrors
+ * `InverterSnapshot::effective_reserve_soc`, so the house view and the
+ * battery runtime agree.
+ */
+export function effectiveReserveSoc(
+  snapshot: Pick<InverterSnapshot, 'battery_reserve' | 'battery_cutoff' | 'supports_battery_cutoff'>,
+): number {
+  const cutoff = snapshot.battery_cutoff;
+  return deviceShowsBatteryCutoff(snapshot) && cutoff != null && cutoff >= 4 ? cutoff : snapshot.battery_reserve;
+}

@@ -129,6 +129,16 @@ pub struct ExportOnceEvent {
     /// alert leaves this export to it (issue #499).
     #[serde(default)]
     pub figures_reported: bool,
+    /// The frame the first read at or under the floor came from
+    /// ([`floor_frame`]), on firmware that ignores Minimum SOC, where HEM ends
+    /// the export itself once a read from another frame agrees (issue #541).
+    #[serde(default)]
+    pub floor_read_frame: Option<String>,
+    /// The level a floor stop ended the export at, when it put the slot back
+    /// but Minimum SOC was still owed, so the booking stayed live for it:
+    /// whichever revert finishes it says it ended there (issue #541).
+    #[serde(default)]
+    pub floor_stopped: Option<u8>,
 }
 
 impl ExportOnceEvent {
@@ -291,6 +301,8 @@ pub fn validate_new(
         start_soc: None,
         start_export_kwh: None,
         figures_reported: false,
+        floor_read_frame: None,
+        floor_stopped: None,
     })
 }
 
@@ -405,6 +417,19 @@ async fn snapshot_reserve(state: &Arc<AppState>) -> Option<u8> {
         .await
         .as_ref()
         .map(|snapshot| snapshot.battery_reserve)
+}
+
+/// The level the battery really stops discharging at, from the last poll:
+/// the Battery Cutoff on firmware that ignores Minimum SOC (issue #541), else
+/// Minimum SOC. Only for saying where an export stops; holding the floor
+/// still reads and writes Minimum SOC itself.
+async fn snapshot_stop_reserve(state: &Arc<AppState>) -> Option<u8> {
+    state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .map(|snapshot| snapshot.export_stop_reserve())
 }
 
 /// Whether `event` is a live booking that has raised Minimum SOC and not yet
@@ -683,6 +708,10 @@ pub const SESSION_SOURCE_PREFIX: &str = "saving_session:";
 /// that control releases when it releases, and the restore follows it.
 pub const MAX_RESERVE_RESTORE_ATTEMPTS: u8 = 15;
 
+/// The notes a revert leaves when a step fails, for the retry to put right.
+const RESTORE_FAILED: &str = "Restoring the slot failed";
+const STOP_FAILED: &str = "Stopping export failed";
+
 /// The reserve was changed by hand while the export ran.
 const RESERVE_EDITED_NOTE: &str =
     "Minimum SOC was changed during the export, so it was left as you set it";
@@ -759,7 +788,10 @@ pub fn restore_floor(
 /// for the slot. Everywhere else the booking raises the inverter's own Minimum
 /// SOC to that level for its window (issue #446), and never lowers a reserve
 /// that already stops higher — so the answer is always a level the booking will
-/// hold, whether or not a reserve has been read yet.
+/// hold, whether or not a reserve has been read yet. `battery_reserve` is
+/// `InverterSnapshot::export_stop_reserve`: Minimum SOC, or on firmware that
+/// ignores it the higher of Minimum SOC and the Battery Cutoff, where HEM ends
+/// the export itself ([`floor_watch`], issue #541).
 pub fn export_stop_soc(device_type: DeviceType, battery_reserve: Option<u8>, floor_soc: u8) -> u8 {
     if device_type.uses_extended_schedule_slots() {
         return floor_soc;
@@ -768,6 +800,79 @@ pub fn export_stop_soc(device_type: DeviceType, battery_reserve: Option<u8>, flo
         Some(reserve) => floor_soc.max(reserve),
         None => floor_soc,
     }
+}
+
+/// What a booking on firmware that ignores Minimum SOC does with one poll
+/// (issue #541): raising the reserve can't hold its floor there, so HEM ends
+/// the export itself once the battery is at or under it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FloorWatch {
+    /// Clearly above the floor: forget any earlier read at it.
+    Clear,
+    /// A point above the floor: leave things as they are. Modules a point
+    /// apart read either side of it, and that isn't the battery coming back.
+    Keep,
+    /// At or under the floor for the first time: remember this frame.
+    Seen(String),
+    /// A read from another frame agrees: end the export.
+    Stop,
+}
+
+/// Which frame a read came from (issue #541): the inverter's own clock, from
+/// the holding registers, and the readings the SOC came with, from the input
+/// registers. The two are separate reads, so a dongle can repeat either one:
+/// a read counts as fresh only when both have moved ([`floor_watch`]).
+pub fn floor_frame(snapshot: &crate::inverter::model::InverterSnapshot) -> String {
+    format!(
+        "{}|{} {} {} {:.2} {:.1} {:.2}",
+        snapshot.inverter_time,
+        snapshot.soc,
+        snapshot.battery_power,
+        snapshot.grid_power,
+        snapshot.battery_voltage,
+        snapshot.grid_voltage,
+        snapshot.grid_frequency,
+    )
+}
+
+/// Whether `frame` is a different read from `seen` ([`floor_frame`]): its
+/// readings moved, and so did its clock, unless either has none decoded (then
+/// the readings alone tell, never HEM's decode time).
+fn fresh_frame(seen: &str, frame: &str) -> bool {
+    let (seen_clock, seen_readings) = seen.split_once('|').unwrap_or((seen, ""));
+    let (clock, readings) = frame.split_once('|').unwrap_or((frame, ""));
+    readings != seen_readings && (clock.is_empty() || seen_clock.is_empty() || clock != seen_clock)
+}
+
+/// Decide [`FloorWatch`] from a read of `frame` with the battery at `soc`.
+/// Two reads from different frames are needed, so one corrupt low read, or a
+/// dongle repeating it, can't cut a paid export short.
+pub fn floor_watch(first_seen: Option<&str>, soc: u8, frame: &str, floor: u8) -> FloorWatch {
+    if soc > floor.saturating_add(1) {
+        return FloorWatch::Clear;
+    }
+    if soc > floor {
+        return FloorWatch::Keep;
+    }
+    match first_seen {
+        Some(seen) if fresh_frame(seen, frame) => FloorWatch::Stop,
+        Some(seen) => FloorWatch::Seen(seen.to_string()),
+        None => FloorWatch::Seen(frame.to_string()),
+    }
+}
+
+/// Fired just before a floor stop takes the Timed Export action lock, so a
+/// test can hold the lock and know the floor stop is waiting on it.
+#[cfg(test)]
+static FLOOR_STOP_AT_LOCK: std::sync::LazyLock<tokio::sync::Notify> =
+    std::sync::LazyLock::new(tokio::sync::Notify::new);
+
+/// The note on a booking HEM ended at its floor.
+fn floor_stop_note(floor: u8) -> String {
+    format!(
+        "Stopped at the {floor}% floor: this inverter ignores Minimum SOC, so HEM ended the \
+         export itself"
+    )
 }
 
 /// How much a started session export is told about where it stops.
@@ -896,7 +1001,7 @@ pub async fn cancel_event(state: &Arc<AppState>, id: &str) -> Result<(), String>
             finish(id, ExportOnceState::Cancelled, None).await;
             Ok(())
         }
-        ExportOnceState::Active => revert_locked(state, id, true).await,
+        ExportOnceState::Active => revert_locked(state, id, true, None).await,
         _ => Err("That export has already finished".to_string()),
     }
 }
@@ -1142,7 +1247,7 @@ async fn apply_event_with(state: &Arc<AppState>, id: &str, backstop: Backstop) -
         // may have been changed since the booking was made.
         let stop_soc = export_stop_soc(
             snapshot_device_type(state).await,
-            snapshot_reserve(state).await,
+            snapshot_stop_reserve(state).await,
             event.target_soc,
         );
         let mut detail = export_started_detail(&event, stop_soc);
@@ -1164,7 +1269,17 @@ async fn apply_event_with(state: &Arc<AppState>, id: &str, backstop: Backstop) -
 }
 
 /// Put an active event's slot back and finish the event.
-async fn revert_locked(state: &Arc<AppState>, id: &str, cancelling: bool) -> Result<(), String> {
+///
+/// `floor_stop` is the level of a revert [`stop_at_floors`] asked for: when
+/// it ends the export as Done, the event's note and the finished message say
+/// it stopped there. Written here, under the action lock and only on success, so a
+/// Cancel that got the lock first or a revert that fails is never called one.
+async fn revert_locked(
+    state: &Arc<AppState>,
+    id: &str,
+    cancelling: bool,
+    floor_stop: Option<u8>,
+) -> Result<(), String> {
     let Some(event) = load_event(id).await else {
         return Err("No such export".to_string());
     };
@@ -1259,7 +1374,7 @@ async fn revert_locked(state: &Arc<AppState>, id: &str, cancelling: bool) -> Res
             );
             update_event(id, {
                 let reason = reason.clone();
-                move |e| e.note = Some(format!("Restoring the slot failed: {reason}"))
+                move |e| e.note = Some(format!("{RESTORE_FAILED}: {reason}"))
             })
             .await;
             return Err(reason);
@@ -1282,14 +1397,29 @@ async fn revert_locked(state: &Arc<AppState>, id: &str, cancelling: bool) -> Res
             );
             update_event(id, {
                 let reason = reason.clone();
-                move |e| e.note = Some(format!("Stopping export failed: {reason}"))
+                move |e| e.note = Some(format!("{STOP_FAILED}: {reason}"))
             })
             .await;
             return Err(reason);
         }
     }
+    // The slot is back and the schedule as it was: a failure an earlier
+    // attempt noted is over, as a successful apply clears its own.
+    update_event(id, |e| {
+        if e.note
+            .as_deref()
+            .is_some_and(|note| note.starts_with(RESTORE_FAILED) || note.starts_with(STOP_FAILED))
+        {
+            e.note = None;
+        }
+    })
+    .await;
     if let Some(defer) = owed {
-        // The slot is back, so the retry only touches the reserve.
+        // The slot is back, so the retry only touches the reserve. A floor
+        // stop has ended the export: the revert that finishes it says so.
+        if floor_stop.is_some() && event.floor_stopped.is_none() {
+            update_event(id, move |e| e.floor_stopped = floor_stop).await;
+        }
         return Err(defer);
     }
     if cancelling {
@@ -1299,8 +1429,22 @@ async fn revert_locked(state: &Arc<AppState>, id: &str, cancelling: bool) -> Res
         if figures.is_some() && event.source.starts_with(SESSION_SOURCE_PREFIX) {
             update_event(id, |e| e.figures_reported = true).await;
         }
-        finish(id, ExportOnceState::Done, None).await;
-        let mut detail = format!("Slot {} is back to how it was.", event.slot);
+        // Ended early at its floor on firmware that ignores Minimum SOC (#541).
+        let floor_note = floor_stop.or(event.floor_stopped).map(floor_stop_note);
+        // Added to a note the reserve step left (a Minimum SOC the user still
+        // has to put back, or one they changed), never in place of it.
+        let earlier = load_event(id).await.and_then(|event| event.note);
+        let note = match (&floor_note, earlier) {
+            (Some(floor), Some(earlier)) => Some(format!("{floor}. {earlier}")),
+            (floor, _) => floor.clone(),
+        };
+        finish(id, ExportOnceState::Done, note).await;
+        let mut detail = String::new();
+        if let Some(floor_note) = floor_note {
+            detail.push_str(&floor_note);
+            detail.push_str(".\n");
+        }
+        detail.push_str(&format!("Slot {} is back to how it was.", event.slot));
         if let Some(figures) = figures {
             detail.push('\n');
             detail.push_str(&figures);
@@ -1406,7 +1550,7 @@ pub async fn tick(state: &Arc<AppState>) {
                 }
                 let reverted = {
                     let _guard = state.timed_export_action_lock.lock().await;
-                    revert_locked(state, &id, false).await.is_ok()
+                    revert_locked(state, &id, false, None).await.is_ok()
                 };
                 note_attempt(state, &id, now, reverted).await;
             }
@@ -1421,6 +1565,87 @@ pub async fn tick(state: &Arc<AppState>) {
         }
     }
     confirm_reserve_floors(state).await;
+    stop_at_floors(state, now).await;
+}
+
+/// Whether `event` is a booking exporting at `now`.
+fn exporting_at(event: &ExportOnceEvent, now: NaiveDateTime) -> bool {
+    event.state == ExportOnceState::Active
+        && event.applied
+        && event.start_at().is_some_and(|start| start <= now)
+        && event.end_at().is_some_and(|end| end > now)
+}
+
+/// Whether a booked export is exporting at `now` (issue #541): HEM's Timed
+/// Export floor watch stands aside for it, since it ends itself at its floor.
+pub async fn booking_exporting(now: NaiveDateTime) -> bool {
+    list_events()
+        .await
+        .iter()
+        .any(|event| booking_still_exporting(event, now))
+}
+
+/// Whether `event` is still exporting at `now`: one already ended at its floor
+/// stays live only to put Minimum SOC back, so it no longer exports.
+fn booking_still_exporting(event: &ExportOnceEvent, now: NaiveDateTime) -> bool {
+    exporting_at(event, now) && event.floor_stopped.is_none()
+}
+
+/// End a live export at its floor on firmware that ignores Minimum SOC (issue
+/// #541), where the raised reserve doesn't hold it and the battery would
+/// otherwise export down to the Battery Cutoff. Everywhere else the inverter
+/// stops there itself and this does nothing.
+async fn stop_at_floors(state: &Arc<AppState>, now: NaiveDateTime) {
+    let Some((soc, frame, stop_reserve)) = state
+        .latest_snapshot
+        .lock()
+        .await
+        .as_ref()
+        .filter(|snapshot| snapshot.supports_battery_cutoff)
+        .map(|snapshot| {
+            (
+                snapshot.soc,
+                floor_frame(snapshot),
+                snapshot.export_stop_reserve(),
+            )
+        })
+    else {
+        return;
+    };
+    for event in list_events().await {
+        if !exporting_at(&event, now) {
+            continue;
+        }
+        let id = event.id.clone();
+        let first_seen = event.floor_read_frame.as_deref();
+        // Its floor, or Minimum SOC or the cutoff if higher: a booking never
+        // lowers Minimum SOC.
+        let floor = event.target_soc.max(stop_reserve);
+        match floor_watch(first_seen, soc, &frame, floor) {
+            FloorWatch::Clear if first_seen.is_some() => {
+                update_event(&id, |e| e.floor_read_frame = None).await;
+            }
+            FloorWatch::Clear | FloorWatch::Keep => {}
+            FloorWatch::Seen(seen) => {
+                if first_seen != Some(seen.as_str()) {
+                    update_event(&id, move |e| e.floor_read_frame = Some(seen)).await;
+                }
+            }
+            FloorWatch::Stop => {
+                if backed_off(state, &id, now).await {
+                    continue;
+                }
+                tracing::info!("Export Once: {id}: at its {floor}% floor, ending it");
+                #[cfg(test)]
+                FLOOR_STOP_AT_LOCK.notify_waiters();
+                let stopped = {
+                    let _guard = state.timed_export_action_lock.lock().await;
+                    revert_locked(state, &id, false, Some(floor)).await.is_ok()
+                };
+                note_attempt(state, &id, now, stopped).await;
+            }
+        }
+    }
 }
 
 /// Whether a booking is inside its window and still owed the floor's upkeep.
@@ -1552,6 +1777,8 @@ mod tests {
             start_soc: None,
             start_export_kwh: None,
             figures_reported: false,
+            floor_read_frame: None,
+            floor_stopped: None,
         }
     }
 
@@ -3027,6 +3254,445 @@ mod tests {
             let alerts = mock.alerts_after(2).await;
             assert_eq!(alerts.len(), 2, "{alerts:?}");
             assert!(alerts[1].contains("export finished"), "{}", alerts[1]);
+        })
+        .await;
+    }
+
+    #[test]
+    fn floor_watch_needs_two_polls_at_or_under_the_floor() {
+        // Issue #541: one low read is remembered, not acted on. Frames are
+        // `clock|readings`, as `floor_frame` makes them.
+        let seen = |frame: &str| FloorWatch::Seen(frame.to_string());
+        assert_eq!(floor_watch(None, 20, "18:30|a", 20), seen("18:30|a"));
+        assert_eq!(floor_watch(None, 12, "18:30|a", 20), seen("18:30|a"));
+        // The same frame read again isn't a second one.
+        assert_eq!(
+            floor_watch(Some("18:30|a"), 20, "18:30|a", 20),
+            seen("18:30|a")
+        );
+        assert_eq!(
+            floor_watch(Some("18:30|a"), 19, "18:31|b", 20),
+            FloorWatch::Stop
+        );
+        // A point over the floor neither counts nor forgets.
+        assert_eq!(
+            floor_watch(Some("18:30|a"), 21, "18:31|b", 20),
+            FloorWatch::Keep
+        );
+        assert_eq!(floor_watch(None, 21, "18:31|b", 20), FloorWatch::Keep);
+        // Clearly back above it forgets, so a lone corrupt read never adds up.
+        assert_eq!(
+            floor_watch(Some("18:30|a"), 22, "18:31|b", 20),
+            FloorWatch::Clear
+        );
+        assert_eq!(floor_watch(None, 22, "18:31|b", 20), FloorWatch::Clear);
+        assert_eq!(
+            floor_watch(None, 255, "18:31|b", 255),
+            FloorWatch::Seen("18:31|b".into())
+        );
+    }
+
+    #[test]
+    fn a_frame_is_known_by_its_clock_and_its_readings() {
+        let snapshot = |inverter_time: &str, timestamp: i64, battery_power: i32| InverterSnapshot {
+            inverter_time: inverter_time.to_string(),
+            timestamp,
+            soc: 15,
+            battery_power,
+            ..Default::default()
+        };
+        let fresh = |first: &InverterSnapshot, later: &InverterSnapshot| {
+            floor_watch(Some(&floor_frame(first)), 15, &floor_frame(later), 20) == FloorWatch::Stop
+        };
+        let first = snapshot("2026-10-17 18:30:00", 1, 2_600);
+        // A frozen frame keeps its clock and its readings whenever HEM
+        // decodes it.
+        assert!(!fresh(&first, &snapshot("2026-10-17 18:30:00", 2, 2_600)));
+        // A fresh clock over a repeated input block: the SOC is the same read.
+        assert!(!fresh(&first, &snapshot("2026-10-17 18:31:00", 2, 2_600)));
+        // Fresh readings under a repeated clock: the holding block is stale.
+        assert!(!fresh(&first, &snapshot("2026-10-17 18:30:00", 2, 2_640)));
+        assert!(fresh(&first, &snapshot("2026-10-17 18:31:00", 2, 2_640)));
+        // With no clock decoded, the readings alone tell frames apart, never
+        // HEM's decode time.
+        let clockless = snapshot("", 1, 2_600);
+        assert!(!fresh(&clockless, &snapshot("", 2, 2_600)));
+        assert!(fresh(&clockless, &snapshot("", 2, 2_640)));
+        assert!(fresh(&first, &snapshot("", 2, 2_640)));
+    }
+
+    /// A Gen 1 at 80% with Minimum SOC 4%, Battery Cutoff 4% and the cutoff
+    /// control offered (4xx firmware) or not, running a session export with a
+    /// 20% floor from 18:00.
+    async fn gen1_session_export(supports_battery_cutoff: bool) -> Arc<AppState> {
+        gen1_session_export_with(supports_battery_cutoff, 4).await
+    }
+
+    /// [`gen1_session_export`] with Minimum SOC at `reserve`.
+    async fn gen1_session_export_with(supports_battery_cutoff: bool, reserve: u8) -> Arc<AppState> {
+        let state = make_state().await;
+        {
+            let mut snapshot = state.latest_snapshot.lock().await;
+            let snapshot = snapshot.as_mut().unwrap();
+            snapshot.device_type = DeviceType::Gen1Hybrid;
+            snapshot.supports_battery_cutoff = supports_battery_cutoff;
+            snapshot.battery_reserve = reserve;
+            snapshot.battery_cutoff = Some(4);
+            snapshot.soc = 80;
+        }
+        seed_schedule(&state, false, vec![sched(22, 0, 23, 0, 30)]).await;
+        store(vec![session_export("e1", 1)]);
+        set_clock(&state, "2026-10-17 17:55").await;
+        run_tick(&state).await;
+        assert!(stored("e1").applied);
+        state
+    }
+
+    /// A poll of the battery at `soc`, taken at `read_ts`, at `clock`.
+    /// A fresh read's input registers differ (the battery power moves).
+    async fn poll_at(state: &Arc<AppState>, clock: &str, soc: u8, read_ts: i64) {
+        let battery_power = 2_500 + i32::try_from(read_ts % 97).unwrap();
+        poll_ir_at(state, clock, soc, read_ts, battery_power).await;
+    }
+
+    /// A poll whose input-register block reads `soc` and `battery_power`.
+    async fn poll_ir_at(
+        state: &Arc<AppState>,
+        clock: &str,
+        soc: u8,
+        read_ts: i64,
+        battery_power: i32,
+    ) {
+        {
+            let mut snapshot = state.latest_snapshot.lock().await;
+            let snapshot = snapshot.as_mut().unwrap();
+            snapshot.soc = soc;
+            snapshot.battery_power = battery_power;
+            snapshot.timestamp = read_ts;
+        }
+        set_clock(state, clock).await;
+        run_tick(state).await;
+    }
+
+    #[tokio::test]
+    async fn an_export_ends_at_its_floor_where_the_firmware_ignores_the_reserve() {
+        // Issue #541: on 4xx firmware the raised Minimum SOC doesn't hold the
+        // floor and the battery would export down to its 4% cutoff, so HEM
+        // ends the export itself once two polls are at or under 20%.
+        with_isolated_config_dir_async(|| async {
+            let mock = NtfyMock::spawn().await;
+            let state = gen1_session_export(true).await;
+            alerts_to(&state, &mock).await;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Active);
+            poll_at(&state, "2026-10-17 18:30", 20, 1_030).await;
+            assert_eq!(
+                stored("e1").state,
+                ExportOnceState::Active,
+                "the same frame twice isn't two"
+            );
+            poll_at(&state, "2026-10-17 18:32", 19, 1_060).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Done);
+            assert_eq!(event.note.as_deref(), Some(floor_stop_note(20).as_str()));
+            assert!(
+                same_content(&desired_slot(&state, 0).await, &sched(22, 0, 23, 0, 30)),
+                "the slot is back"
+            );
+            let alerts = mock.alerts_after(1).await;
+            let finished = alerts
+                .iter()
+                .find(|a| a.contains("export finished"))
+                .expect("a finished message");
+            assert!(finished.contains("Stopped at the 20% floor"), "{finished}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_export_ends_at_minimum_soc_when_it_is_above_the_floor() {
+        // Issue #541: the export stops at Minimum SOC or the Battery Cutoff,
+        // whichever is higher, and a booking never lowers Minimum SOC.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export_with(true, 30).await;
+            poll_at(&state, "2026-10-17 18:30", 29, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 29, 1_060).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Done);
+            assert_eq!(event.note.as_deref(), Some(floor_stop_note(30).as_str()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_floor_stop_keeps_the_note_the_reserve_left() {
+        // Issue #541: putting Minimum SOC back can leave the user something
+        // to act on; ending at the floor adds to that note, never replaces it.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            // Changed by hand during the export: left as the user set it.
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .battery_reserve = 25;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 19, 1_060).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Done);
+            let note = event.note.unwrap_or_default();
+            // Minimum SOC, now 25%, is above the 20% floor: it stops there.
+            assert!(note.contains(&floor_stop_note(25)), "{note}");
+            assert!(note.contains(RESERVE_EDITED_NOTE), "{note}");
+        })
+        .await;
+    }
+
+    #[test]
+    fn a_booking_ended_at_its_floor_no_longer_counts_as_exporting() {
+        // It stays live to put Minimum SOC back, but its export is over: the
+        // Timed Export floor watch must not stand aside for it (issue #541).
+        let mut event = active("e1", 1, "2026-10-17 18:00", "2026-10-17 19:00", true);
+        let now = NaiveDateTime::parse_from_str("2026-10-17 18:40", "%Y-%m-%d %H:%M").unwrap();
+        assert!(booking_still_exporting(&event, now));
+        event.floor_stopped = Some(30);
+        assert!(!booking_still_exporting(&event, now));
+    }
+
+    #[tokio::test]
+    async fn a_floor_stop_drops_a_failure_a_later_attempt_put_right() {
+        // An earlier revert that could not put the slot back noted it; the
+        // stop that then succeeds must not finish saying the slot failed.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            update_event("e1", |e| {
+                e.note = Some(format!("{RESTORE_FAILED}: dongle busy"));
+            })
+            .await;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 19, 1_060).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Done);
+            let note = event.note.unwrap_or_default();
+            assert!(note.contains(&floor_stop_note(20)), "{note}");
+            assert!(!note.contains(RESTORE_FAILED), "{note}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_cancel_that_gets_the_lock_first_is_not_called_a_floor_stop() {
+        // The floor stop decides outside the action lock. A Cancel that takes
+        // the lock first ends the export; the floor's note must not land on it.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            {
+                let mut snapshot = state.latest_snapshot.lock().await;
+                let snapshot = snapshot.as_mut().unwrap();
+                snapshot.soc = 19;
+                snapshot.timestamp = 1_060;
+            }
+            set_clock(&state, "2026-10-17 18:32").await;
+            let now = inverter_now(&state).await;
+            let s = state.clone();
+            let cancel_first = async move {
+                // The Cancel holds the lock before the floor stop asks for it.
+                let guard = s.timed_export_action_lock.lock().await;
+                let at_lock = FLOOR_STOP_AT_LOCK.notified();
+                tokio::pin!(at_lock);
+                at_lock.as_mut().enable();
+                let floor = tokio::spawn({
+                    let s = s.clone();
+                    async move { stop_at_floors(&s, now).await }
+                });
+                // The floor stop has decided to stop and is waiting on the lock.
+                at_lock.await;
+                revert_locked(&s, "e1", true, None)
+                    .await
+                    .expect("cancelled");
+                drop(guard);
+                floor.await.unwrap();
+            };
+            drive(&state, cancel_first, WriteOutcome::Ok).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Cancelled);
+            assert_ne!(event.note.as_deref(), Some(floor_stop_note(20).as_str()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_frozen_frame_read_twice_does_not_end_the_export() {
+        // A dongle repeating one frame repeats the inverter's clock too, though
+        // HEM stamps each decode afresh: that's one read, not two (as #501).
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            poll_at(&state, "2026-10-17 18:30", 15, 1_000).await;
+            poll_at(&state, "2026-10-17 18:30", 15, 1_060).await;
+            poll_at(&state, "2026-10-17 18:30", 15, 1_120).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Active);
+            // A fresh frame agreeing is the second read.
+            poll_at(&state, "2026-10-17 18:31", 15, 1_180).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Done);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_repeated_input_block_does_not_end_the_export() {
+        // The SOC comes from the input registers, the clock from the holding
+        // registers: a dongle repeating one corrupt input block under a fresh
+        // clock is still one read of the battery.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            poll_ir_at(&state, "2026-10-17 18:30", 15, 1_000, 2_600).await;
+            poll_ir_at(&state, "2026-10-17 18:31", 15, 1_060, 2_600).await;
+            poll_ir_at(&state, "2026-10-17 18:32", 15, 1_120, 2_600).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Active);
+            // A fresh input block agreeing is the second read.
+            poll_ir_at(&state, "2026-10-17 18:33", 15, 1_180, 2_640).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Done);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_battery_hovering_at_the_floor_still_ends_the_export() {
+        // Modules a point apart read 20, 21, 20: a point over the floor isn't
+        // back above it, so the first sighting stands.
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 21, 1_060).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Active);
+            poll_at(&state, "2026-10-17 18:32", 20, 1_120).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Done);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_floor_stop_still_says_so_when_minimum_soc_goes_back_later() {
+        // The floor stop puts the slot back but another control holds Minimum
+        // SOC, so the booking stays live for it; the window then ends and the
+        // ordinary revert finishes it. It still ended at its floor.
+        with_isolated_config_dir_async(|| async {
+            let mock = NtfyMock::spawn().await;
+            let state = gen1_session_export(true).await;
+            alerts_to(&state, &mock).await;
+            *state.pause_mode_revert.lock().await = Some(
+                serde_json::from_value(serde_json::json!({
+                    "started_at_ms": 0,
+                    "expires_at_ms": i64::MAX,
+                    "device_type": "Gen1Hybrid",
+                    "inverter_serial": "",
+                    "firmware_version": "451",
+                    "requested_mode": 2,
+                    "battery_pause_mode": 0,
+                    "battery_pause_slot_start": 0,
+                    "battery_pause_slot_end": 0,
+                    "registers_observed_at": 0
+                }))
+                .unwrap(),
+            );
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 19, 1_060).await;
+            assert_eq!(
+                stored("e1").state,
+                ExportOnceState::Active,
+                "owed the reserve"
+            );
+            assert!(
+                same_content(&desired_slot(&state, 0).await, &sched(22, 0, 23, 0, 30)),
+                "the slot is back"
+            );
+            *state.pause_mode_revert.lock().await = None;
+            poll_at(&state, "2026-10-17 19:01", 19, 1_120).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Done);
+            assert_eq!(event.note.as_deref(), Some(floor_stop_note(20).as_str()));
+            let alerts = mock.alerts_after(1).await;
+            let finished = alerts
+                .iter()
+                .find(|a| a.contains("export finished"))
+                .expect("a finished message");
+            assert!(finished.contains("Stopped at the 20% floor"), "{finished}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn a_low_read_that_springs_back_does_not_end_the_export() {
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(true).await;
+            poll_at(&state, "2026-10-17 18:30", 3, 1_000).await;
+            poll_at(&state, "2026-10-17 18:31", 60, 1_060).await;
+            poll_at(&state, "2026-10-17 18:32", 59, 1_120).await;
+            let event = stored("e1");
+            assert_eq!(event.state, ExportOnceState::Active);
+            assert_eq!(event.floor_read_frame, None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn where_minimum_soc_works_the_inverter_holds_the_floor_itself() {
+        with_isolated_config_dir_async(|| async {
+            let state = gen1_session_export(false).await;
+            poll_at(&state, "2026-10-17 18:30", 20, 1_000).await;
+            poll_at(&state, "2026-10-17 18:32", 20, 1_060).await;
+            assert_eq!(stored("e1").state, ExportOnceState::Active);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_stop_level_is_where_the_battery_really_stops() {
+        // Issue #541: on a 4xx Gen 1 HEM ends the export at Minimum SOC or the
+        // cutoff, whichever is higher, so a 20% floor under a 30% Minimum SOC
+        // and a 25% cutoff stops at 30%.
+        assert_eq!(export_stop_soc(DeviceType::Gen1Hybrid, Some(30), 20), 30);
+        with_isolated_config_dir_async(|| async {
+            let state = make_state().await;
+            {
+                let mut snapshot = state.latest_snapshot.lock().await;
+                let snapshot = snapshot.as_mut().unwrap();
+                snapshot.device_type = DeviceType::Gen1Hybrid;
+                snapshot.supports_battery_cutoff = true;
+                snapshot.battery_reserve = 30;
+                snapshot.battery_cutoff = Some(25);
+            }
+            assert_eq!(snapshot_stop_reserve(&state).await, Some(30));
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .battery_cutoff = Some(40);
+            assert_eq!(snapshot_stop_reserve(&state).await, Some(40));
+            // The cutoff not known yet (or under 4): Minimum SOC.
+            for unknown in [None, Some(0), Some(3)] {
+                state
+                    .latest_snapshot
+                    .lock()
+                    .await
+                    .as_mut()
+                    .unwrap()
+                    .battery_cutoff = unknown;
+                assert_eq!(snapshot_stop_reserve(&state).await, Some(30), "{unknown:?}");
+            }
+            state
+                .latest_snapshot
+                .lock()
+                .await
+                .as_mut()
+                .unwrap()
+                .supports_battery_cutoff = false;
+            assert_eq!(snapshot_stop_reserve(&state).await, Some(30));
         })
         .await;
     }

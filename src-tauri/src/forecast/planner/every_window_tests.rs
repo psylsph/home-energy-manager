@@ -287,6 +287,7 @@ fn inputs<'a>(
         now_ts,
         running_window_start: None,
         every_cheap_window: every,
+        reserve_is_battery_cutoff: false,
     }
 }
 

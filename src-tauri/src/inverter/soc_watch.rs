@@ -250,9 +250,11 @@ impl Track {
             let discharging = snap.battery_power > 0;
             // At full and at the reserve the system SOC counts too: modules in
             // one pack read a few points apart while the inverter tops up or
-            // holds the reserve.
+            // holds the reserve. The reserve is where the battery really
+            // stops: the Battery Cutoff on firmware that ignores Minimum SOC
+            // (issue #541).
             let resting = (self.soc.max(snap.soc) >= 100 && charging)
-                || (self.soc.min(snap.soc) <= snap.battery_reserve.max(4) && discharging);
+                || (self.soc.min(snap.soc) <= snap.effective_reserve_soc().max(4) && discharging);
             if !resting {
                 self.energy_kwh += f64::from(snap.battery_power) * elapsed as f64 / 3_600_000.0;
             }
@@ -669,6 +671,29 @@ mod tests {
     fn at_the_reserve_while_discharging_is_not_stuck() {
         let mut w = SocWatch::new();
         assert!(run(&mut w, &[4u8; 200], 60, 2000).is_empty());
+    }
+
+    /// Issue #541: a Gen 1 on 4xx firmware ignores Minimum SOC and rests at
+    /// its Battery Cutoff, so parked there it is resting, not stuck. Where
+    /// Minimum SOC works, HR 114 changes nothing.
+    #[test]
+    fn at_the_battery_cutoff_where_the_firmware_ignores_the_reserve_is_not_stuck() {
+        let parked = |supports_battery_cutoff: bool| {
+            let mut w = SocWatch::new();
+            (0..STUCK_MINUTES_AT_2KW + 2)
+                .flat_map(|i| {
+                    let s = InverterSnapshot {
+                        supports_battery_cutoff,
+                        battery_cutoff: Some(20),
+                        ..live(20, 2000, i)
+                    };
+                    w.observe(&s, T0 + i as i64 * 60, true)
+                })
+                .filter(is_stuck)
+                .count()
+        };
+        assert_eq!(parked(true), 0);
+        assert_eq!(parked(false), 1);
     }
 
     #[test]

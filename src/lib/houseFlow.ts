@@ -11,6 +11,7 @@
 import type { ConnectionState, InverterSnapshot } from './types';
 import type { EnergyFlow, EnergyFlowViewModel, FlowNode, FlowNodeId } from '../types/energyFlow';
 import { FLOW_COLORS, UNKNOWN_MODE_LABEL, batteryFillFraction, nodeStatus, socColor, visualEndpoints } from './energyFlow';
+import { effectiveReserveSoc } from './deviceCapabilities';
 import {
   BATTERY_BARS,
   EV_LEG,
@@ -208,11 +209,17 @@ const CHARGING_W = -100;
  * raised floor) and it isn't charging back up, so the house view flashes.
  * HEM's reserve pause writes 100, which isn't a reserve the battery has
  * fallen below; a system with no battery capacity has nothing to warn about.
+ * The reserve is the Battery Cutoff where the firmware ignores Minimum SOC
+ * (issue #541).
  */
 export function belowReserve(
-  snapshot: Pick<InverterSnapshot, 'soc' | 'battery_reserve' | 'battery_capacity_kwh' | 'battery_power'>,
+  snapshot: Pick<
+    InverterSnapshot,
+    'soc' | 'battery_reserve' | 'battery_cutoff' | 'supports_battery_cutoff' | 'battery_capacity_kwh' | 'battery_power'
+  >,
 ): boolean {
-  const { soc, battery_reserve: reserve, battery_capacity_kwh: capacity, battery_power: power } = snapshot;
+  const { soc, battery_capacity_kwh: capacity, battery_power: power } = snapshot;
+  const reserve = effectiveReserveSoc(snapshot);
   const charging = Number.isFinite(power) && power < CHARGING_W;
   return Number.isFinite(soc) && Number.isFinite(reserve) && reserve < 100
     && Number.isFinite(capacity) && capacity > 0

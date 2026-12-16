@@ -150,6 +150,9 @@ pub struct ForecastBattery {
     pub capacity_kwh: f64,
     pub start_soc_pct: f64,
     pub reserve_soc_pct: f64,
+    /// `reserve_soc_pct` is the Battery Cutoff, on firmware that ignores
+    /// Minimum SOC (issue #541), so the page names it that.
+    pub reserve_is_battery_cutoff: bool,
     /// SOC at the end of each forward hour.
     pub hours: Vec<(i64, f64)>,
     pub end_soc_pct: f64,
@@ -665,7 +668,9 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
                 let params = SimulationParams {
                     capacity_kwh: snap.battery_capacity_kwh as f64,
                     start_soc_pct: snap.soc as f64,
-                    reserve_soc_pct: simulate::modelled_reserve(snap.battery_reserve as f64),
+                    reserve_soc_pct: simulate::modelled_reserve(f64::from(
+                        snap.effective_reserve_soc(),
+                    )),
                     max_charge_kw: charge_kw,
                     max_discharge_kw: discharge_kw,
                     charge_efficiency: inputs.settings.forecast_charge_efficiency,
@@ -688,6 +693,7 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
                     .unwrap_or(snap.soc as f64);
                 let mut schedule = CurrentSchedule::from_snapshot(snap, charge_kw, discharge_kw);
                 schedule.add_timed_export(inputs.timed_export_slots, discharge_kw);
+                schedule.stop_exports_where_hem_ends_them(snap);
                 let with_current_schedule = if schedule.is_empty() {
                     None
                 } else {
@@ -697,8 +703,10 @@ pub fn build_forecast_payload(inputs: &ForecastInputs) -> ForecastPayload {
                     capacity_kwh: params.capacity_kwh,
                     start_soc_pct: params.start_soc_pct,
                     // The inverter's own reserve; the projection floors a
-                    // point above it (issue #479).
-                    reserve_soc_pct: snap.battery_reserve as f64,
+                    // point above it (issue #479). The cutoff on firmware
+                    // that ignores Minimum SOC (#541).
+                    reserve_soc_pct: f64::from(snap.effective_reserve_soc()),
+                    reserve_is_battery_cutoff: snap.reserve_is_battery_cutoff(),
                     hours: sim.hours.iter().map(|h| (h.timestamp, h.soc_pct)).collect(),
                     end_soc_pct,
                     with_current_schedule,
@@ -2323,6 +2331,60 @@ pub(crate) mod tests {
         }
     }
 
+    /// Issue #541: on a Gen 1 with 4xx firmware the export floor is built on
+    /// the Battery Cutoff, in either order: the same floor a model whose
+    /// Minimum SOC works gets with its reserve at the cutoff.
+    #[test]
+    fn the_export_back_stop_floor_builds_on_the_cutoff_where_the_firmware_ignores_the_reserve() {
+        let db = test_db();
+        let now = local_dt(2025, 1, 15, 20, 0);
+        seed_full_forecast_state(&db, now);
+        let now_ts = now.timestamp();
+        let slot = |start: &str, end: &str, rate: f64| crate::settings::TariffSlot {
+            start: start.to_string(),
+            end: end.to_string(),
+            rate,
+        };
+        let mut settings = five_kwp_settings();
+        settings.forecast_min_soc_pct = 0.0;
+        settings.import_tariff_config = Some(crate::settings::TariffConfig {
+            slots: vec![slot("00:00", "05:00", 0.07), slot("05:00", "23:59", 0.27)],
+        });
+        let floor = |snap: &InverterSnapshot| {
+            let payload =
+                build_forecast_payload(&full_forecast_inputs(&db, Some(snap), now, &settings));
+            crate::server::api::export_backstop_floor(
+                &payload,
+                &settings,
+                Some(snap),
+                now_ts,
+                now_ts + 2 * 3600,
+            )
+            .expect("a floor")
+        };
+        let plain = |reserve: u8| InverterSnapshot {
+            battery_reserve: reserve,
+            ..battery_snapshot()
+        };
+        let cutoff_model = |reserve: u8, cutoff: u8| InverterSnapshot {
+            device_type: crate::inverter::model::DeviceType::Gen1Hybrid,
+            supports_battery_cutoff: true,
+            battery_reserve: reserve,
+            battery_cutoff: Some(cutoff),
+            ..battery_snapshot()
+        };
+        let (at_10, at_40) = (floor(&plain(10)), floor(&plain(40)));
+        assert!(at_40 > at_10 + 20.0, "{at_10} vs {at_40}");
+        assert!((floor(&cutoff_model(10, 40)) - at_40).abs() < 1e-9);
+        assert!((floor(&cutoff_model(40, 10)) - at_10).abs() < 1e-9);
+        // Without the control, HR 114 changes nothing.
+        let ignored = InverterSnapshot {
+            battery_cutoff: Some(40),
+            ..plain(10)
+        };
+        assert!((floor(&ignored) - at_10).abs() < 1e-9);
+    }
+
     /// Issue #407: the floor a booked export is held to comes from the same
     /// context as the Planner's advice, and says nothing when the forecast
     /// can't.
@@ -2470,6 +2532,61 @@ pub(crate) mod tests {
     /// reserve, but still names the inverter's own reserve.
     #[test]
     fn the_plan_names_the_inverters_reserve_not_the_modelled_floor() {
+        let rationale = overnight_plan_rationale(|snap| snap.battery_reserve = 4);
+        assert!(rationale.contains("its 4% reserve"), "{rationale}");
+    }
+
+    /// Issue #541: on a Gen 1 with 4xx firmware the Planner plans against the
+    /// Battery Cutoff, where the battery really stops, not Minimum SOC, and
+    /// calls it that, so it doesn't contradict the Control page's 16%.
+    #[test]
+    fn the_plan_uses_the_cutoff_where_the_firmware_ignores_the_reserve() {
+        let rationale = overnight_plan_rationale(|snap| {
+            snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
+            snap.supports_battery_cutoff = true;
+            snap.battery_reserve = 16;
+            snap.battery_cutoff = Some(4);
+        });
+        assert!(rationale.contains("its 4% Battery Cutoff"), "{rationale}");
+        assert!(!rationale.contains("reserve"), "{rationale}");
+        // Elsewhere HR 114 is ignored.
+        let rationale = overnight_plan_rationale(|snap| {
+            snap.battery_reserve = 4;
+            snap.battery_cutoff = Some(16);
+        });
+        assert!(rationale.contains("its 4% reserve"), "{rationale}");
+    }
+
+    /// Issue #541: with no live capacity the Planner takes the floor from the
+    /// payload, which is already the cutoff, so it names it from there too.
+    #[test]
+    fn the_plan_names_the_cutoff_when_it_takes_the_floor_from_the_payload() {
+        let cutoff_model = |snap: &mut InverterSnapshot| {
+            snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
+            snap.supports_battery_cutoff = true;
+            snap.battery_reserve = 16;
+            snap.battery_cutoff = Some(4);
+        };
+        let no_capacity = |snap: &mut InverterSnapshot| snap.battery_capacity_kwh = 0.0;
+        let rationale = overnight_plan_rationale_with(cutoff_model, no_capacity);
+        assert!(rationale.contains("its 4% Battery Cutoff"), "{rationale}");
+        // A model whose reserve works stays the reserve.
+        let rationale = overnight_plan_rationale_with(|snap| snap.battery_reserve = 4, no_capacity);
+        assert!(rationale.contains("its 4% reserve"), "{rationale}");
+    }
+
+    /// The rationale of a Min SOC plan for a dark night from 25%, with
+    /// `set_floor` applied to the snapshot.
+    fn overnight_plan_rationale(set_floor: impl FnOnce(&mut InverterSnapshot)) -> String {
+        overnight_plan_rationale_with(set_floor, |_| {})
+    }
+
+    /// [`overnight_plan_rationale`], with `at_plan` applied to the snapshot
+    /// the Planner sees after the payload was built from it.
+    fn overnight_plan_rationale_with(
+        set_floor: impl FnOnce(&mut InverterSnapshot),
+        at_plan: impl FnOnce(&mut InverterSnapshot),
+    ) -> String {
         use crate::forecast::planner::PlanRecommendation;
         let now = local_dt(2025, 1, 15, 20, 0);
         let now_ts = now.timestamp();
@@ -2500,10 +2617,11 @@ pub(crate) mod tests {
         settings.forecast_plan_strategy = crate::settings::PlanStrategy::MinSoc;
         let mut snap = battery_snapshot();
         snap.soc = 25;
-        snap.battery_reserve = 4;
+        set_floor(&mut snap);
         let payload =
             build_forecast_payload(&full_forecast_inputs(&db, Some(&snap), now, &settings));
-        let rationale = match crate::server::api::compute_plan_recommendation(
+        at_plan(&mut snap);
+        match crate::server::api::compute_plan_recommendation(
             &payload,
             &settings,
             Some(&snap),
@@ -2512,8 +2630,7 @@ pub(crate) mod tests {
             PlanRecommendation::ChargeAndHold { rationale, .. }
             | PlanRecommendation::Charge { rationale, .. } => rationale,
             other => panic!("expected a charge, got {other:?}"),
-        };
-        assert!(rationale.contains("its 4% reserve"), "{rationale}");
+        }
     }
 
     #[test]
@@ -3173,14 +3290,91 @@ pub(crate) mod tests {
         );
     }
 
+    /// Issue #541: on 4xx firmware HEM ends an export at Minimum SOC or the
+    /// Battery Cutoff, whichever is higher, so the schedule projection stops
+    /// it there, while the night's Eco drain still runs on to the cutoff.
+    #[test]
+    fn a_timed_export_stops_at_the_higher_of_minimum_soc_and_the_cutoff() {
+        let soc_late_in_slot = |supports_cutoff: bool, reserve: u8, cutoff: u8| {
+            let db = test_db();
+            let now = local_dt(2025, 6, 15, 12, 0);
+            seed_midday_sun(&db, now);
+            let mut snap = battery_snapshot();
+            snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
+            snap.supports_battery_cutoff = supports_cutoff;
+            snap.battery_reserve = reserve;
+            snap.battery_cutoff = Some(cutoff);
+            snap.enable_discharge = true;
+            // The decoder gives a Gen 1 discharge slot Minimum SOC as its floor.
+            snap.discharge_slots[0] = crate::inverter::model::ScheduleSlot {
+                enabled: true,
+                start_hour: 17,
+                start_minute: 0,
+                end_hour: 23,
+                end_minute: 0,
+                target_soc: reserve,
+            };
+            let settings = five_kwp_settings();
+            let payload =
+                build_forecast_payload(&full_forecast_inputs(&db, Some(&snap), now, &settings));
+            let battery = payload.battery.expect("battery projection");
+            // Late in the slot: after it the night drains on to the cutoff.
+            let late = local_dt(2025, 6, 15, 22, 0).timestamp();
+            battery
+                .with_current_schedule
+                .expect("the export is a schedule")
+                .iter()
+                .find(|(ts, _)| *ts == late)
+                .map(|(_, soc)| *soc)
+                .expect("late in the slot")
+        };
+        let held = soc_late_in_slot(true, 30, 4);
+        assert!(held >= 30.0, "stops at Minimum SOC: {held}");
+        let cutoff = soc_late_in_slot(true, 4, 16);
+        assert!(cutoff >= 16.0, "stops at the cutoff: {cutoff}");
+        let elsewhere = soc_late_in_slot(false, 30, 4);
+        assert!(elsewhere >= 30.0, "stops at the slot's floor: {elsewhere}");
+    }
+
     /// Issue #479: a cold battery stops a point above its reserve, so the
     /// projections floor at reserve + 1 while the payload still reports the
     /// inverter's own reserve.
     #[test]
     fn projections_floor_one_point_above_the_reserve() {
-        let db = test_db();
-        let now = local_dt(2025, 6, 15, 12, 0);
-        seed_consumption_history(&db, now);
+        assert_projections_floor_at(|snap| snap.battery_reserve = 4, 4.0);
+    }
+
+    /// Issue #541: a Gen 1 on 4xx firmware ignores Minimum SOC and drains to
+    /// the Battery Cutoff, so the projections floor there, in either order.
+    #[test]
+    fn projections_floor_at_the_cutoff_where_the_firmware_ignores_the_reserve() {
+        let cutoff_model = |reserve: u8, cutoff: u8| {
+            move |snap: &mut InverterSnapshot| {
+                snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
+                snap.supports_battery_cutoff = true;
+                snap.battery_reserve = reserve;
+                snap.battery_cutoff = Some(cutoff);
+            }
+        };
+        assert_projections_floor_at(cutoff_model(16, 4), 4.0);
+        assert_projections_floor_at(cutoff_model(4, 16), 16.0);
+        // A model whose reserve works keeps it, whatever HR 114 reads.
+        assert_projections_floor_at(
+            |snap| {
+                snap.battery_reserve = 16;
+                snap.battery_cutoff = Some(4);
+            },
+            16.0,
+        );
+    }
+
+    /// Both projections bottom out a point above `floor` (issue #479), and
+    /// the payload reports `floor` itself, with `set_floor` applied to the
+    /// snapshot.
+    /// Consumption history, and sun only from 12:00 to 14:00, so the battery
+    /// drains through the evening and night.
+    fn seed_midday_sun(db: &HistoryDb, now: DateTime<Local>) {
+        seed_consumption_history(db, now);
         let now_ts = now.timestamp();
         let hour_start = now_ts - now_ts.rem_euclid(3600);
         for h in 0..72i64 {
@@ -3203,8 +3397,14 @@ pub(crate) mod tests {
         }
         db.set_meta_value(META_FORECAST_PR, "0.8").unwrap();
         db.set_meta_value(META_FORECAST_PR_DAYS, "12").unwrap();
+    }
+
+    fn assert_projections_floor_at(set_floor: impl FnOnce(&mut InverterSnapshot), floor: f64) {
+        let db = test_db();
+        let now = local_dt(2025, 6, 15, 12, 0);
+        seed_midday_sun(&db, now);
         let mut snap = battery_snapshot();
-        snap.battery_reserve = 4;
+        set_floor(&mut snap);
         // A late-morning charge, after the evening's drain has reached the floor.
         snap.enable_charge = true;
         snap.charge_slots[0] = crate::inverter::model::ScheduleSlot {
@@ -3219,13 +3419,23 @@ pub(crate) mod tests {
         let payload =
             build_forecast_payload(&full_forecast_inputs(&db, Some(&snap), now, &settings));
         let battery = payload.battery.as_ref().expect("battery projection");
-        assert!((battery.reserve_soc_pct - 4.0).abs() < 1e-9);
+        assert_eq!(
+            battery.reserve_is_battery_cutoff,
+            snap.reserve_is_battery_cutoff(),
+            "the payload says which one it is"
+        );
+        assert!(
+            (battery.reserve_soc_pct - floor).abs() < 1e-9,
+            "the payload's reserve should be {floor}, got {}",
+            battery.reserve_soc_pct
+        );
         let lowest =
             |series: &[(i64, f64)]| series.iter().map(|(_, soc)| *soc).fold(100.0, f64::min);
         let eco_low = lowest(&battery.hours);
         assert!(
-            (eco_low - 5.0).abs() < 0.01,
-            "the Eco projection should bottom out at 5%, got {eco_low}"
+            (eco_low - (floor + 1.0)).abs() < 0.01,
+            "the Eco projection should bottom out at {}%, got {eco_low}",
+            floor + 1.0
         );
         let schedule_low = lowest(
             battery
@@ -3234,8 +3444,9 @@ pub(crate) mod tests {
                 .expect("schedule line"),
         );
         assert!(
-            (schedule_low - 5.0).abs() < 0.01,
-            "the schedule projection should bottom out at 5%, got {schedule_low}"
+            (schedule_low - (floor + 1.0)).abs() < 0.01,
+            "the schedule projection should bottom out at {}%, got {schedule_low}",
+            floor + 1.0
         );
     }
 

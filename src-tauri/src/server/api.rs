@@ -10018,10 +10018,11 @@ fn battery_runtime_key(
         "enable_discharge": snap.enable_discharge,
         "charge_slots": snap.charge_slots,
         "discharge_slots": snap.discharge_slots,
-        "reserve": snap.battery_reserve,
+        "reserve": snap.effective_reserve_soc(),
+        "export_stop": snap.export_stop_reserve(),
         "reserve_band": crate::forecast::runtime::reserve_band(
             f64::from(snap.soc),
-            f64::from(snap.battery_reserve),
+            f64::from(snap.effective_reserve_soc()),
         ),
         "capacity": snap.battery_capacity_kwh,
         "charge_rate": snap.charge_rate,
@@ -10157,7 +10158,9 @@ pub(crate) async fn get_battery_runtime_at(
             params: crate::forecast::simulate::SimulationParams {
                 capacity_kwh: f64::from(snap.battery_capacity_kwh),
                 start_soc_pct: f64::from(snap.soc),
-                reserve_soc_pct: f64::from(snap.battery_reserve),
+                // Where the battery really stops: the cutoff on firmware
+                // that ignores Minimum SOC (issue #541).
+                reserve_soc_pct: f64::from(snap.effective_reserve_soc()),
                 max_charge_kw: charge_kw,
                 max_discharge_kw: discharge_kw,
                 charge_efficiency: settings.forecast_charge_efficiency,
@@ -10172,6 +10175,7 @@ pub(crate) async fn get_battery_runtime_at(
                     );
                 // The same windows the Planner's "with current schedule" line counts.
                 schedule.add_timed_export(&te_slots, discharge_kw);
+                schedule.stop_exports_where_hem_ends_them(&snap);
                 schedule
             },
             battery_power_w: f64::from(snap.battery_power),
@@ -10975,16 +10979,21 @@ fn compute_charge_plan_inner<'a>(
     // Reserve floor + capacity from the snapshot/battery block; rate caps
     // and efficiencies from settings. We use the snapshot for live
     // capacity when present, otherwise the battery block's capacity_kwh.
-    let (capacity_kwh, start_soc, reserve_soc) = match snapshot {
+    // The reserve's name comes from wherever its value does, so the text
+    // never calls the Battery Cutoff the reserve (issue #541).
+    let (capacity_kwh, start_soc, reserve_soc, reserve_is_battery_cutoff) = match snapshot {
         Some(s) if s.battery_capacity_kwh > 0.0 => (
             s.battery_capacity_kwh as f64,
             s.soc as f64,
-            s.battery_reserve as f64,
+            // The cutoff on firmware that ignores Minimum SOC (issue #541).
+            f64::from(s.effective_reserve_soc()),
+            s.reserve_is_battery_cutoff(),
         ),
         _ => (
             battery.capacity_kwh,
             battery.start_soc_pct,
             battery.reserve_soc_pct,
+            battery.reserve_is_battery_cutoff,
         ),
     };
 
@@ -11068,6 +11077,8 @@ fn compute_charge_plan_inner<'a>(
         current_soc_pct: snapshot.map(|s| s.soc as f64).unwrap_or(0.0),
         running_window_start,
         every_cheap_window: settings.forecast_plan_every_cheap_window,
+        // The reserve came from the snapshot above (issue #541).
+        reserve_is_battery_cutoff,
     };
     // A planned smart charge's half-hours are billed off-peak (issue #434).
     let smart_charges = crate::history::OffPeakHalfHours::from_spans(
@@ -25693,6 +25704,57 @@ pub(crate) mod tests {
             // A week of history is enough to plan, not to be sure.
             assert_eq!(data["confidence"], "low");
             assert_eq!(data["computed_at"], now.timestamp());
+        })
+        .await;
+    }
+
+    /// Issue #541: a Gen 1 on 4xx firmware drains to the Battery Cutoff, not
+    /// Minimum SOC, so the runtime counts down to the cutoff, in either order,
+    /// and a cutoff change is a new answer at once.
+    #[tokio::test]
+    async fn battery_runtime_counts_down_to_the_cutoff_where_the_firmware_ignores_the_reserve() {
+        with_isolated_config_dir_async(|| async {
+            let state = runtime_state(50, "runtime-cutoff").await;
+            let set = |reserve: u8, cutoff: u8, supports: bool| {
+                let state = state.clone();
+                async move {
+                    let mut snap = state.latest_snapshot.lock().await;
+                    let snap = snap.as_mut().unwrap();
+                    snap.device_type = crate::inverter::model::DeviceType::Gen1Hybrid;
+                    snap.firmware_version = "451".into();
+                    snap.supports_battery_cutoff = supports;
+                    snap.battery_reserve = reserve;
+                    snap.battery_cutoff = Some(cutoff);
+                }
+            };
+            let now = runtime_now();
+            let hours_left = |body: &Value| {
+                assert_eq!(body["data"]["outcome"], "empty_at", "{body}");
+                (body["data"]["at"].as_i64().unwrap() - now.timestamp()) as f64 / 3600.0
+            };
+            // Minimum SOC 10%, cutoff 30%: 2 kWh left, about four hours.
+            set(10, 30, true).await;
+            let (_, Json(body)) = get_battery_runtime_at(state.clone(), now).await;
+            let to_cutoff = hours_left(&body);
+            assert!((3.0..=4.5).contains(&to_cutoff), "{body}");
+            // Minimum SOC 30%, cutoff 10%: the battery runs on to 10%.
+            set(30, 10, true).await;
+            let (_, Json(body)) =
+                get_battery_runtime_at(state.clone(), now + chrono::Duration::minutes(1)).await;
+            let past_reserve = hours_left(&body) + 1.0 / 60.0;
+            assert!((7.0..=8.5).contains(&past_reserve), "{body}");
+            // A model whose reserve works stops at Minimum SOC.
+            set(30, 10, false).await;
+            let (_, Json(body)) =
+                get_battery_runtime_at(state.clone(), now + chrono::Duration::minutes(2)).await;
+            let to_reserve = hours_left(&body) + 2.0 / 60.0;
+            assert!((3.0..=4.5).contains(&to_reserve), "{body}");
+            // Under Minimum SOC but above the cutoff isn't "Below Reserve".
+            set(30, 10, true).await;
+            state.latest_snapshot.lock().await.as_mut().unwrap().soc = 20;
+            let (_, Json(body)) =
+                get_battery_runtime_at(state.clone(), now + chrono::Duration::minutes(3)).await;
+            assert_eq!(body["data"]["outcome"], "empty_at", "{body}");
         })
         .await;
     }

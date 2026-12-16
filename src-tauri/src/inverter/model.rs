@@ -1149,6 +1149,36 @@ impl InverterSnapshot {
             .is_ok_and(|arm_fw| self.device_type.battery_cutoff_control(arm_fw))
     }
 
+    /// The reserve the battery actually stops discharging at, for the
+    /// forecasts, the Planner and the battery runtime (issue #541). Where the
+    /// firmware ignores Minimum SOC and the Battery Cutoff control is offered
+    /// (`supports_battery_cutoff`, #540) that is the cutoff as read, either
+    /// side of Minimum SOC; with the cutoff unknown, and on every other
+    /// model, it is Minimum SOC. A cutoff under 4 is also left out: nothing
+    /// sets one (HEM and GivTCP floor it at 4), so it is a misread or another
+    /// app's value, and Minimum SOC is the cautious side. This doesn't guard
+    /// against a zeroed frame: the decoder clamps HR 110 to 4–100, so one
+    /// reads 4% either way, the same as Minimum SOC alone always has.
+    pub fn effective_reserve_soc(&self) -> u8 {
+        self.battery_cutoff
+            .filter(|_| self.reserve_is_battery_cutoff())
+            .unwrap_or(self.battery_reserve)
+    }
+
+    /// Where an export stops (issue #541): Minimum SOC, or where the firmware
+    /// ignores it, Minimum SOC or the Battery Cutoff, whichever is higher.
+    /// There HEM ends exports itself at this level, since the inverter alone
+    /// would run on to the cutoff.
+    pub fn export_stop_reserve(&self) -> u8 {
+        self.battery_reserve.max(self.effective_reserve_soc())
+    }
+
+    /// Whether [`Self::effective_reserve_soc`] is the Battery Cutoff rather
+    /// than Minimum SOC, so text about it can call it that (issue #541).
+    pub fn reserve_is_battery_cutoff(&self) -> bool {
+        self.supports_battery_cutoff && self.battery_cutoff.is_some_and(|cutoff| cutoff >= 4)
+    }
+
     /// Keep only the slots this model uses (issue #519): every slot past
     /// [`DeviceType::shown_slots`] is cleared and the counts the frontend
     /// adapts to are set. HEM still reads every slot register; nothing that
@@ -3332,6 +3362,60 @@ mod tests {
         assert!(!DeviceType::ThreePhase.reads_battery_cutoff());
         assert!(!DeviceType::Gateway.reads_battery_cutoff());
         assert!(!DeviceType::Ems.reads_battery_cutoff());
+    }
+
+    #[test]
+    fn effective_reserve_is_the_cutoff_where_the_firmware_ignores_the_reserve() {
+        // Issue #541: a Gen 1 on 4xx firmware drains to the cutoff whatever
+        // Minimum SOC says, in either order.
+        let floor = |supports: bool, reserve: u8, cutoff: Option<u8>| {
+            let mut snap = InverterSnapshot {
+                battery_reserve: reserve,
+                battery_cutoff: cutoff,
+                supports_battery_cutoff: supports,
+                ..Default::default()
+            };
+            snap.device_type = DeviceType::Gen1Hybrid;
+            snap.effective_reserve_soc()
+        };
+        assert_eq!(floor(true, 16, Some(4)), 4);
+        assert_eq!(floor(true, 4, Some(20)), 20);
+        // Nothing sets a cutoff under 4, so it is never trusted: Minimum SOC,
+        // the cautious side.
+        for corrupt in 0..4 {
+            assert_eq!(floor(true, 16, Some(corrupt)), 16, "cutoff {corrupt}");
+        }
+        assert_eq!(floor(true, 16, Some(4)), 4);
+        // The cutoff unknown (not read yet, or corrupt with nothing to carry
+        // forward): Minimum SOC, as before.
+        assert_eq!(floor(true, 16, None), 16);
+        // Everywhere else Minimum SOC works, whatever HR 114 reads.
+        assert_eq!(floor(false, 16, Some(4)), 16);
+        assert_eq!(floor(false, 4, Some(20)), 4);
+        assert_eq!(floor(false, 16, None), 16);
+    }
+
+    #[test]
+    fn an_export_stops_at_the_higher_of_minimum_soc_and_the_cutoff() {
+        // Issue #541: where the firmware ignores Minimum SOC HEM ends exports
+        // itself, at Minimum SOC or the Battery Cutoff, whichever is higher.
+        let stop = |supports: bool, reserve: u8, cutoff: Option<u8>| {
+            InverterSnapshot {
+                battery_reserve: reserve,
+                battery_cutoff: cutoff,
+                supports_battery_cutoff: supports,
+                ..Default::default()
+            }
+            .export_stop_reserve()
+        };
+        assert_eq!(stop(true, 45, Some(25)), 45);
+        assert_eq!(stop(true, 4, Some(25)), 25);
+        // The cutoff unknown, or a read nothing sets: Minimum SOC.
+        assert_eq!(stop(true, 45, None), 45);
+        assert_eq!(stop(true, 45, Some(0)), 45);
+        // Everywhere else Minimum SOC stops it, whatever HR 114 reads.
+        assert_eq!(stop(false, 45, None), 45);
+        assert_eq!(stop(false, 4, Some(25)), 4);
     }
 
     #[test]

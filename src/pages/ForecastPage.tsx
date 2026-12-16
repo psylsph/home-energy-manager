@@ -923,7 +923,11 @@ export default function ForecastPage() {
   // charge-start marker.
   // Issue #360: explain what a 0% minimum, or one at or below the inverter
   // reserve, means to the planner beside the input.
-  const reserveNote = minimumSocNote(minSocPct, data.battery?.reserve_soc_pct);
+  const reserveNote = minimumSocNote(
+    minSocPct,
+    data.battery?.reserve_soc_pct,
+    data.battery?.reserve_is_battery_cutoff === true,
+  );
   const holdTarget = plan?.recommendation ? holdTargetPct(plan.recommendation) : null;
   const anchoredProjection = data.battery
     ? anchorSeriesAtNow(
@@ -2395,7 +2399,12 @@ export default function ForecastPage() {
                     y={data.battery.reserve_soc_pct}
                     stroke="#f87171"
                     strokeDasharray="4 4"
-                    label={{ value: 'reserve', fill: '#f87171', fontSize: 10 }}
+                    // The Battery Cutoff on firmware that ignores Minimum SOC (#541).
+                    label={{
+                      value: data.battery.reserve_is_battery_cutoff ? 'cutoff' : 'reserve',
+                      fill: '#f87171',
+                      fontSize: 10,
+                    }}
                   />
                   <ReferenceLine
                     y={minSocPct}

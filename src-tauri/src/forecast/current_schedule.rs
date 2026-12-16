@@ -118,6 +118,26 @@ impl CurrentSchedule {
         }
     }
 
+    /// On firmware that ignores Minimum SOC (issue #541) the inverter would
+    /// export past a slot's floor to the Battery Cutoff, so HEM ends its own
+    /// exports at Minimum SOC or the cutoff, whichever is higher
+    /// ([`InverterSnapshot::export_stop_reserve`]): its Timed Export
+    /// (`inverter::timed_export_floor`) and its bookings
+    /// (`inverter::export_once::floor_watch`). The slots can't tell HEM's
+    /// export from one armed elsewhere (Agile, Cosy, the GivEnergy portal),
+    /// which HEM doesn't end, so those show the same floor: the decoder
+    /// already gives every Gen 1 slot Minimum SOC as its floor. Call after
+    /// [`Self::add_timed_export`].
+    pub fn stop_exports_where_hem_ends_them(&mut self, snapshot: &InverterSnapshot) {
+        if !snapshot.supports_battery_cutoff {
+            return;
+        }
+        let stop = f64::from(snapshot.export_stop_reserve());
+        for window in &mut self.discharge_windows {
+            window.target_soc_pct = stop;
+        }
+    }
+
     /// True when no slot would run — the projection must then be
     /// omitted (it would duplicate the Eco line).
     pub fn is_empty(&self) -> bool {
@@ -368,6 +388,34 @@ mod tests {
         );
         assert!(schedule.discharge_windows.is_empty());
         assert!(!schedule.is_empty());
+    }
+
+    #[test]
+    fn hem_ends_an_export_at_the_higher_of_minimum_soc_and_the_cutoff() {
+        // Issue #541: on 4xx firmware the slot's own floor means nothing to
+        // the inverter; HEM ends the export at Minimum SOC or the cutoff,
+        // whichever is higher.
+        let floors = |supports: bool, reserve: u8, cutoff: Option<u8>| {
+            let mut discharge = all_disabled();
+            discharge[0] = slot(16, 30, 18, 0, reserve);
+            let mut snap = schedule_snapshot(false, true, all_disabled(), discharge);
+            snap.supports_battery_cutoff = supports;
+            snap.battery_reserve = reserve;
+            snap.battery_cutoff = cutoff;
+            let mut schedule = CurrentSchedule::from_snapshot(&snap, 3.0, 2.5);
+            schedule.add_timed_export(&[slot(19, 0, 20, 0, 10)], 2.5);
+            schedule.stop_exports_where_hem_ends_them(&snap);
+            schedule
+                .discharge_windows
+                .iter()
+                .map(|w| w.target_soc_pct)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(floors(true, 20, Some(4)), vec![20.0, 20.0]);
+        assert_eq!(floors(true, 4, Some(16)), vec![16.0, 16.0]);
+        assert_eq!(floors(true, 20, None), vec![20.0, 20.0]);
+        // Firmware that honours the slot's floor keeps it.
+        assert_eq!(floors(false, 20, Some(30)), vec![20.0, 10.0]);
     }
 
     #[test]

@@ -529,6 +529,20 @@ describe('belowReserve', () => {
   it("ignores HEM's reserve pause, which writes 100", () => {
     expect(belowReserve({ ...base, soc: 60, battery_reserve: 100 })).toBe(false);
   });
+  it('measures from the Battery Cutoff where the firmware ignores Minimum SOC (#541)', () => {
+    const cutoff = { ...base, supports_battery_cutoff: true };
+    // Minimum SOC 20%, cutoff 10%: at 15% it is still discharging normally.
+    expect(belowReserve({ ...cutoff, battery_cutoff: 10 })).toBe(false);
+    expect(belowReserve({ ...cutoff, battery_cutoff: 10, soc: 8 })).toBe(true);
+    // Minimum SOC 4%, cutoff 20%: under the cutoff is under the reserve.
+    expect(belowReserve({ ...cutoff, battery_reserve: 4, battery_cutoff: 20 })).toBe(true);
+    // The cutoff unknown: Minimum SOC, as before.
+    expect(belowReserve({ ...cutoff, battery_cutoff: null })).toBe(true);
+    expect(belowReserve({ ...cutoff, battery_cutoff: undefined })).toBe(true);
+    // A model whose reserve works ignores HR 114.
+    expect(belowReserve({ ...base, battery_cutoff: 10 })).toBe(true);
+    expect(belowReserve({ ...base, supports_battery_cutoff: false, battery_cutoff: 10 })).toBe(true);
+  });
   it('ignores a system with no battery or readings it cannot trust', () => {
     expect(belowReserve({ ...base, battery_capacity_kwh: 0 })).toBe(false);
     expect(belowReserve({ ...base, soc: Number.NaN })).toBe(false);

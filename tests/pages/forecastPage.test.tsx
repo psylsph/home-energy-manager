@@ -1549,6 +1549,42 @@ describe('ForecastPage planner strategy (issue #359)', () => {
     });
   };
 
+  it('names the Battery Cutoff in the minimum note where the firmware ignores Minimum SOC (#541)', async () => {
+    const forecast = fullPayload();
+    forecast.battery = { ...forecast.battery, reserve_soc_pct: 15, reserve_is_battery_cutoff: true };
+    apiGetMock.mockImplementation(async (path: string) => {
+      if (path === '/api/forecast') return { ok: true, data: forecast };
+      if (path === '/api/forecast/plan') return planPayload('charge');
+      if (path === '/api/settings') return { ok: true, data: { forecast_min_soc_pct: 15 } };
+      return { ok: true, data: {} };
+    });
+    render(<ForecastPage />);
+    expect(await screen.findByText(/stops discharging at its 15% Battery Cutoff/)).toBeTruthy();
+    expect(screen.queryByText(/battery reserve/)).toBeNull();
+  });
+
+  it('labels the chart line cutoff where the firmware ignores Minimum SOC, reserve elsewhere (#541)', async () => {
+    const labels = () => screen.getAllByTestId('forecast-reference-line').map((line) => line.dataset.label);
+    const forecast = fullPayload();
+    const page = (cutoff: boolean) => {
+      apiGetMock.mockImplementation(async (path: string) => {
+        if (path === '/api/forecast') {
+          return { ok: true, data: { ...forecast, battery: { ...forecast.battery, reserve_is_battery_cutoff: cutoff } } };
+        }
+        if (path === '/api/forecast/plan') return planPayload('charge');
+        return { ok: true, data: {} };
+      });
+      return render(<ForecastPage />);
+    };
+    const cutoff = page(true);
+    await waitFor(() => expect(labels()).toContain('cutoff'));
+    expect(labels()).not.toContain('reserve');
+    cutoff.unmount();
+    page(false);
+    await waitFor(() => expect(labels()).toContain('reserve'));
+    expect(labels()).not.toContain('cutoff');
+  });
+
   it('shows the car charging threshold read-only, pointing to Settings', async () => {
     mockPage(planPayload('charge'), { forecast_min_soc_pct: 20, forecast_exclude_load_above_kw: 7.4 });
     render(<ForecastPage />);

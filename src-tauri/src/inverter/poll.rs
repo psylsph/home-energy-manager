@@ -729,6 +729,9 @@ pub struct AppState {
     /// When a booked export last failed to apply or revert (inverter clock),
     /// so the next try waits a minute instead of hammering the dongle.
     pub export_once_backoff: Arc<Mutex<std::collections::HashMap<String, chrono::NaiveDateTime>>>,
+    /// HEM's own Timed Export ended at its floor where the firmware ignores
+    /// Minimum SOC (issue #541), kept across reconnects.
+    pub timed_export_floor: Arc<Mutex<crate::inverter::timed_export_floor::TimedExportFloor>>,
     /// "New version available" cache. Populated by the background
     /// [`crate::update::run_update_loop`]; read (never written) by the
     /// [`crate::update::get_latest_version`] HTTP handler.
@@ -918,6 +921,7 @@ impl AppState {
                     slots: settings.timed_export_slots,
                     device_rearm_confirmed: settings.timed_export_slots_require_clear,
                     stop_pending: settings.timed_export_stop_pending,
+                    floor_ended_slot: None,
                 }
             })),
             timed_export_stop_pending: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -977,6 +981,7 @@ impl AppState {
                 crate::octopus_dispatches::DispatchesState::default(),
             )),
             export_once_backoff: Arc::new(Mutex::new(std::collections::HashMap::new())),
+            timed_export_floor: Arc::new(Mutex::new(Default::default())),
             update: Arc::new(Mutex::new(crate::update::UpdateState::default())),
             backup: Arc::new(Mutex::new(crate::backup::BackupState::default())),
             rates_job: Arc::new(Mutex::new(crate::rates_job::RatesJobState::default())),
@@ -5631,6 +5636,27 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                         let mut te_state = te_state_at_decision.clone();
                                         let mut te_rearm = te_rearm_at_decision.clone();
 
+                                        // Where the firmware ignores Minimum SOC,
+                                        // end HEM's export at Minimum SOC or the
+                                        // Battery Cutoff, whichever is higher: its
+                                        // window counts as over for the rest of it
+                                        // (issue #541).
+                                        let local_now =
+                                            crate::inverter::export_once::snapshot_local_now(&snapshot);
+                                        let booking_exporting = snapshot.supports_battery_cutoff
+                                            && te_state == crate::inverter::state_machines::TimedExportState::Active
+                                            && crate::inverter::export_once::booking_exporting(local_now)
+                                                .await;
+                                        te_config.floor_ended_slot =
+                                            state.timed_export_floor.lock().await.observe(
+                                                &te_config,
+                                                &te_state,
+                                                &snapshot,
+                                                minute_of_day,
+                                                local_now,
+                                                booking_exporting,
+                                            );
+
                                         // Standing back from another
                                         // controller's export set-up (issue
                                         // #501): log it once, and alert when
@@ -5724,10 +5750,7 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             {
                                                 te_rearm.note_exit_written();
                                             }
-                                            let outside_window = !crate::inverter::state_machines::export_window_contains(
-                                                &te_config.slots,
-                                                minute_of_day,
-                                            );
+                                            let outside_window = !te_config.exports_at(minute_of_day);
                                             let hem_boundary_write_pending = te_state.is_boundary_pending();
                                             // Another controller's imminent
                                             // export set-up isn't firmware

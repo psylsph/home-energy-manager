@@ -2832,6 +2832,25 @@ pub struct TimedExportConfig {
     /// HEM's own incomplete stop and stay repairable, even across a restart.
     #[serde(default)]
     pub stop_pending: bool,
+    /// A slot HEM ended at its floor for the rest of its window, on firmware
+    /// that ignores Minimum SOC (issue #541, `inverter::timed_export_floor`).
+    /// Its window counts as over for arming, exits and repairs
+    /// ([`Self::exports_at`]), but it is still HEM's window: never read as
+    /// another controller's export, and still claimed from Cosy and Agile.
+    /// Set by the poll loop for one decision, never saved.
+    #[serde(skip)]
+    pub floor_ended_slot: Option<usize>,
+}
+
+impl TimedExportConfig {
+    /// Whether HEM should be exporting at `minute_of_day`: inside one of its
+    /// windows, other than one it has ended at its floor.
+    pub fn exports_at(&self, minute_of_day: u16) -> bool {
+        self.slots.iter().enumerate().any(|(index, slot)| {
+            Some(index) != self.floor_ended_slot
+                && is_in_export_window(std::slice::from_ref(slot), minute_of_day)
+        })
+    }
 }
 
 /// Decision output from the Timed Export state machine.
@@ -3045,7 +3064,7 @@ pub fn outside_window_repair_candidate(
         matches!(state, TimedExportState::Off) && !config.stop_pending && !physical_slot_configured
     } else {
         matches!(state, TimedExportState::Off | TimedExportState::Configured)
-            && !is_in_export_window(&config.slots, minute_of_day)
+            && !config.exports_at(minute_of_day)
             && stands_back_for_other_export(config, state, snapshot, minute_of_day).is_none()
     }
 }
@@ -3453,7 +3472,7 @@ pub fn check_timed_export(
         rearm_observation_in_progress,
         repair_confirmed,
     } = reads;
-    let in_window = is_in_export_window(&config.slots, minute_of_day);
+    let in_window = config.exports_at(minute_of_day);
     // An enabled slot with a zero-length (00:00–00:00) window is not a
     // safety boundary. Treat it as unconfigured so the reconciler never arms
     // maximum-power export without a real physical window.
@@ -8086,6 +8105,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8166,6 +8186,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8245,6 +8266,7 @@ mod tests {
             ],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8317,6 +8339,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8362,6 +8385,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8443,6 +8467,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let snap = InverterSnapshot {
             battery_power_mode: 1,
@@ -8482,6 +8507,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let snap = InverterSnapshot {
             battery_power_mode: 0,
@@ -8518,6 +8544,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -8939,6 +8966,7 @@ mod tests {
             }],
             device_rearm_confirmed: true,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let writes = build_timed_export_entry_writes(DeviceType::Gen3Hybrid, &config);
 
@@ -9018,6 +9046,7 @@ mod tests {
             }],
             device_rearm_confirmed: true,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let writes = build_timed_export_exit_writes(DeviceType::Gen3Hybrid, &config);
 
@@ -9063,6 +9092,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
 
@@ -9102,6 +9132,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
 
         // Snapshot with HR59=1 but HR27=1 (Timed Demand state)
@@ -9142,6 +9173,7 @@ mod tests {
             }],
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         }
     }
 
@@ -9176,6 +9208,7 @@ mod tests {
             }],
             device_rearm_confirmed: true,
             stop_pending: false,
+            floor_ended_slot: None,
         }
     }
 
@@ -9782,6 +9815,7 @@ mod tests {
             slots: Vec::new(),
             device_rearm_confirmed: false,
             stop_pending: false,
+            floor_ended_slot: None,
         };
         let mut state = TimedExportState::Off;
         let mut snapshot = export_armed_snapshot();

@@ -165,9 +165,23 @@ pub struct PlanInputs<'a> {
     /// the next cheap window ahead and judge it only up to the one after.
     /// `false` is the original one-charge-a-day planner.
     pub every_cheap_window: bool,
+    /// The reserve in `params` is the Battery Cutoff, on firmware that
+    /// ignores Minimum SOC (issue #541), so the explanation names it that.
+    pub reserve_is_battery_cutoff: bool,
 }
 
 impl PlanInputs<'_> {
+    /// What the explanation calls the level the battery stops at: the
+    /// Battery Cutoff on firmware that ignores Minimum SOC (issue #541),
+    /// otherwise the reserve.
+    pub(crate) fn reserve_name(&self) -> &'static str {
+        if self.reserve_is_battery_cutoff {
+            "Battery Cutoff"
+        } else {
+            "reserve"
+        }
+    }
+
     /// The cheap window this plan is for (see [`plan_window`]).
     pub(crate) fn charge_window(&self, tariff: &TariffConfig) -> Option<ChargeWindow> {
         plan_window(tariff, self.window_pick_minute(), self.every_cheap_window)
@@ -1364,17 +1378,19 @@ pub fn plan_overnight_charge(inputs: &PlanInputs) -> PlanRecommendation {
     // empty (issue #360), so explain the charge in those terms.
     let reserve = inputs.params.reserve_soc_pct;
     let rationale = if floor <= reserve {
+        let reserve_name = inputs.reserve_name();
         let outcome = if reaches_minimum {
-            "keeps it off the reserve until then"
+            format!("keeps it off the {reserve_name} until then")
         } else {
             "still leaves it running empty before the next cheap period; the \
              forecast drain is more than this window can cover"
+                .to_string()
         };
         format!(
             "Battery is at {:.0}% now and the forecast has it running empty at \
-             its {:.0}% reserve, drawing from the grid, before the next cheap \
-             period. Charging at 100% for {}{} (about {:.1} kWh) in the {:.1}p \
-             window ({}–{}) {} (about £{:.2} per night of grid import).",
+             its {:.0}% {reserve_name}, drawing from the grid, before the next \
+             cheap period. Charging at 100% for {}{} (about {:.1} kWh) in the \
+             {:.1}p window ({}–{}) {} (about £{:.2} per night of grid import).",
             inputs.current_soc_pct,
             // The inverter's reserve, not the floor modelled a point above it.
             crate::forecast::simulate::displayed_reserve(reserve),
@@ -2135,6 +2151,7 @@ mod tests {
             current_soc_pct: 30.0,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         }
     }
 
@@ -2689,6 +2706,7 @@ mod tests {
             current_soc_pct: 46.0,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         };
         let rec = plan_overnight_charge(&inputs);
         let PlanRecommendation::Charge {
@@ -2781,6 +2799,7 @@ mod tests {
             current_soc_pct: 46.0,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         };
         let rec = plan_overnight_charge(&inputs);
         let PlanRecommendation::Charge {
@@ -2868,6 +2887,7 @@ mod tests {
             current_soc_pct: 12.0,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         };
         let rec = plan_overnight_charge(&inputs);
         let PlanRecommendation::Charge {
@@ -3351,6 +3371,7 @@ mod tests {
             current_soc_pct: 30.0,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         }
     }
 
@@ -5991,6 +6012,7 @@ mod tests {
             current_soc_pct: p.start_soc_pct,
             running_window_start: running.then(|| pinned_now_ts(hours, 0, 2 * 60)),
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         }
     }
 

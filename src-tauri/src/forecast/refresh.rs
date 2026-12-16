@@ -906,6 +906,7 @@ mod tests {
             current_soc_pct: start_soc,
             running_window_start: None,
             every_cheap_window: false,
+            reserve_is_battery_cutoff: false,
         };
         plan_overnight_charge(&inputs)
     }

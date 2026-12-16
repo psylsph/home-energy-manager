@@ -1047,6 +1047,8 @@ mod tests {
             start_soc: None,
             start_export_kwh: None,
             figures_reported: false,
+            floor_read_frame: None,
+            floor_stopped: None,
         }
     }
 

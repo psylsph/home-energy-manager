@@ -1246,7 +1246,11 @@ async fn export_stop_soc(state: &Arc<AppState>, settings: &Settings) -> u8 {
         .map_or(crate::inverter::model::DeviceType::Gen2Hybrid, |snapshot| {
             snapshot.device_type
         });
-    let reserve = snapshot.as_ref().map(|snapshot| snapshot.battery_reserve);
+    // Where the battery really stops: the Battery Cutoff on firmware that
+    // ignores Minimum SOC, where HEM ends the export at the floor (#541).
+    let reserve = snapshot
+        .as_ref()
+        .map(|snapshot| snapshot.export_stop_reserve());
     drop(snapshot);
     export_once::export_stop_soc(
         device_type,

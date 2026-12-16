@@ -131,6 +131,7 @@ fn inputs<'a>(
         current_soc_pct: p.start_soc_pct,
         running_window_start: None,
         every_cheap_window: false,
+        reserve_is_battery_cutoff: false,
     }
 }
 

@@ -830,6 +830,15 @@ describe('minimumSocNote (issue #360)', () => {
     expect(minimumSocNote(10, 15)).toMatch(/keeps a 15% battery reserve/);
   });
 
+  it('names the Battery Cutoff where the firmware ignores Minimum SOC (#541)', () => {
+    expect(minimumSocNote(4, 4, true)).toBe(
+      'Your inverter stops discharging at its 4% Battery Cutoff, so at this level the planner only charges ' +
+        'when the battery would otherwise run empty and draw from the grid before the next cheap period.',
+    );
+    expect(minimumSocNote(4, 4, false)).toMatch(/keeps a 4% battery reserve/);
+    expect(minimumSocNote(20, 4, true)).toBeNull();
+  });
+
   it('counts the point above the reserve where a cold battery stops (issue #479)', () => {
     // The forecasts floor at reserve + 1, so a minimum there behaves like one at the reserve.
     expect(minimumSocNote(5, 4)).toMatch(/keeps a 4% battery reserve/);

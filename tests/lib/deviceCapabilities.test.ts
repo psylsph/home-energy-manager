@@ -3,6 +3,7 @@ import fixture from '../fixtures/device-limit-matrix.json';
 import {
   deviceHasBatteryControls,
   deviceShowsBatteryCutoff,
+  effectiveReserveSoc,
   isGatewayDevice,
   deviceSupportsEps,
   deviceSupportsExportLimit,
@@ -431,5 +432,23 @@ describe('deviceShowsBatteryCutoff (#540)', () => {
     expect(deviceShowsBatteryCutoff({})).toBe(false);
     expect(deviceShowsBatteryCutoff(null)).toBe(false);
     expect(deviceShowsBatteryCutoff(undefined)).toBe(false);
+  });
+});
+
+describe('effectiveReserveSoc', () => {
+  const snap = { battery_reserve: 16, battery_cutoff: 4, supports_battery_cutoff: true };
+  it('is the Battery Cutoff where the firmware ignores Minimum SOC, either side of it (#541)', () => {
+    expect(effectiveReserveSoc(snap)).toBe(4);
+    expect(effectiveReserveSoc({ ...snap, battery_reserve: 4, battery_cutoff: 20 })).toBe(20);
+    // Nothing sets a cutoff under 4: Minimum SOC, the cautious side.
+    for (const corrupt of [0, 1, 2, 3]) {
+      expect(effectiveReserveSoc({ ...snap, battery_cutoff: corrupt })).toBe(16);
+    }
+  });
+  it('is Minimum SOC with the cutoff unknown or the control not offered', () => {
+    expect(effectiveReserveSoc({ ...snap, battery_cutoff: null })).toBe(16);
+    expect(effectiveReserveSoc({ ...snap, battery_cutoff: undefined })).toBe(16);
+    expect(effectiveReserveSoc({ ...snap, supports_battery_cutoff: false })).toBe(16);
+    expect(effectiveReserveSoc({ battery_reserve: 16, battery_cutoff: 4 })).toBe(16);
   });
 });

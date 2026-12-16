@@ -4416,7 +4416,9 @@ export default function ControlPage() {
                     It is separate from Minimum SOC, the level Eco mode keeps in reserve. This
                     inverter&apos;s firmware ignores Minimum SOC and drains down to the cutoff
                     instead, so set the cutoff to the lowest SOC you want the battery to reach.
-                    Charging is not affected. HEM won&apos;t set it below 4%.
+                    HEM ends its own exports (Timed Export, Export Once and Saving Sessions) at
+                    Minimum SOC or the cutoff, whichever is higher. Charging is not affected.
+                    HEM won&apos;t set it below 4%.
                   </HelpTip>
                 </span>
                 <span data-testid="battery-cutoff-value" className="font-mono text-text-primary text-sm">

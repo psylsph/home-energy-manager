@@ -498,6 +498,7 @@ pub(super) fn build_hold_plan(
         after_min_soc_pct: outcome.trough_pct(),
         floor: inputs.target_soc_pct,
         reserve: params.reserve_soc_pct,
+        reserve_name: inputs.reserve_name(),
         target,
         reaches_minimum,
         window: &ctx.window,
@@ -521,6 +522,8 @@ struct HoldRationale<'a> {
     after_min_soc_pct: f64,
     floor: f64,
     reserve: f64,
+    /// "reserve", or "Battery Cutoff" on firmware that ignores Minimum SOC.
+    reserve_name: &'static str,
     target: u8,
     reaches_minimum: bool,
     window: &'a ChargeWindow,
@@ -547,16 +550,18 @@ fn hold_rationale(r: &HoldRationale) -> String {
         r.charge_cost, r.house_cost
     );
     if r.floor <= r.reserve {
+        let reserve_name = r.reserve_name;
         let outcome = if r.reaches_minimum {
-            "keeps it off the reserve until then"
+            format!("keeps it off the {reserve_name} until then")
         } else {
             "still leaves it running empty before the next cheap period; the forecast drain \
              is more than this window can cover"
+                .to_string()
         };
         format!(
             "Battery is at {:.0}% now and the forecast has it running empty at its {:.0}% \
-             reserve, drawing from the grid, before the next cheap period. Charging to {}% \
-             in {}, {}, {} {}.",
+             {reserve_name}, drawing from the grid, before the next cheap period. Charging to \
+             {}% in {}, {}, {} {}.",
             r.current_soc_pct,
             // The inverter's reserve, not the floor modelled a point above it.
             crate::forecast::simulate::displayed_reserve(r.reserve),
@@ -595,5 +600,47 @@ fn hold_rationale(r: &HoldRationale) -> String {
             r.floor,
             costs,
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn running_empty(reserve_name: &'static str, reaches_minimum: bool) -> String {
+        hold_rationale(&HoldRationale {
+            current_soc_pct: 25.0,
+            observed_min_soc_pct: 4.0,
+            after_min_soc_pct: 30.0,
+            floor: 4.0,
+            // Modelled a point above the 4% the text names (issue #479).
+            reserve: crate::forecast::simulate::modelled_reserve(4.0),
+            reserve_name,
+            target: 60,
+            reaches_minimum,
+            window: &ChargeWindow {
+                start_min: 0,
+                end_min: 300,
+                tomorrow: true,
+                rate: 0.07,
+            },
+            charge_cost: 1.0,
+            house_cost: 0.5,
+        })
+    }
+
+    #[test]
+    fn the_hold_explanation_names_the_battery_cutoff_where_the_firmware_ignores_the_reserve() {
+        // Issue #541: on a Gen 1 with 4xx firmware the level it runs empty at
+        // is the Battery Cutoff, not the Minimum SOC the Control page shows.
+        let text = running_empty("Battery Cutoff", true);
+        assert!(text.contains("its 4% Battery Cutoff"), "{text}");
+        assert!(text.contains("off the Battery Cutoff until then"), "{text}");
+        assert!(!text.contains("reserve"), "{text}");
+        let text = running_empty("reserve", true);
+        assert!(text.contains("its 4% reserve"), "{text}");
+        assert!(text.contains("off the reserve until then"), "{text}");
+        let text = running_empty("Battery Cutoff", false);
+        assert!(text.contains("its 4% Battery Cutoff"), "{text}");
     }
 }

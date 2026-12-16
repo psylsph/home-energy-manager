@@ -47,6 +47,9 @@ export type ForecastBattery = {
   capacity_kwh: number;
   start_soc_pct: number;
   reserve_soc_pct: number;
+  /** `reserve_soc_pct` is the Battery Cutoff, on firmware that ignores
+   *  Minimum SOC (issue #541). Absent from older backends. */
+  reserve_is_battery_cutoff?: boolean;
   hours: [number, number][];
   end_soc_pct: number;
   /** SOC projection with the inverter's CURRENTLY enabled schedule
@@ -766,10 +769,12 @@ export const RESERVE_MARGIN_PCT = 1;
 
 /** Note shown under the Minimum battery level input explaining what a
  *  minimum of 0, or one at or below the inverter's reserve, means to the
- *  planner (issue #360). */
+ *  planner (issue #360). On firmware that ignores Minimum SOC the reserve is
+ *  the Battery Cutoff, and the note says so (issue #541). */
 export function minimumSocNote(
   minSocPct: number,
   reserveSocPct: number | null | undefined,
+  reserveIsBatteryCutoff = false,
 ): string | null {
   if (minSocPct <= 0) {
     return 'At 0% the planner never charges from the grid — the battery runs on solar alone.';
@@ -778,8 +783,12 @@ export function minimumSocNote(
     return null;
   }
   if (minSocPct > reserveSocPct + RESERVE_MARGIN_PCT) return null;
+  const reserve = Math.round(reserveSocPct);
+  const keeps = reserveIsBatteryCutoff
+    ? `Your inverter stops discharging at its ${reserve}% Battery Cutoff`
+    : `Your inverter keeps a ${reserve}% battery reserve`;
   return (
-    `Your inverter keeps a ${Math.round(reserveSocPct)}% battery reserve, so at this level the planner only charges ` +
+    `${keeps}, so at this level the planner only charges ` +
     'when the battery would otherwise run empty and draw from the grid before the next cheap period.'
   );
 }
