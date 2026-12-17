@@ -18,8 +18,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 WORKFLOW="$REPO_ROOT/.github/workflows/build.yml"
-# The per-platform build steps are a callable workflow of their own so the
-# macOS Intel build can run outside the release gate.
+# The per-platform build steps live in a callable workflow of their own.
 PLATFORM_WORKFLOW="$REPO_ROOT/.github/workflows/build-platform.yml"
 
 PASS=0
@@ -109,15 +108,15 @@ for pattern in \
 done
 
 echo
-echo "2b. the macOS Intel build is built but does not gate the release"
-PUBLISH_JOB_BLOCK="$(job_block 'publish-release')"
-INTEL_JOB_BLOCK="$(job_block 'build-macos-intel')"
-GATED_MATRIX="$(job_block 'build')"
-assert_not_contains "publish job does not wait for the Intel build" "build-macos-intel" "$PUBLISH_JOB_BLOCK"
-assert_not_contains "the Intel DMG is not a required asset" 'macOS-Intel-Home-Energy-Manager-${TAG}.dmg' "$PUBLISH_JOB_BLOCK"
-assert_contains "the Intel build still runs for every release" "x86_64-apple-darwin" "$INTEL_JOB_BLOCK"
-assert_contains "the Intel build uses the shared platform workflow" "./.github/workflows/build-platform.yml" "$INTEL_JOB_BLOCK"
-assert_not_contains "the gated matrix no longer builds macOS Intel" "x86_64-apple-darwin" "$GATED_MATRIX"
+echo "2b. macOS Intel is no longer built or offered (#543)"
+PLATFORM_WORKFLOW_YAML="$(cat "$PLATFORM_WORKFLOW")"
+assert_not_contains "no build-macos-intel job" "build-macos-intel" "$WORKFLOW_YAML"
+assert_not_contains "release workflow never targets x86_64 macOS" "x86_64-apple-darwin" "$WORKFLOW_YAML"
+assert_not_contains "platform workflow never targets x86_64 macOS" "x86_64-apple-darwin" "$PLATFORM_WORKFLOW_YAML"
+assert_not_contains "no Intel DMG asset name" "macOS-Intel-" "$WORKFLOW_YAML$PLATFORM_WORKFLOW_YAML"
+assert_not_contains "DMG readme no longer points at an Intel release" "x86_64 (Intel) release" "$PLATFORM_WORKFLOW_YAML"
+assert_contains "release notes send Intel Mac users to the install guide" "INSTALL.md#intel-macs" "$PLATFORM_WORKFLOW_YAML"
+assert_contains "Apple Silicon is still built" "aarch64-apple-darwin" "$(job_block 'build')"
 
 echo
 echo "3. the multi-arch Docker manifest merges pushed digests without rebuilding"
