@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.35.1] - 2026-12-17
+
+### Fixed
+
+- **Cosy windows still charge if HEM loses the inverter.** Between cheap windows HEM now sets the next one on the inverter with charging already switched on, so if the network drops or HEM stops, the battery still charges in that window by itself. Switching Cosy off takes the window back out again. (#554)
+
 ## [1.35.0] - 2026-12-17
 
 ### Removed
