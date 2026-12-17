@@ -1325,10 +1325,13 @@ fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mu
     // `decode_holding_1080_1124`. Gateway/EMS take theirs from HR 2071 in
     // `decode_holding_2040_2075`.
 
-    // HR 1078: battery_power_cutoff — three-phase battery power derating
-    // percentage (0-100%). Distinct from battery_soc_reserve (HR 1109,
-    // decoded in decode_holding_1080_1124). Confirmed by givenergy-modbus
-    // `inverter_threephase.py:269` and GivTCP `threephase.py`.
+    // HR 1078: battery_power_cutoff — a three-phase SOC percentage, not a
+    // power derating. GivEnergy describes it as 负载优先截止SOC设置
+    // ("load-first cutoff SOC"); givenergy-modbus reads it as the app's
+    // "Battery Reserve %" and GivTCP writes its Battery Cutoff to it. Which of
+    // the on-grid floor and the EPS cutoff it is awaits a capture (#542), so
+    // HEM only reads it. Distinct from battery_soc_reserve (HR 1109, decoded
+    // in decode_holding_1080_1124).
     //
     // HR 1005 (real_time_control) is a transient write-only flag — writing 1
     // commits pending settings to EEPROM on three-phase models (the mirror of
@@ -3923,9 +3926,9 @@ mod tests {
         assert!(snap.enable_discharge);
     }
 
-    /// HR 1078 (battery_power_cutoff) is decoded from the three-phase high
-    /// config block (HR 1000-1079). Previously this block was a no-op and
-    /// the register was discarded.
+    /// HR 1078 (battery_power_cutoff, an SOC %) is decoded from the
+    /// three-phase high config block (HR 1000-1079). Previously this block
+    /// was a no-op and the register was discarded.
     #[test]
     fn three_phase_decodes_battery_power_cutoff_from_hr1078() {
         let mut holding_data = vec![0u16; 60];

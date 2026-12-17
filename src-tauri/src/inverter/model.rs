@@ -1833,10 +1833,14 @@ pub struct InverterSnapshot {
     pub first_inverter_serial: String,
 
     // -- Three-phase high config (HR 1000-1079) --
-    /// Battery power cutoff percentage (HR 1078, three-phase only).
-    /// Limits max battery power output as a percentage of rated power.
-    /// Distinct from `battery_reserve` (HR 1109 = SOC floor). 0 on non-3ph
-    /// models where the register is unmapped.
+    /// HR 1078, three-phase only: an SOC percentage, not a power limit.
+    /// GivEnergy's register description is 负载优先截止SOC设置 ("load-first
+    /// cutoff SOC"), givenergy-modbus calls it the app's "Battery Reserve %"
+    /// and GivTCP writes its Battery Cutoff here (hence the name, which
+    /// matches GivTCP's `Battery_Power_Cutoff`). Whether it is the on-grid
+    /// floor or the EPS cutoff awaits a capture (#542), so HEM only reads it.
+    /// Distinct from `battery_reserve` (HR 1109). 0 on non-3ph models where
+    /// the register is unmapped.
     #[serde(default)]
     pub battery_power_cutoff: u8,
     /// Battery maintenance mode (HR 1124, three-phase only).
