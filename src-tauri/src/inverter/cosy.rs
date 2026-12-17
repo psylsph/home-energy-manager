@@ -5,10 +5,13 @@
 //!
 //! - **In a slot**: write the current slot's times, enable charge and the target
 //!   SOC.
-//! - **Not in a slot**: preload the NEXT upcoming slot's times with charge
-//!   disabled so the inverter has the schedule ready, or clear the registers if
-//!   there is none. If the app crashes the inverter already holds the correct
-//!   schedule.
+//! - **Not in a slot**: preload the NEXT upcoming slot's times with charging
+//!   on (the charge target flag off), or clear the registers if there is none.
+//!   If HEM loses the inverter or stops, the inverter still charges in that
+//!   window by itself (issue #554).
+//! - **Cosy switched off between windows**: take the armed preload back out,
+//!   unless slot 1 no longer holds it (then it is simply forgotten). The
+//!   preloaded window is kept on disk so this survives a restart.
 //!
 //! [`plan_cosy_step`] decides what this cycle does and is pure;
 //! [`run_cosy_step`] applies it (arbitration, writes, state updates) over any
@@ -40,8 +43,10 @@ pub(crate) struct CosyInputs<'a> {
     pub now_minutes: u16,
     /// A cosy slot is currently being driven (the flag the previous cycles set).
     pub cosy_active: bool,
-    /// Index of the slot already preloaded into the inverter, if any.
-    pub last_preloaded: Option<usize>,
+    /// The window already preloaded into the inverter, if any. The window
+    /// itself rather than its place in the list, so an edited window is
+    /// loaded again.
+    pub last_preloaded: Option<&'a CosySlot>,
     /// Timed Export owns the discharge-control registers this cycle.
     pub timed_export_owns_discharge: bool,
     /// Another controller's export the inverter is set up for, when HEM's own
@@ -59,6 +64,9 @@ pub(crate) struct CosyInputs<'a> {
     /// path doesn't fill the log one line per poll.
     pub preload_mismatch_logged: bool,
     pub device_type: DeviceType,
+    /// HEM's own Timed Export windows, when its schedule is on. A Cosy window
+    /// overlapping one is preloaded with charging off (issue #289 priority).
+    pub export_windows: &'a [ScheduleSlot],
 }
 
 /// What this cycle should do.
@@ -72,16 +80,21 @@ pub(crate) enum CosyStep {
     /// charging and preload the next slot, or clear the registers.
     Exit {
         writes: Vec<RegisterWrite>,
-        /// The slot to remember as preloaded once the exit succeeds.
-        next_preloaded: Option<usize>,
+        /// The window to remember as preloaded once the exit succeeds.
+        next_preloaded: Option<CosySlot>,
     },
     /// Idle, and the next upcoming slot changed: load it with charge disabled.
     Preload {
-        slot_index: usize,
+        slot: CosySlot,
         writes: Vec<RegisterWrite>,
     },
-    /// Idle with no upcoming slot, but one was previously preloaded: clear it.
+    /// Take a preloaded slot back out (times cleared, charging off): no
+    /// upcoming slot any more, Cosy switched off, or Timed Export owns the
+    /// window the armed preload would start.
     ClearPreload { writes: Vec<RegisterWrite> },
+    /// Cosy is off and its preload has already gone from slot 1 (cleared, or
+    /// replaced by someone else's window): forget it without a write.
+    ForgetPreload,
 }
 
 fn describe(slot: &CosySlot) -> String {
@@ -100,8 +113,9 @@ fn describe_schedule(slot: &ScheduleSlot) -> String {
 }
 
 /// Whether the charge slot 1 read-back still holds the times Cosy preloaded.
-/// A preload writes only the times and leaves charging off, so the enable flag
-/// and target SOC are not Cosy's to compare.
+/// Only the times: the target isn't written on every model, and a charge flag
+/// switched off by hand between windows is the user's, so a lost preload is
+/// judged by its window alone.
 fn times_match(read: &ScheduleSlot, expected: &CosySlot) -> bool {
     read.start_hour == expected.start_hour
         && read.start_minute == expected.start_minute
@@ -181,6 +195,18 @@ pub(crate) fn plan_cosy_step(i: &CosyInputs<'_>) -> CosyStep {
         if i.timed_export_owns_discharge {
             // A scheduled Timed Export window outranks Timed Charge (issue
             // #289): do not start charging until it has released the inverter.
+            // This window's preload is armed (issue #554), so the inverter
+            // would start it by itself: take it back out first.
+            if i.last_preloaded == Some(slot) {
+                tracing::info!(
+                    "Cosy: Timed Export owns the window - taking out the preloaded slot {} ({}) until it lets go",
+                    slot_idx,
+                    describe(slot)
+                );
+                return CosyStep::ClearPreload {
+                    writes: clear_cosy_slot_registers(i.device_type),
+                };
+            }
             tracing::debug!("Cosy: not entering slot {slot_idx} — Timed Export owns the window");
             return CosyStep::Idle;
         }
@@ -191,7 +217,7 @@ pub(crate) fn plan_cosy_step(i: &CosyInputs<'_>) -> CosyStep {
             slot.target_soc
         );
         return CosyStep::Enter {
-            writes: cosy_slot_register_writes(slot, i.device_type, true),
+            writes: cosy_slot_register_writes(slot, i.device_type, true, false),
         };
     }
 
@@ -283,7 +309,7 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
     } else {
         None
     };
-    let next_preloaded = next.map(|(idx, _, _)| idx);
+    let next_preloaded = next.map(|(_, slot, _)| slot.clone());
     match next {
         Some((idx, slot, minutes_until)) => {
             tracing::info!(
@@ -292,7 +318,7 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
                 describe(slot),
                 minutes_until
             );
-            writes.extend(cosy_slot_register_writes(slot, i.device_type, false));
+            writes.extend(preload_writes(i, slot));
         }
         None => {
             if i.enabled {
@@ -309,13 +335,12 @@ fn plan_exit(i: &CosyInputs<'_>) -> CosyStep {
 
 fn plan_idle_preload(i: &CosyInputs<'_>) -> CosyStep {
     if !i.enabled {
-        return CosyStep::Idle;
+        return plan_disabled_preload(i);
     }
     // Only re-writes when the "next upcoming slot" index changes (e.g. after a
     // slot ends, or on the first poll after connect).
     let next = find_next_cosy_slot(i.now_minutes, i.slots);
-    let next_idx = next.map(|(idx, _, _)| idx);
-    if next_idx == i.last_preloaded {
+    if next.map(|(_, slot, _)| slot) == i.last_preloaded {
         // The inverter may have lost the preloaded slot (a dongle write that
         // never landed, a reset) or the portal may have put back the slot that
         // was there before (issue #501). Only a cleared slot or one of Cosy's
@@ -342,8 +367,8 @@ fn plan_idle_preload(i: &CosyInputs<'_>) -> CosyStep {
                     );
                 }
                 return CosyStep::Preload {
-                    slot_index: idx,
-                    writes: cosy_slot_register_writes(slot, i.device_type, false),
+                    slot: slot.clone(),
+                    writes: preload_writes(i, slot),
                 };
             }
         }
@@ -358,18 +383,71 @@ fn plan_idle_preload(i: &CosyInputs<'_>) -> CosyStep {
                 minutes_until
             );
             CosyStep::Preload {
-                slot_index: idx,
-                writes: cosy_slot_register_writes(slot, i.device_type, false),
+                slot: slot.clone(),
+                writes: preload_writes(i, slot),
             }
         }
         // No upcoming slot: clear the registers (only reached when one had been
-        // preloaded, since `next_idx == None != last_preloaded`).
+        // preloaded, since `None != last_preloaded`).
         None => {
             tracing::info!("Cosy: no upcoming slot - clearing charge slot registers");
             CosyStep::ClearPreload {
                 writes: clear_cosy_slot_registers(i.device_type),
             }
         }
+    }
+}
+
+/// The preload of `slot`: armed unless it overlaps one of HEM's own export
+/// windows, which outrank Cosy (issue #289) and which an armed slot would cut
+/// into at the window's open, before HEM's poll could stop it.
+fn preload_writes(i: &CosyInputs<'_>, slot: &CosySlot) -> Vec<RegisterWrite> {
+    let overlaps_export = (0..24 * 60).any(|minute| {
+        slot.contains_minutes(minute)
+            && crate::inverter::state_machines::export_window_contains(i.export_windows, minute)
+    });
+    if overlaps_export {
+        tracing::info!(
+            "Cosy: {} overlaps the Timed Export schedule - preloading it with charging off",
+            describe(slot)
+        );
+    }
+    cosy_slot_register_writes(slot, i.device_type, false, !overlaps_export)
+}
+
+/// Cosy is off but left a window armed in slot 1 (issue #554): clear it while
+/// slot 1 still reads as that window, forget it once it has gone (cleared, or
+/// someone else's window written since, which is theirs and stays), and wait
+/// while another HEM feature holds slot 1 this poll.
+fn plan_disabled_preload(i: &CosyInputs<'_>) -> CosyStep {
+    let (Some(preloaded), Some(read)) = (i.last_preloaded, &i.current_charge_slot) else {
+        return CosyStep::Idle;
+    };
+    // Any of Cosy's own windows counts, as for the read-back check: the
+    // portal can put back an earlier (armed) one.
+    if times_match(read, preloaded) || (read.is_configured() && preload_is_gone(read, i.slots)) {
+        tracing::info!(
+            "Cosy: switched off - clearing the preloaded slot {}",
+            describe(preloaded)
+        );
+        CosyStep::ClearPreload {
+            writes: clear_cosy_slot_registers(i.device_type),
+        }
+    } else {
+        tracing::info!(
+            "Cosy: switched off - the preloaded slot {} has gone (slot 1 reads {}), nothing to clear",
+            describe(preloaded),
+            describe_schedule(read)
+        );
+        CosyStep::ForgetPreload
+    }
+}
+
+/// Remember `slot` as the preloaded window, in memory and on disk.
+fn set_preloaded(last_preloaded: &mut Option<CosySlot>, slot: Option<CosySlot>) {
+    if *last_preloaded != slot {
+        crate::inverter::state_machines::persist_cosy_preloaded(slot.clone());
+        *last_preloaded = slot;
     }
 }
 
@@ -381,11 +459,12 @@ pub(crate) async fn run_cosy_step<W: RegisterWriteExecutor>(
     state: &Arc<AppState>,
     writer: &mut W,
     arbiter: &mut DischargeControlArbiter,
-    last_preloaded: &mut Option<usize>,
+    last_preloaded: &mut Option<CosySlot>,
     write_gap: Duration,
 ) {
     match step {
         CosyStep::Idle => {}
+        CosyStep::ForgetPreload => set_preloaded(last_preloaded, None),
         CosyStep::Enter { writes } => {
             if !request_writes(&writes, arbiter) {
                 return;
@@ -394,7 +473,7 @@ pub(crate) async fn run_cosy_step<W: RegisterWriteExecutor>(
                 *state.cosy_active.lock().await = true;
                 persist_cosy_active(true);
                 // The preloaded slot is now the active one.
-                *last_preloaded = None;
+                set_preloaded(last_preloaded, None);
             } else {
                 tracing::warn!("Cosy: enter writes failed - will retry on next poll");
             }
@@ -424,25 +503,54 @@ pub(crate) async fn run_cosy_step<W: RegisterWriteExecutor>(
             if execute_register_writes(writer, &writes, "Cosy exit", write_gap).await {
                 *state.cosy_active.lock().await = false;
                 persist_cosy_active(false);
-                *last_preloaded = next_preloaded;
+                set_preloaded(last_preloaded, next_preloaded);
             } else {
                 tracing::warn!("Cosy: exit writes failed - will retry on next poll");
             }
         }
-        CosyStep::Preload { slot_index, writes } => {
+        CosyStep::Preload { slot, writes, .. } => {
             if request_writes(&writes, arbiter)
                 && execute_register_writes(writer, &writes, "Cosy preload", write_gap).await
             {
-                *last_preloaded = Some(slot_index);
+                set_preloaded(last_preloaded, Some(slot));
             }
         }
         CosyStep::ClearPreload { writes } => {
             if request_writes(&writes, arbiter)
                 && execute_register_writes(writer, &writes, "Cosy clear", write_gap).await
             {
-                *last_preloaded = None;
+                set_preloaded(last_preloaded, None);
             }
         }
+    }
+}
+
+/// Cosy is off while a hard override holds the domain: apply only a clear
+/// or forget of its armed preload.
+/// Force and calibration are left alone: both set HR 96 themselves and put it
+/// back afterwards. Anything else (an exit, a preload) waits for the blocker
+/// to go.
+pub(crate) async fn run_disabled_cleanup<W: RegisterWriteExecutor>(
+    step: CosyStep,
+    arbiter: DischargeControlArbiter,
+    writer: &mut W,
+    last_preloaded: &mut Option<CosySlot>,
+    write_gap: Duration,
+) {
+    if matches!(
+        hard_blocker(arbiter),
+        Some(DischargeControlOwner::ManualForce | DischargeControlOwner::Calibration)
+    ) {
+        return;
+    }
+    match step {
+        CosyStep::ClearPreload { writes } => {
+            if execute_register_writes(writer, &writes, "Cosy clear", write_gap).await {
+                set_preloaded(last_preloaded, None);
+            }
+        }
+        CosyStep::ForgetPreload => set_preloaded(last_preloaded, None),
+        _ => {}
     }
 }
 
@@ -697,6 +805,11 @@ mod tests {
         ]
     }
 
+    /// Window `index` of [`cosy_slots`], as remembered once preloaded.
+    fn pre(index: usize) -> Option<CosySlot> {
+        Some(cosy_slots()[index].clone())
+    }
+
     fn at(h: u16, m: u16) -> u16 {
         h * 60 + m
     }
@@ -706,12 +819,13 @@ mod tests {
         enabled: bool,
         now: u16,
         active: bool,
-        preloaded: Option<usize>,
+        preloaded: Option<CosySlot>,
         te_owns: bool,
         other_export: Option<ScheduleSlot>,
         read_slot: Option<ScheduleSlot>,
         mismatch_logged: bool,
         device: DeviceType,
+        export_windows: Vec<ScheduleSlot>,
     }
 
     impl Scenario {
@@ -727,6 +841,7 @@ mod tests {
                 read_slot: None,
                 mismatch_logged: false,
                 device: DeviceType::Gen2Hybrid,
+                export_windows: Vec::new(),
             }
         }
         fn plan(&self) -> CosyStep {
@@ -735,12 +850,13 @@ mod tests {
                 slots: &self.slots,
                 now_minutes: self.now,
                 cosy_active: self.active,
-                last_preloaded: self.preloaded,
+                last_preloaded: self.preloaded.as_ref(),
                 timed_export_owns_discharge: self.te_owns,
                 other_export: self.other_export.clone(),
                 current_charge_slot: self.read_slot.clone(),
                 preload_mismatch_logged: self.mismatch_logged,
                 device_type: self.device,
+                export_windows: &self.export_windows,
             })
         }
     }
@@ -848,7 +964,7 @@ mod tests {
 
     // ---- exiting -------------------------------------------------------------
 
-    fn exit_of(s: &Scenario) -> (Vec<(u16, u16)>, Option<usize>) {
+    fn exit_of(s: &Scenario) -> (Vec<(u16, u16)>, Option<CosySlot>) {
         match s.plan() {
             CosyStep::Exit {
                 writes,
@@ -868,11 +984,12 @@ mod tests {
         assert!(writes.contains(&(27, 1)), "Eco: {writes:?}");
         assert!(writes.contains(&(59, 0)), "discharge off: {writes:?}");
         assert!(writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)));
+        let pos = |r: (u16, u16)| writes.iter().position(|w| *w == r).unwrap();
         assert!(
-            !writes.contains(&(96, 1)),
-            "the preloaded slot must not enable charging: {writes:?}"
+            pos((95, 1600)) < pos((96, 1)),
+            "charging goes back on only once the next window's times are in: {writes:?}"
         );
-        assert_eq!(next, Some(1));
+        assert_eq!(next, pre(1));
     }
 
     #[test]
@@ -942,7 +1059,7 @@ mod tests {
             writes.contains(&(94, 2200)) && writes.contains(&(95, 0)),
             "the next slot is still preloaded: {writes:?}"
         );
-        assert_eq!(next, Some(2));
+        assert_eq!(next, pre(2));
     }
 
     #[test]
@@ -1006,7 +1123,7 @@ mod tests {
             writes.contains(&(94, 2200)) && writes.contains(&(95, 0)),
             "the next slot is still preloaded: {writes:?}"
         );
-        assert_eq!(next, Some(1));
+        assert_eq!(next, Some(s.slots[1].clone()));
     }
 
     #[test]
@@ -1079,31 +1196,30 @@ mod tests {
     fn idle_preloads_the_next_slot_once() {
         let mut s = Scenario::new(at(8, 0));
         let step = s.plan();
-        let CosyStep::Preload { slot_index, writes } = step else {
+        let CosyStep::Preload { slot, writes } = step else {
             panic!("expected Preload, got {step:?}");
         };
-        assert_eq!(slot_index, 1);
+        assert_eq!(slot, cosy_slots()[1]);
         let writes = regs(&writes);
         assert!(writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)));
-        assert!(!writes.contains(&(96, 1)), "charge stays off: {writes:?}");
 
         // Once preloaded, the same next slot is not rewritten.
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
 
     #[test]
     fn idle_repreloads_when_the_next_slot_changes() {
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(0); // the morning slot was loaded; now 13:00 is next
-        assert!(matches!(s.plan(), CosyStep::Preload { slot_index: 1, .. }));
+        s.preloaded = pre(0); // the morning slot was loaded; now 13:00 is next
+        assert!(matches!(s.plan(), CosyStep::Preload { slot, .. } if slot == cosy_slots()[1]));
     }
 
     #[test]
     fn the_next_slot_wraps_past_midnight() {
         // 23:59 is in the 22:00-00:00 slot; at 00:00 the next one is 04:00.
         let s = Scenario::new(at(0, 0));
-        assert!(matches!(s.plan(), CosyStep::Preload { slot_index: 0, .. }));
+        assert!(matches!(s.plan(), CosyStep::Preload { slot, .. } if slot == cosy_slots()[0]));
     }
 
     #[test]
@@ -1124,7 +1240,7 @@ mod tests {
     fn idle_clears_a_preloaded_slot_that_no_longer_exists() {
         let mut s = Scenario::new(at(8, 0));
         s.slots = vec![slot(4, 0, 7, 0, false)];
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         let step = s.plan();
         let CosyStep::ClearPreload { writes } = step else {
             panic!("expected ClearPreload, got {step:?}");
@@ -1141,13 +1257,13 @@ mod tests {
         // preloaded the next one (issue #501): Cosy's own slot, so it is a
         // lost preload.
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = Some(schedule_slot(4, 0, 7, 0));
         let step = s.plan();
-        let CosyStep::Preload { slot_index, writes } = step else {
+        let CosyStep::Preload { slot, writes } = step else {
             panic!("expected Preload, got {step:?}");
         };
-        assert_eq!(slot_index, 1);
+        assert_eq!(slot, cosy_slots()[1]);
         let writes = regs(&writes);
         assert!(
             writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)),
@@ -1161,7 +1277,7 @@ mod tests {
         // Charge; rewriting Cosy's next slot over it would undo that write one
         // poll later. A window that is none of Cosy's own is theirs.
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = Some(schedule_slot(0, 30, 5, 30));
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
@@ -1169,25 +1285,25 @@ mod tests {
     #[test]
     fn a_cleared_preload_is_written_again() {
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = Some(ScheduleSlot::default());
-        assert!(matches!(s.plan(), CosyStep::Preload { slot_index: 1, .. }));
+        assert!(matches!(s.plan(), CosyStep::Preload { slot, .. } if slot == cosy_slots()[1]));
     }
 
     #[test]
     fn a_preload_that_reads_back_correctly_does_nothing() {
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = Some(schedule_slot(13, 0, 16, 0));
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
 
     #[test]
     fn the_read_back_compares_only_the_times_cosy_wrote() {
-        // A preload writes the slot times and leaves charge off, so the
-        // read-back's enable flag and target SOC are not Cosy's to check.
+        // The read-back judges a preload by its window alone: the enable
+        // flag and target SOC are not Cosy's to check.
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         let mut read = schedule_slot(13, 0, 16, 0);
         read.enabled = false;
         read.target_soc = 4;
@@ -1204,11 +1320,191 @@ mod tests {
     }
 
     #[test]
-    fn the_read_back_is_not_checked_with_cosy_off() {
+    fn a_preload_gone_when_cosy_is_switched_off_is_forgotten_not_rewritten() {
         let mut s = Scenario::new(at(8, 0));
         s.enabled = false;
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = Some(ScheduleSlot::default());
+        assert!(matches!(s.plan(), CosyStep::ForgetPreload));
+    }
+
+    // ---- an armed preload (issue #554) ----------------------------------------
+
+    /// The registers of the Preload step `s` plans.
+    fn preload_writes(s: &Scenario) -> Vec<(u16, u16)> {
+        match s.plan() {
+            CosyStep::Preload { writes, .. } => regs(&writes),
+            other => panic!("expected Preload, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_preload_switches_charging_on_so_the_inverter_charges_without_hem() {
+        // HEM lost the network at 01:45 and the 04:00 window never charged
+        // because the preloaded slot had charging off (issue #554).
+        let writes = preload_writes(&Scenario::new(at(8, 0)));
+        assert!(
+            writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)),
+            "{writes:?}"
+        );
+        assert_eq!(
+            writes.last(),
+            Some(&(96, 1)),
+            "charging on, last: {writes:?}"
+        );
+        assert!(
+            writes.contains(&(20, 0)),
+            "the charge target flag stays off between windows: {writes:?}"
+        );
+        assert!(!writes.contains(&(20, 1)), "{writes:?}");
+    }
+
+    #[test]
+    fn a_preload_carries_the_target_where_the_model_honours_it_without_the_flag() {
+        let mut s = Scenario::new(at(8, 0));
+        s.slots[1].target_soc = 80;
+        s.device = DeviceType::Gen3Hybrid;
+        let writes = preload_writes(&s);
+        assert!(writes.contains(&(116, 80)), "global target: {writes:?}");
+        assert!(
+            writes.contains(&(242, 80)),
+            "slot 1's own target: {writes:?}"
+        );
+
+        s.device = DeviceType::Gen2Hybrid;
+        let writes = preload_writes(&s);
+        assert!(
+            !writes.iter().any(|(r, _)| *r == 116 || *r == 242),
+            "a Gen 2 needs HR 20 for the target, so it isn't sent early: {writes:?}"
+        );
+    }
+
+    #[test]
+    fn a_preload_switches_charging_off_before_it_touches_the_window() {
+        // Review of #554: slot 1 may already hold an armed preload. A batch
+        // that stops after HR 94 must not leave a half-new window armed.
+        let writes = preload_writes(&Scenario::new(at(8, 0)));
+        let pos = |r: (u16, u16)| writes.iter().position(|w| *w == r).unwrap();
+        assert_eq!(writes.first(), Some(&(96, 0)), "{writes:?}");
+        assert!(pos((96, 0)) < pos((94, 1300)), "{writes:?}");
+    }
+
+    #[test]
+    fn a_window_overlapping_hems_export_schedule_is_preloaded_unarmed() {
+        // Timed Export outranks Cosy (issue #289): an armed preload would
+        // start charging at the window's open, before HEM's poll can stop it.
+        let mut s = Scenario::new(at(8, 0));
+        s.export_windows = vec![schedule_slot(15, 0, 17, 0)];
+        let writes = preload_writes(&s);
+        assert!(
+            writes.contains(&(94, 1300)) && writes.contains(&(95, 1600)),
+            "{writes:?}"
+        );
+        assert!(!writes.contains(&(96, 1)), "not armed: {writes:?}");
+    }
+
+    #[test]
+    fn an_export_window_that_doesnt_touch_the_cosy_window_keeps_it_armed() {
+        let mut s = Scenario::new(at(8, 0));
+        s.export_windows = vec![schedule_slot(16, 0, 19, 0)];
+        assert_eq!(preload_writes(&s).last(), Some(&(96, 1)));
+    }
+
+    #[test]
+    fn an_export_window_across_midnight_is_seen_overlapping() {
+        // 22:00-00:00 Cosy against a 23:30-00:30 export.
+        let mut s = Scenario::new(at(20, 0));
+        s.export_windows = vec![schedule_slot(23, 30, 0, 30)];
+        assert!(!preload_writes(&s).contains(&(96, 1)));
+    }
+
+    #[test]
+    fn with_cosy_off_any_of_its_own_windows_in_slot_one_is_cleared() {
+        // Review of #554: the portal can put back an earlier (armed) Cosy
+        // window; it is still Cosy's, so it comes out.
+        let mut s = Scenario::new(at(8, 0));
+        s.enabled = false;
+        s.preloaded = pre(1);
+        s.read_slot = Some(schedule_slot(4, 0, 7, 0));
+        assert!(matches!(s.plan(), CosyStep::ClearPreload { .. }));
+    }
+
+    #[test]
+    fn a_three_phase_preload_still_writes_only_the_times() {
+        let mut s = Scenario::new(at(8, 0));
+        s.device = DeviceType::ThreePhase;
+        let writes = preload_writes(&s);
+        assert!(
+            !writes.iter().any(|(r, _)| *r == 96 || *r == 20),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn the_preload_after_a_window_ends_switches_charging_back_on() {
+        let mut s = Scenario::new(at(8, 0));
+        s.active = true;
+        let (writes, _) = exit_of(&s);
+        assert_eq!(writes.last(), Some(&(96, 1)), "{writes:?}");
+    }
+
+    #[test]
+    fn an_edited_window_is_preloaded_again() {
+        // 13:00-16:00 was preloaded, then moved to 14:00-16:00 in the list's
+        // same place: the inverter must not charge at the old time.
+        let mut s = Scenario::new(at(8, 0));
+        s.preloaded = pre(1);
+        s.slots[1] = slot(14, 0, 16, 0, true);
+        s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+        let writes = preload_writes(&s);
+        assert!(
+            writes.contains(&(94, 1400)) && writes.contains(&(95, 1600)),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn a_new_target_for_the_next_window_is_preloaded_again() {
+        let mut s = Scenario::new(at(8, 0));
+        s.device = DeviceType::Gen3Hybrid;
+        s.preloaded = pre(1);
+        s.slots[1].target_soc = 70;
+        s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+        assert!(preload_writes(&s).contains(&(116, 70)));
+    }
+
+    #[test]
+    fn switching_cosy_off_between_windows_clears_the_armed_preload() {
+        let mut s = Scenario::new(at(8, 0));
+        s.enabled = false;
+        s.preloaded = pre(1);
+        s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+        let step = s.plan();
+        let CosyStep::ClearPreload { writes } = step else {
+            panic!("expected ClearPreload, got {step:?}");
+        };
+        let writes = regs(&writes);
+        assert!(
+            writes.contains(&(94, 0)) && writes.contains(&(95, 0)) && writes.contains(&(96, 0)),
+            "{writes:?}"
+        );
+    }
+
+    #[test]
+    fn switching_cosy_off_leaves_a_window_someone_else_wrote_since() {
+        let mut s = Scenario::new(at(8, 0));
+        s.enabled = false;
+        s.preloaded = pre(1);
+        s.read_slot = Some(schedule_slot(0, 30, 5, 30));
+        assert!(matches!(s.plan(), CosyStep::ForgetPreload));
+    }
+
+    #[test]
+    fn switching_cosy_off_waits_while_another_feature_holds_slot_one() {
+        let mut s = Scenario::new(at(8, 0));
+        s.enabled = false;
+        s.preloaded = pre(1);
+        s.read_slot = None;
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
 
@@ -1218,7 +1514,7 @@ mod tests {
         // is using slot 1 this poll: a different window is theirs, not a
         // lost Cosy preload.
         let mut s = Scenario::new(at(8, 0));
-        s.preloaded = Some(1);
+        s.preloaded = pre(1);
         s.read_slot = None;
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
@@ -1246,7 +1542,7 @@ mod tests {
         state: Arc<AppState>,
         writer: Recorder,
         arbiter: DischargeControlArbiter,
-        preloaded: Option<usize>,
+        preloaded: Option<CosySlot>,
     }
 
     impl Rig {
@@ -1276,7 +1572,7 @@ mod tests {
         async fn plan_at(&self, minute: u16) -> CosyStep {
             let mut s = Scenario::new(minute);
             s.active = self.active().await;
-            s.preloaded = self.preloaded;
+            s.preloaded = self.preloaded.clone();
             s.plan()
         }
     }
@@ -1295,7 +1591,7 @@ mod tests {
     async fn a_successful_enter_marks_cosy_active_and_persists_it() {
         with_isolated_config_dir_async(|| async {
             let mut rig = Rig::new();
-            rig.preloaded = Some(0);
+            rig.preloaded = pre(0);
             rig.run(enter_step()).await;
             assert!(rig.active().await);
             assert!(
@@ -1319,12 +1615,12 @@ mod tests {
     async fn a_failed_enter_changes_no_state_so_the_next_poll_retries() {
         with_isolated_config_dir_async(|| async {
             let mut rig = Rig::new();
-            rig.preloaded = Some(0);
+            rig.preloaded = pre(0);
             rig.writer.fail_at = Some(2);
             rig.run(enter_step()).await;
             assert!(!rig.active().await);
             assert!(!crate::settings::Settings::load().cosy_active_persisted);
-            assert_eq!(rig.preloaded, Some(0));
+            assert_eq!(rig.preloaded, pre(0));
             assert_eq!(rig.writer.sent.len(), 2, "stops at the first failure");
         })
         .await;
@@ -1372,7 +1668,7 @@ mod tests {
             rig.run(exit_step()).await;
             assert!(!rig.active().await);
             assert!(!crate::settings::Settings::load().cosy_active_persisted);
-            assert_eq!(rig.preloaded, Some(1));
+            assert_eq!(rig.preloaded, pre(1));
             assert!(rig.writer.sent.contains(&(96, 0)));
         })
         .await;
@@ -1383,11 +1679,11 @@ mod tests {
         with_isolated_config_dir_async(|| async {
             let mut rig = Rig::new();
             *rig.state.cosy_active.lock().await = true;
-            rig.preloaded = Some(0);
+            rig.preloaded = pre(0);
             rig.writer.fail_at = Some(1);
             rig.run(exit_step()).await;
             assert!(rig.active().await, "must still be flagged active");
-            assert_eq!(rig.preloaded, Some(0));
+            assert_eq!(rig.preloaded, pre(0));
         })
         .await;
     }
@@ -1397,7 +1693,7 @@ mod tests {
         with_isolated_config_dir_async(|| async {
             let mut ok = Rig::new();
             ok.run(Scenario::new(at(8, 0)).plan()).await;
-            assert_eq!(ok.preloaded, Some(1));
+            assert_eq!(ok.preloaded, pre(1));
             assert!(!ok.active().await, "a preload never activates charging");
 
             let mut failed = Rig::new();
@@ -1413,17 +1709,18 @@ mod tests {
         with_isolated_config_dir_async(|| async {
             let mut rig = Rig::new();
             rig.run(Scenario::new(at(8, 0)).plan()).await;
-            assert_eq!(rig.preloaded, Some(1));
-            assert_eq!(rig.writer.sent, [(94, 1300), (95, 1600)]);
+            assert_eq!(rig.preloaded, pre(1));
+            let first = rig.writer.sent.clone();
+            assert_eq!(&first[..3], [(96, 0), (94, 1300), (95, 1600)]);
 
             // The next poll reads a slot 1 that isn't the one just written.
             let mut s = Scenario::new(at(8, 1));
-            s.preloaded = rig.preloaded;
+            s.preloaded = rig.preloaded.clone();
             s.read_slot = Some(ScheduleSlot::default());
             rig.run(s.plan()).await;
             assert_eq!(
                 rig.writer.sent,
-                [(94, 1300), (95, 1600), (94, 1300), (95, 1600)],
+                [first.clone(), first].concat(),
                 "the preload is rewritten, not forgotten"
             );
         })
@@ -1436,19 +1733,138 @@ mod tests {
             let step = || {
                 let mut s = Scenario::new(at(8, 0));
                 s.slots = vec![slot(4, 0, 7, 0, false)];
-                s.preloaded = Some(1);
+                s.preloaded = pre(1);
                 s.plan()
             };
             let mut ok = Rig::new();
-            ok.preloaded = Some(1);
+            ok.preloaded = pre(1);
             ok.run(step()).await;
             assert_eq!(ok.preloaded, None);
 
             let mut failed = Rig::new();
-            failed.preloaded = Some(1);
+            failed.preloaded = pre(1);
             failed.writer.fail_at = Some(0);
             failed.run(step()).await;
-            assert_eq!(failed.preloaded, Some(1));
+            assert_eq!(failed.preloaded, pre(1));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_preloaded_window_is_kept_on_disk_so_a_restart_can_still_clear_it() {
+        // Cosy switched off while HEM couldn't reach the inverter: after a
+        // restart HEM must still know the armed preload is its own.
+        with_isolated_config_dir_async(|| async {
+            let mut rig = Rig::new();
+            rig.run(Scenario::new(at(8, 0)).plan()).await;
+            assert_eq!(
+                crate::settings::Settings::load().cosy_preloaded_slot,
+                pre(1)
+            );
+
+            let mut s = Scenario::new(at(8, 5));
+            s.enabled = false;
+            s.preloaded = crate::settings::Settings::load().cosy_preloaded_slot;
+            s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+            rig.run(s.plan()).await;
+            assert_eq!(rig.preloaded, None);
+            assert_eq!(crate::settings::Settings::load().cosy_preloaded_slot, None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_preload_writes_nothing_and_forgets_it_on_disk() {
+        with_isolated_config_dir_async(|| async {
+            let mut rig = Rig::new();
+            rig.run(Scenario::new(at(8, 0)).plan()).await;
+            let sent = rig.writer.sent.len();
+            rig.run(CosyStep::ForgetPreload).await;
+            assert_eq!(rig.writer.sent.len(), sent);
+            assert_eq!(rig.preloaded, None);
+            assert_eq!(crate::settings::Settings::load().cosy_preloaded_slot, None);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cosy_switched_off_under_a_pause_still_takes_its_window_out() {
+        // Review of #554: a long pause holds the domain, so Cosy's own steps
+        // are skipped; the armed window must not keep charging every day.
+        with_isolated_config_dir_async(|| async {
+            for owner in [
+                DischargeControlOwner::ExplicitPause,
+                DischargeControlOwner::DispatchHold,
+                DischargeControlOwner::Safety,
+            ] {
+                let mut rig = Rig::new();
+                rig.preloaded = pre(1);
+                rig.arbiter.request(owner);
+                let mut s = Scenario::new(at(8, 0));
+                s.enabled = false;
+                s.preloaded = pre(1);
+                s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+                run_disabled_cleanup(
+                    s.plan(),
+                    rig.arbiter,
+                    &mut rig.writer,
+                    &mut rig.preloaded,
+                    Duration::ZERO,
+                )
+                .await;
+                assert!(rig.writer.sent.contains(&(96, 0)), "{owner:?}");
+                assert_eq!(rig.preloaded, None, "{owner:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_cosy_off_cleanup_leaves_force_and_calibration_alone() {
+        // Both set HR 96 themselves and put it back afterwards.
+        with_isolated_config_dir_async(|| async {
+            for owner in [
+                DischargeControlOwner::ManualForce,
+                DischargeControlOwner::Calibration,
+            ] {
+                let mut rig = Rig::new();
+                rig.preloaded = pre(1);
+                rig.arbiter.request(owner);
+                let mut s = Scenario::new(at(8, 0));
+                s.enabled = false;
+                s.preloaded = pre(1);
+                s.read_slot = Some(schedule_slot(13, 0, 16, 0));
+                run_disabled_cleanup(
+                    s.plan(),
+                    rig.arbiter,
+                    &mut rig.writer,
+                    &mut rig.preloaded,
+                    Duration::ZERO,
+                )
+                .await;
+                assert!(rig.writer.sent.is_empty(), "{owner:?}");
+                assert_eq!(rig.preloaded, pre(1), "{owner:?}");
+            }
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn the_cosy_off_cleanup_runs_nothing_else() {
+        // Only the clear and the forget: an exit or a preload waits for the
+        // blocker to go.
+        with_isolated_config_dir_async(|| async {
+            let mut rig = Rig::new();
+            rig.arbiter.request(DischargeControlOwner::ExplicitPause);
+            run_disabled_cleanup(
+                Scenario::new(at(8, 0)).plan(),
+                rig.arbiter,
+                &mut rig.writer,
+                &mut rig.preloaded,
+                Duration::ZERO,
+            )
+            .await;
+            assert!(rig.writer.sent.is_empty());
         })
         .await;
     }
@@ -1457,10 +1873,10 @@ mod tests {
     async fn an_idle_step_touches_nothing() {
         with_isolated_config_dir_async(|| async {
             let mut rig = Rig::new();
-            rig.preloaded = Some(1);
+            rig.preloaded = pre(1);
             rig.run(CosyStep::Idle).await;
             assert!(rig.writer.sent.is_empty());
-            assert_eq!(rig.preloaded, Some(1));
+            assert_eq!(rig.preloaded, pre(1));
             assert_eq!(rig.arbiter.selected_owner(), None);
         })
         .await;
@@ -1475,7 +1891,7 @@ mod tests {
             // 03:00: the morning slot gets preloaded.
             let step = rig.plan_at(at(3, 0)).await;
             rig.run(step).await;
-            assert_eq!(rig.preloaded, Some(0));
+            assert_eq!(rig.preloaded, pre(0));
             // 03:01: nothing more to do.
             let step = rig.plan_at(at(3, 1)).await;
             assert!(matches!(step, CosyStep::Idle));
@@ -1490,7 +1906,7 @@ mod tests {
             let step = rig.plan_at(at(7, 0)).await;
             rig.run(step).await;
             assert!(!rig.active().await);
-            assert_eq!(rig.preloaded, Some(1));
+            assert_eq!(rig.preloaded, pre(1));
             // 07:01: settled.
             let step = rig.plan_at(at(7, 1)).await;
             assert!(matches!(step, CosyStep::Idle));
@@ -1611,6 +2027,34 @@ mod tests {
         assert!(matches!(s.plan(), CosyStep::Idle));
     }
 
+    #[test]
+    fn an_armed_preload_is_taken_out_while_timed_export_owns_its_window() {
+        // The preload is armed (issue #554), so the inverter would start the
+        // window by itself; Timed Export still outranks it (issue #289).
+        let mut s = Scenario::new(at(4, 30));
+        s.te_owns = true;
+        s.preloaded = pre(0);
+        let step = s.plan();
+        let CosyStep::ClearPreload { writes } = step else {
+            panic!("expected ClearPreload, got {step:?}");
+        };
+        assert!(regs(&writes).contains(&(96, 0)), "{:?}", regs(&writes));
+
+        // Once taken out, Cosy waits; it enters when the export lets go.
+        s.preloaded = None;
+        assert!(matches!(s.plan(), CosyStep::Idle));
+        s.te_owns = false;
+        assert!(matches!(s.plan(), CosyStep::Enter { .. }));
+    }
+
+    #[test]
+    fn another_windows_preload_is_left_while_timed_export_owns_this_one() {
+        let mut s = Scenario::new(at(4, 30));
+        s.te_owns = true;
+        s.preloaded = pre(1);
+        assert!(matches!(s.plan(), CosyStep::Idle));
+    }
+
     #[tokio::test]
     async fn enter_proceeds_when_only_a_manual_mode_or_a_timed_export_claim_holds_the_domain() {
         // The reporter's night: an export set up in the portal. The charge
@@ -1709,10 +2153,10 @@ mod tests {
 
             let mut rig = Rig::new();
             rig.arbiter.request(DischargeControlOwner::TimedExport);
-            rig.preloaded = Some(0);
+            rig.preloaded = pre(0);
             let mut s = Scenario::new(at(8, 0));
             s.slots = Vec::new();
-            s.preloaded = Some(0);
+            s.preloaded = pre(0);
             rig.run(s.plan()).await; // ClearPreload
             assert!(!rig.writer.sent.is_empty());
             assert_eq!(rig.preloaded, None);

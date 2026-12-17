@@ -4376,10 +4376,16 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                 // battery for the rest of the TCP session.
                 let mut hv_stacks = crate::inverter::battery_reads::HvStacks::default();
 
-                // Tracks which Cosy slot index was last preloaded into the
-                // inverter's charge slot registers. Only re-writes when the
-                // "next upcoming slot" changes (e.g. after a slot ends).
-                let mut cosy_last_preloaded_slot: Option<usize> = None;
+                // The Cosy window last preloaded into the inverter's charge
+                // slot registers. Only re-writes when the next upcoming window
+                // changes (a slot ends, or the windows are edited).
+                // Seeded from disk (issue #554): the preload is armed, so Cosy
+                // switched off while HEM was away must still be able to take
+                // it back out.
+                let mut cosy_last_preloaded_slot: Option<crate::settings::CosySlot> =
+                    crate::settings::Settings::load_async()
+                        .await
+                        .cosy_preloaded_slot;
                 // Whether the last read-back mismatch was already logged; a
                 // repeated mismatch then only logs at debug.
                 let mut cosy_preload_mismatch_logged = false;
@@ -6030,7 +6036,14 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                     }
                                     None => {}
                                 }
-                                if cosy_blocker.is_none() && reaches_battery {
+                                // Cosy switched off while a pause or limiter
+                                // holds the domain still takes its armed
+                                // preload out (issue #554), or the window
+                                // would charge every day until it lets go.
+                                let cosy_cleanup_only = cosy_blocker.is_some()
+                                    && !poll_settings.cosy_enabled
+                                    && cosy_last_preloaded_slot.is_some();
+                                if reaches_battery && (cosy_blocker.is_none() || cosy_cleanup_only) {
                                     let cosy_active = *state.cosy_active.lock().await;
                                     // HEM's own Plan still reading back from
                                     // slot 1 is the Planner's live plan, not a
@@ -6074,40 +6087,64 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                                             hem_owns_export,
                                             slot_one_owned_elsewhere,
                                         );
+                                    // HEM's own Timed Export windows: a Cosy
+                                    // window overlapping one is preloaded
+                                    // unarmed (issue #289 priority).
+                                    let cosy_export_windows: Vec<ScheduleSlot> = {
+                                        let config = state.timed_export_config.lock().await;
+                                        if config.schedule_enabled {
+                                            config.slots.clone()
+                                        } else {
+                                            Vec::new()
+                                        }
+                                    };
                                     let step = crate::inverter::cosy::plan_cosy_step(
                                         &crate::inverter::cosy::CosyInputs {
                                             enabled: poll_settings.cosy_enabled,
                                             slots: &poll_settings.cosy_slots,
                                             now_minutes: inverter_minute,
                                             cosy_active,
-                                            last_preloaded: cosy_last_preloaded_slot,
+                                            last_preloaded: cosy_last_preloaded_slot.as_ref(),
                                             timed_export_owns_discharge,
                                             other_export,
                                             current_charge_slot,
                                             preload_mismatch_logged: cosy_preload_mismatch_logged,
                                             device_type: snapshot.device_type,
+                                            export_windows: &cosy_export_windows,
                                         },
                                     );
-                                    // A Preload for an index that was already
+                                    // A Preload of the window that was already
                                     // remembered is the read-back repair, not a
                                     // first load: once it has been logged, the
                                     // next ones only log at debug (see
                                     // `CosyInputs::preload_mismatch_logged`).
                                     let read_back_rewrite = matches!(
                                         &step,
-                                        crate::inverter::cosy::CosyStep::Preload { slot_index, .. }
-                                            if cosy_last_preloaded_slot == Some(*slot_index)
+                                        crate::inverter::cosy::CosyStep::Preload { slot, .. }
+                                            if cosy_last_preloaded_slot.as_ref() == Some(slot)
                                     );
-                                    crate::inverter::cosy::run_cosy_step(
-                                        step,
-                                        &state,
-                                        &mut client,
-                                        &mut discharge_arbiter,
-                                        &mut cosy_last_preloaded_slot,
-                                        crate::inverter::cosy::COSY_WRITE_GAP,
-                                    )
-                                    .await;
-                                    cosy_preload_mismatch_logged = read_back_rewrite;
+                                    if cosy_blocker.is_none() {
+                                        crate::inverter::cosy::run_cosy_step(
+                                            step,
+                                            &state,
+                                            &mut client,
+                                            &mut discharge_arbiter,
+                                            &mut cosy_last_preloaded_slot,
+                                            crate::inverter::cosy::COSY_WRITE_GAP,
+                                        )
+                                        .await;
+                                        cosy_preload_mismatch_logged = read_back_rewrite;
+                                    } else {
+                                        crate::inverter::cosy::run_disabled_cleanup(
+                                            step,
+                                            discharge_arbiter,
+                                            &mut client,
+                                            &mut cosy_last_preloaded_slot,
+                                            crate::inverter::cosy::COSY_WRITE_GAP,
+                                        )
+                                        .await;
+                                        cosy_preload_mismatch_logged = false;
+                                    }
                                 } else {
                                     // Cosy didn't look at slot 1 this poll, so
                                     // the first mismatch after it resumes is

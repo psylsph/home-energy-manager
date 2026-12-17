@@ -4051,6 +4051,7 @@ mod tests {
             current_charge_slot: None,
             preload_mismatch_logged: false,
             device_type: DeviceType::Gen3Hybrid,
+            export_windows: &[],
         })
     }
 

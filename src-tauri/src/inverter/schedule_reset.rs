@@ -553,8 +553,12 @@ pub(crate) async fn hem_owns_schedule(
     {
         return Some("a pause or limiter");
     }
+    // Cosy keeps its next window armed in slot 1 between windows too (issue
+    // #554), so an enabled Cosy owns it, not only a running window.
     if *state.cosy_active.lock().await
-        || snapshot.is_some_and(|s| s.cosy_active || s.agile_active || s.dispatch_charge_active)
+        || snapshot.is_some_and(|s| {
+            s.cosy_active || s.cosy_enabled || s.agile_active || s.dispatch_charge_active
+        })
     {
         return Some("Cosy, Agile or a smart-charge top-up");
     }
@@ -1216,6 +1220,22 @@ mod tests {
         assert_eq!(
             hem_owns_schedule(&state, None).await,
             Some("Auto Winter Mode")
+        );
+    }
+
+    #[tokio::test]
+    async fn cosy_owns_the_schedule_between_its_windows_too() {
+        // Issue #554: between windows Cosy keeps the next one armed in slot 1.
+        // Adopting it would let a Restore put an armed Cosy window back after
+        // Cosy was switched off.
+        let state = Arc::new(AppState::new());
+        let snapshot = InverterSnapshot {
+            cosy_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            hem_owns_schedule(&state, Some(&snapshot)).await,
+            Some("Cosy, Agile or a smart-charge top-up")
         );
     }
 }

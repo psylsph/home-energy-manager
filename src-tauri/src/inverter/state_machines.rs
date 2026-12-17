@@ -1013,6 +1013,27 @@ pub(crate) fn persist_cosy_active(active: bool) {
     persist_cosy_active_sync(active);
 }
 
+/// Keep the preloaded Cosy window on disk (issue #554), so a restart still
+/// knows an armed slot 1 is Cosy's to take out when Cosy is off.
+pub(crate) fn persist_cosy_preloaded(slot: Option<crate::settings::CosySlot>) {
+    #[cfg(not(test))]
+    {
+        tokio::task::spawn_blocking(move || persist_cosy_preloaded_sync(slot));
+    }
+    #[cfg(test)]
+    persist_cosy_preloaded_sync(slot);
+}
+
+fn persist_cosy_preloaded_sync(slot: Option<crate::settings::CosySlot>) {
+    if let Err(e) = crate::settings::Settings::update(|s| {
+        if s.cosy_preloaded_slot != slot {
+            s.cosy_preloaded_slot = slot;
+        }
+    }) {
+        tracing::warn!("Failed to persist the preloaded Cosy window: {e}");
+    }
+}
+
 pub(crate) fn persist_cosy_active_sync(active: bool) {
     if let Err(e) = crate::settings::Settings::update(|s| {
         if s.cosy_active_persisted != active {
@@ -1037,15 +1058,24 @@ pub(crate) fn persist_cosy_active_sync(active: bool) {
 
 /// When `active` is true (slot is currently running), writes the slot times,
 /// enables charging, and sets the target SOC. When `active` is false (preloading
-/// the next slot), writes only the slot times so the inverter has them ready
-/// for when the slot starts - but does NOT enable charging.
+/// the next slot), writes the slot times and switches charging on, so the
+/// inverter charges in that window by itself if HEM can't reach it then (issue
+/// #554). Outside the window an armed slot does nothing. The charge target
+/// flag (HR 20) stays off between windows, so the target goes with the preload
+/// only where the model honours it without the flag; elsewhere a window HEM
+/// misses charges to full, the safe side of missing it.
 ///
-/// For three-phase models, uses the three-phase charge slot 1 registers.
+/// A preload starts by switching charging off, and `arm_preload` false (the
+/// window overlaps HEM's own export schedule) leaves it off.
+///
+/// For three-phase models, uses the three-phase charge slot 1 registers and
+/// preloads only the times (its enables are HR 1112/1123, not HR 96).
 /// For Gen3+ models, also writes the per-slot target SOC in the HR 240-299 block.
 pub(crate) fn cosy_slot_register_writes(
     slot: &crate::settings::CosySlot,
     device_type: DeviceType,
     active: bool,
+    arm_preload: bool,
 ) -> Vec<RegisterWrite> {
     let (Some(start), Some(end)) = (
         encode_hhmm(slot.start_hour, slot.start_minute),
@@ -1056,6 +1086,17 @@ pub(crate) fn cosy_slot_register_writes(
     };
 
     let mut writes = Vec::new();
+    let single_phase_preload = !active && !device_type.uses_three_phase_schedule_slots();
+
+    // Slot 1 may already hold an armed preload: charging goes off before the
+    // window changes, so a batch that stops partway never leaves a mix of the
+    // old and new windows armed.
+    if single_phase_preload {
+        writes.push(RegisterWrite {
+            address: HR_ENABLE_CHARGE,
+            value: 0,
+        });
+    }
 
     // Write slot times into the inverter's charge slot 1 registers.
     if device_type.uses_three_phase_schedule_slots() {
@@ -1103,6 +1144,32 @@ pub(crate) fn cosy_slot_register_writes(
         writes.push(RegisterWrite {
             address: HR_CHARGE_TARGET_SOC_1,
             value: slot.target_soc as u16,
+        });
+    }
+
+    if single_phase_preload && arm_preload {
+        if device_type.honours_charge_target_without_flag() {
+            writes.push(RegisterWrite {
+                address: HR_CHARGE_TARGET_SOC,
+                value: slot.target_soc as u16,
+            });
+        }
+        if device_type.uses_extended_schedule_slots() {
+            use crate::modbus::registers::HR_CHARGE_TARGET_SOC_1;
+            writes.push(RegisterWrite {
+                address: HR_CHARGE_TARGET_SOC_1,
+                value: slot.target_soc as u16,
+            });
+        }
+        writes.push(RegisterWrite {
+            address: HR_ENABLE_CHARGE_TARGET,
+            value: 0,
+        });
+        // Last, so charging is only switched on once the window's times and
+        // target are in: a batch that stops early never arms a stale window.
+        writes.push(RegisterWrite {
+            address: HR_ENABLE_CHARGE,
+            value: 1,
         });
     }
 
@@ -7720,7 +7787,7 @@ mod tests {
             end_minute: 30,
             target_soc: 100,
         };
-        let writes = cosy_slot_register_writes(&slot, DeviceType::Gen3Hybrid, true);
+        let writes = cosy_slot_register_writes(&slot, DeviceType::Gen3Hybrid, true, false);
         // 5 base writes + 1 extended-slot target SOC for Gen3+ = 6.
         // (Gen3+ writes HR_CHARGE_TARGET_SOC_1 alongside HR_CHARGE_TARGET_SOC.)
         assert_eq!(writes.len(), 6);
@@ -7767,7 +7834,7 @@ mod tests {
             end_minute: 0,
             target_soc: 100,
         };
-        let writes = cosy_slot_register_writes(&slot, DeviceType::Gen3Hybrid, true);
+        let writes = cosy_slot_register_writes(&slot, DeviceType::Gen3Hybrid, true, false);
 
         for failure_index in 0..2 {
             let failure_address = writes[failure_index].address;

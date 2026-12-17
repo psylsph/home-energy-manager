@@ -544,7 +544,7 @@ fn minutes_to_hhmm(minutes: u16) -> String {
 }
 
 /// A cosy charging slot stored locally (not written to inverter registers).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CosySlot {
     /// Whether the slot is enabled.
     pub enabled: bool,
@@ -1418,6 +1418,13 @@ pub struct Settings {
     /// slot, the normal state machine will fire CosyExit on the first poll.
     #[serde(default)]
     pub cosy_active_persisted: bool,
+
+    /// The Cosy window preloaded, with charging on, into charge slot 1 between
+    /// windows (issue #554). Kept on disk so Cosy switched off while HEM
+    /// couldn't reach the inverter, or across a restart, can still take its
+    /// own armed window back out rather than leave it charging every day.
+    #[serde(default)]
+    pub cosy_preloaded_slot: Option<CosySlot>,
 
     /// Persisted mirror of the in-memory `agile_state`, recorded whenever the
     /// Agile Octopus state machine transitions. Stored as a short string
@@ -2372,6 +2379,7 @@ impl Default for Settings {
             adaptive_charge_saved_limit: None,
             cosy_slots: (0..3).map(|_| CosySlot::default()).collect(),
             cosy_active_persisted: false,
+            cosy_preloaded_slot: None,
             agile_state_persisted: String::new(),
             hidden_panels: Vec::new(),
             alerts_config: AlertsConfig::default(),
@@ -3306,6 +3314,7 @@ mod tests {
             adaptive_charge_saved_limit: None,
             cosy_slots: vec![],
             cosy_active_persisted: false,
+            cosy_preloaded_slot: None,
             agile_state_persisted: "discharging".to_string(),
             hidden_panels: Vec::new(),
             alerts_config: AlertsConfig::default(),
@@ -4212,6 +4221,7 @@ mod tests {
             adaptive_charge_saved_limit: None,
             cosy_slots: vec![],
             cosy_active_persisted: false,
+            cosy_preloaded_slot: None,
             agile_state_persisted: String::new(),
             hidden_panels: Vec::new(),
             alerts_config: AlertsConfig::default(),
