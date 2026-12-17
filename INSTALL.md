@@ -198,22 +198,66 @@ This is the same root cause — the app isn't code-signed, so some security suit
 
 ### macOS
 
-1. Download the `.dmg` file from the [**Releases page**](https://github.com/psylsph/home-energy-manager/releases/latest)
-   - **Apple Silicon** (M1/M2/M3/M4): download the file with `aarch64` in the name
-   - **Intel**: download the file with `x64` in the name
-2. Open the `.dmg` and drag the app to your **Applications** folder
+The macOS app is built for **Apple Silicon** (M1 and later) only. On an Intel
+Mac, see [Intel Macs](#intel-macs) below.
+
+1. Download the file starting `macOS-Apple-Silicon-` from the [**Releases page**](https://github.com/psylsph/home-energy-manager/releases/latest)
+2. Open the `.dmg` and drag the app to your **Desktop**, not `/Applications`:
+   the app is only ad-hoc signed, and macOS 26.5 and later block that from
+   `/Applications`
 3. On first launch, either:
    - **Double-click `Launch.command`** inside the DMG window (auto-handles Gatekeeper), **or**
-   - **Right-click** the app in Applications → **Open** → **Open**
-4. After the first launch, you can open it normally from Launchpad or Spotlight
+   - **Right-click** the app on your Desktop → **Open** → **Open**
+4. After the first launch, you can open it normally by double-clicking it
 
 > **If the app loads but hangs / becomes unresponsive:** This is usually a macOS quarantine flag issue. Run this in Terminal and try again:
 >
 > ```bash
-> xattr -d com.apple.quarantine /Applications/Home\ Energy\ Manager.app
+> xattr -d com.apple.quarantine ~/Desktop/Home\ Energy\ Manager.app
 > ```
 >
 > If it still hangs, open **Console.app**, search for `Home Energy` in the crash logs, and [open an issue](https://github.com/psylsph/home-energy-manager/issues/new) with what you find.
+
+#### Intel Macs
+
+Home Energy Manager no longer ships a macOS download for Intel Macs. GitHub's
+Intel Mac build machines kept failing to turn up, so some releases went out
+without one, and Apple has stopped making Intel Macs. Releases up to
+**v1.34.0** still have their Intel download. If you have an Intel Mac, pick one
+of these, in order of preference:
+
+1. **Run it in Docker (recommended).** The Docker image runs natively on an
+   Intel Mac and gets every release. See [Docker on a Mac](#docker-on-a-mac).
+2. **Put Linux on the Mac.** An Intel Mac too old for current macOS makes a good
+   always-on box for HEM. See [Linux on an old Mac](#linux-on-an-old-mac).
+3. **Stay on v1.34.0.** Download `macOS-Intel-Home-Energy-Manager-v1.34.0.dmg`
+   from the [v1.34.0 release](https://github.com/psylsph/home-energy-manager/releases/tag/v1.34.0).
+   It won't get fixes or new features. Don't install it over settings and
+   history written by a newer version: an older version may not read what a
+   newer one saved, so copy `~/.givenergy-local/` somewhere safe first.
+4. **Build it yourself.** See [Building on macOS](#building-on-macos). You'll
+   need to rebuild for each new version, because the update banner can't
+   point you at an Intel download.
+
+### Linux on an old Mac
+
+Installing Debian, Ubuntu or Linux Mint on an old Intel Mac lets it run the
+normal x86_64 `.deb`, the [headless install](#running-headless-as-a-background-service)
+or [Docker](#option-2-docker), all fully supported.
+
+- **Back up `~/.givenergy-local/` before wiping macOS.** Copy it to a USB stick
+  or another computer; the steps in [Copying Settings to Another PC](#copying-settings-to-another-pc)
+  bring it across.
+- **Use a wired network connection if you can.** Some older Macs' Broadcom
+  Wi-Fi needs extra driver packages before it works.
+- **Macs with a T2 chip** (most 2018–2020 models) need the
+  [t2linux](https://t2linux.org) project's kernel for the keyboard, trackpad and
+  Wi-Fi to work. Older Macs generally install as they are.
+- To use it as a server you reach from a browser, follow
+  [Running Headless](#running-headless-as-a-background-service). The
+  [Raspberry Pi](#raspberry-pi-headless-server) steps show how to run it as a
+  service; on a Mac use the `amd64` `.deb` instead of `arm64`, and your own user
+  name where they say `pi`.
 
 ### Linux
 
@@ -703,6 +747,57 @@ You can move an existing Windows, macOS, or Linux desktop install into Docker wi
 
 After launching, check the inverter IP on the Settings page — if your Docker host is on a different network than your old machine, the address may need updating. Stop the old desktop install before starting the Docker container so both don't poll the same inverter at once.
 
+#### Docker on a Mac
+
+This is the recommended way to run HEM on an [Intel Mac](#intel-macs). The
+published image includes `linux/amd64`, which runs natively there, so the image
+and command are the same as everywhere else:
+
+```bash
+docker run -d --name givenergy-local --restart unless-stopped -p 7337:7337 \
+  -v home-energy-manager-data:/root/.givenergy-local psylsph/home-energy-manager:latest
+```
+
+Then open `http://localhost:7337`.
+
+**Moving from the Mac app?** Keep your settings and history by mounting the
+app's own folder instead of the named volume:
+
+```bash
+docker run -d --name givenergy-local --restart unless-stopped -p 7337:7337 \
+  -v ~/.givenergy-local:/root/.givenergy-local psylsph/home-energy-manager:latest
+```
+
+Before you start it, turn off **Start on Login** (Settings → App in the Mac app)
+and quit the app, so the two don't both talk to the inverter. See [Migrating from a desktop install to Docker](#migrating-from-a-desktop-install-to-docker)
+for more.
+
+- **Use `-p 7337:7337`, not `--network host`.** On a Mac, containers run inside
+  a Linux virtual machine, and publishing the port works with every Docker
+  setup. HEM only makes outgoing connections to the dongle, and those work fine
+  from inside the VM.
+- **Enter the dongle's IP address by hand.** The network scan will probably not
+  find your inverter, because it scans the VM's network rather than your home
+  network. Your router's device list shows the address.
+- **Keep the Mac on and awake.** Set Docker to start when you log in, and stop
+  the Mac sleeping (System Settings → Energy, or Energy Saver on older macOS).
+- **Docker Desktop is free for personal use**, but it only supports the current
+  macOS and the two before it. OrbStack needs macOS 14 or later.
+
+**On an older macOS**, use one of these instead. Neither has been tested with
+HEM on old macOS releases yet, so check their own requirements for the oldest
+version they support:
+
+- **[Colima](https://github.com/abiosoft/colima)** (free, open source, runs on
+  Intel Macs) gives you Docker without Docker Desktop. Install it with
+  `brew install colima docker`, or with MacPorts, which supports older macOS for
+  longer than Homebrew. Then run `colima start` and the same `docker run` as
+  above. To start it at login with Homebrew, run `brew services start colima`.
+- **A Linux virtual machine** in VirtualBox or UTM running Debian or Ubuntu.
+  Inside it, install the HEM `.deb`, the [headless install](#running-headless-as-a-background-service)
+  or Docker. Use **bridged** networking so the VM sits on your home network and
+  can find the inverter.
+
 ### Option 3: unRAID
 
 If you use unRAID, you can run Home Energy Manager as a Docker container:
@@ -1109,3 +1204,59 @@ cd src-tauri && cargo tauri dev
 The frontend must be built before the Rust binary — the server needs the `dist/` folder to serve the UI.
 
 See [DESIGN.md](./DESIGN.md) for full architecture documentation.
+
+### Building on macOS
+
+This is how to get a native app on an [Intel Mac](#intel-macs), or on any Mac
+if you'd rather build it yourself. It needs **macOS 11 or later** (Node.js 22,
+the oldest version the build supports, won't install on anything earlier) and a
+few GB of free disk space, and the first build takes a while. On an older Mac,
+use [Docker on a Mac](#docker-on-a-mac) instead.
+
+1. Install Apple's command-line tools, [Rust](https://rustup.rs) and
+   [Node.js](https://nodejs.org/en/download) 22 or later. Node.js 24 and later
+   need macOS 13.5, so on macOS 11–13.4 pick the Node.js 22 installer:
+
+   ```bash
+   xcode-select --install
+   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+   ```
+
+2. Get the source and check out a **release tag**, not `master`, which can hold
+   unfinished work. Pick the latest tag from the
+   [Releases page](https://github.com/psylsph/home-energy-manager/releases), for
+   example `v1.35.0`:
+
+   ```bash
+   git clone https://github.com/psylsph/home-energy-manager.git
+   cd home-energy-manager
+   git checkout v1.35.0
+   ```
+
+3. Build it:
+
+   ```bash
+   npm ci
+   npm run build
+   cargo install tauri-cli --locked
+   cargo tauri build --bundles app,dmg
+   ```
+
+4. The app is at `src-tauri/target/release/bundle/macos/Home Energy Manager.app`
+   and the disk image is in `src-tauri/target/release/bundle/dmg/`. Copy the app
+   to your **Desktop** or **Home folder**, not `/Applications`: the build is
+   only ad-hoc signed, and macOS 26.5 and later block that from `/Applications`.
+   If macOS refuses to open it (for example after copying it from another
+   machine), clear the quarantine flag:
+
+   ```bash
+   xattr -d com.apple.quarantine ~/Desktop/Home\ Energy\ Manager.app
+   ```
+
+   If it still refuses, go to **System Settings → Privacy & Security** and click
+   **Open Anyway**.
+
+**Updating:** the update banner tells you when a new version is out, but there's
+no Intel download to fetch, so repeat steps 2–4 with the new tag
+(`git fetch --tags`, then `git checkout` the new one). Your settings and history
+in `~/.givenergy-local/` are kept.

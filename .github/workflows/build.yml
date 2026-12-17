@@ -174,9 +174,9 @@ jobs:
             fi
           done
 
-  # publish-release waits for every entry of this matrix, so only platforms
-  # that must hold a release back belong here. macOS Intel is built by
-  # build-macos-intel below instead.
+  # publish-release waits for every entry of this matrix. Intel Macs were
+  # withdrawn in #543 (GitHub-hosted Intel runners kept stalling releases);
+  # the last Intel DMG is on v1.34.0.
   build:
     needs: verify-versions
     permissions:
@@ -199,22 +199,6 @@ jobs:
     with:
       runner: ${{ matrix.runner }}
       target: ${{ matrix.target }}
-
-  # macOS Intel is built, but it does not gate the release. GitHub-hosted
-  # capacity for the Intel image keeps dropping out, leaving this job queued
-  # for hours; as one of the gated matrix entries above that alone held the
-  # whole release in draft. Uploading late is safe — action-gh-release v3
-  # PATCHes `draft: existingRelease.draft`, so the installer is attached to
-  # the release in whatever state it is already in.
-  build-macos-intel:
-    needs: verify-versions
-    permissions:
-      contents: write
-
-    uses: ./.github/workflows/build-platform.yml
-    with:
-      runner: macos-latest
-      target: x86_64-apple-darwin
 
   build-android:
     needs: verify-versions
@@ -365,10 +349,7 @@ jobs:
   # were still uploading (issue #291: updaters read "latest" in that
   # window and got 404s on the missing .deb). This job runs only after
   # every gated build has uploaded, verifies every gated installer is on the
-  # draft, and only then makes the release public. The macOS Intel build is
-  # deliberately not in `needs` (see build-macos-intel); its DMG is not
-  # required here either, so a stalled Intel runner can never hold the
-  # release back.
+  # draft, and only then makes the release public.
   publish-release:
     name: Publish release once every asset is uploaded
     needs: [build, build-android, merge-docker-manifest]
@@ -407,9 +388,7 @@ jobs:
 
             missing=""
             # The unsigned Windows Store MSIX is best-effort (continue-on-error
-            # upstream), so it is deliberately not required here. Neither is
-            # the macOS Intel DMG: that build does not gate the release and
-            # attaches to the release whenever its runner turns up.
+            # upstream), so it is deliberately not required here.
             for pattern in \
               "Android-Chromebook-*-${TAG}.apk" \
               "Linux-Debian-ARM64-Home-Energy-Manager-${TAG}.deb" \

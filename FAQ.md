@@ -182,18 +182,37 @@ Or use the `launch.command` convenience script from the project root.
 > Note: The old `spctl --add` command-line workaround is no longer supported on
 > macOS 26.5.
 
-**3. Running the wrong architecture on Apple Silicon** — The **x64 (Intel) .dmg**
-crashes silently under Rosetta on macOS 26.5+ with no error output. Reinstall
-using the **aarch64.dmg** instead.
+**3. Running an old Intel build on Apple Silicon** — An Intel `.dmg` from
+v1.34.0 or earlier crashes silently under Rosetta on macOS 26.5+ with no error
+output. Reinstall using the `macOS-Apple-Silicon-...dmg` download instead.
 
 ---
 
 ### Which macOS download should I use?
 
-On **Apple Silicon (M1/M2/M3/M4/M5)** Macs, use the **aarch64 .dmg** download.
-The x64 (Intel) .dmg may crash silently on macOS 26.5+ under Rosetta.
+Use the `macOS-Apple-Silicon-...dmg` download. It's the only macOS download,
+and it runs on every Mac with Apple Silicon (M1 and later).
 
-On **Intel** Macs, use the **x64 .dmg** download.
+---
+
+### Does HEM still support Intel Macs?
+
+Not as a Mac app any more. GitHub's Intel Mac build machines kept failing to
+turn up, so some releases went out without an Intel download, and Apple has
+stopped making Intel Macs. The last release with an Intel download is
+**v1.34.0**. You can still run HEM on an Intel Mac, though. In order of
+preference:
+
+1. **Docker (recommended).** The Docker image runs natively on an Intel Mac and
+   gets every release. See [Docker on a Mac](./INSTALL.md#docker-on-a-mac),
+   which also covers Colima and a Linux VM for older macOS versions.
+2. **Put Linux on it.** An old Intel Mac makes a good always-on HEM box running
+   Debian, Ubuntu or Linux Mint. See [Linux on an old Mac](./INSTALL.md#linux-on-an-old-mac).
+3. **Stay on v1.34.0.** It's still on the [Releases page](https://github.com/psylsph/home-energy-manager/releases/tag/v1.34.0),
+   but won't get fixes or new features. Back up `~/.givenergy-local/` before
+   installing it over a newer version's settings and history.
+4. **Build it yourself.** See [Building on macOS](./INSTALL.md#building-on-macos);
+   you'll need to rebuild for each new version.
 
 ---
 

@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Removed
+
+- **No more Intel Mac download.** v1.34.0 is the last release with one, and it stays available. On an Intel Mac, run HEM in Docker instead; the install guide's Intel Macs section lists the other options.
+
 ## [1.34.0] - 2026-12-16
 
 ### Added

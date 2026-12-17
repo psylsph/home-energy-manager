@@ -67,7 +67,6 @@ Go to the [**Releases page**](https://github.com/psylsph/home-energy-manager/rel
 |---|---|
 | 🪟 **Windows** | `Windows-MSI-...msi` |
 | 🍎 **Mac with Apple Silicon** (M1/M2/M3/M4) | `macOS-Apple-Silicon-...dmg` |
-| 🍎 **Mac with Intel processor** | `macOS-Intel-...dmg` |
 | 🐧 **Linux x86_64** (Ubuntu, Debian, etc.) | `Linux-Debian-x86_64-...deb` |
 | 🐧 **Linux x86_64** (Fedora, openSUSE, etc.) | `Linux-RPM-x86_64-...rpm` |
 | 🍓 **Raspberry Pi / ARM64 Linux** (Ubuntu, Debian) | `Linux-Debian-ARM64-...deb` |
@@ -81,6 +80,8 @@ To run the MSI if SmartScreen appears:
 2. Click **"Run anyway"**
 
 If the installer itself won't open, right-click the `.msi` → **Properties** → check the **"Unblock"** box → **OK**, then run it again. The `Windows-Store-MSIX-...msix` asset is an unsigned Microsoft Store submission package and is not intended for direct installation.
+
+**Intel Mac users** — there's no Intel Mac download any more (the last one is v1.34.0). Run HEM in Docker instead, or see [Intel Macs](./INSTALL.md#intel-macs) for the other options.
 
 **Mac users** — after opening the `.dmg`, drag the app to your **Desktop** or **Home folder** (not `/Applications`). On first launch, right-click the app → **Open** → **Open** to bypass Gatekeeper. See the [FAQ](./FAQ.md) if you get stuck.
 
@@ -225,7 +226,7 @@ Home Energy Manager supports the inverter models listed below. Real-time monitor
 | Platform | Available as |
 |---|---|
 | Windows | `.msi` installer |
-| macOS (Apple Silicon & Intel) | `.dmg` |
+| macOS (Apple Silicon) | `.dmg` ([Intel Macs](./INSTALL.md#intel-macs): Docker) |
 | Linux (x86_64) | `.deb` and `.rpm` packages |
 | Raspberry Pi (64-bit OS) | `.deb` (ARM64) |
 | Any device with a browser | Access the web UI at `http://your-pi-ip:7337` when running headless |

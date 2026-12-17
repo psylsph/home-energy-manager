@@ -199,7 +199,7 @@ Forgetting the Gateway negate inverts the battery arrow and the derived grid pow
 ## Known issues
 
 - **GNOME Wayland toolbar icon**: `"enableGTKAppId": true` in `tauri.conf.json`; `npm run dev:desktop` refreshes the dev `.desktop` file.
-- **macOS**: minimum 10.15 (Vite output won't parse on 10.14 WebKit). 26.5 blocks ad-hoc signed binaries: "Open Anyway" / `xattr -d com.apple.quarantine`; x86_64 crashes under Rosetta, so ship aarch64; `launch.command` bypasses `/Applications`.
+- **macOS**: minimum 10.15 (Vite output won't parse on 10.14 WebKit). 26.5 blocks ad-hoc signed binaries: "Open Anyway" / `xattr -d com.apple.quarantine`; Intel (x86_64) is no longer built (#543; last Intel DMG v1.34.0), Intel users go to Docker per INSTALL.md; `launch.command` bypasses `/Applications`.
 
 ## Release process
 
@@ -207,7 +207,7 @@ Forgetting the Gateway negate inverts the battery arrow and the derived grid pow
 2. Re-pin the Proxmox bootstrap: `SCRIPT_REF` in `scripts/proxmox/create-lxc.sh` → `vX.Y.Z`, and `INSTALLER_SHA256` (digest of `git show vX.Y.Z:scripts/proxmox/install.sh`) when `install.sh` changed. `tests/scripts/proxmox-lxc.test.sh` fails if the pin trails.
 3. Add a `CHANGELOG.md` heading.
 4. Commit, then **immediately tag** `vX.Y.Z` matching the changelog heading; push both. The tag triggers `.github/workflows/build.yml`.
-5. Platform jobs upload to a **draft**; `publish-release` checks every installer before publishing (#291). The macOS Intel build is not gated: GitHub-hosted Intel capacity stalls for hours, so it attaches its DMG whenever it finishes. If `publish-release` fails, fix and re-run — don't publish by hand.
+5. Platform jobs upload to a **draft**; `publish-release` checks every installer before publishing (#291). If `publish-release` fails, fix and re-run — don't publish by hand.
 
 ### Changelog style
 

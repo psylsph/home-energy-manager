@@ -714,12 +714,12 @@ GitHub Actions workflow (`.github/workflows/build.yml`; the per-platform build
 steps live in the callable `.github/workflows/build-platform.yml`):
 
 - Triggers on tag push (`v*`) or manual dispatch
-- Builds for: macOS (aarch64 + x86_64), Linux (x86_64), Windows (x86_64)
-- macOS DMG is customized: removes `/Applications` symlink (breaks on macOS 26.5+),
-  adds `README.txt` with install instructions
-- Every installer uploads to a draft release; a final job publishes it once the
-  gated builds have all uploaded. The macOS Intel build (scarce GitHub-hosted
-  Intel capacity) is built outside that gate and attaches whenever it finishes
+- Builds for: macOS (aarch64 only; Intel withdrawn in #543), Linux (x86_64 + aarch64), Windows (x86_64), Android
+- macOS DMG is customized: adds `Launch.command` and a `README.txt` telling
+  users to install to the Desktop, since macOS 26.5+ blocks ad-hoc signed apps
+  in `/Applications` (the DMG's `/Applications` shortcut is kept)
+- Every installer uploads to a draft release; a final job publishes it once
+  every build has uploaded
 - Creates GitHub Release with binaries and installers attached
 
 ## Configuration

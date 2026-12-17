@@ -1,10 +1,7 @@
 name: Build platform installer
 
-# One callable build for every platform build.yml ships. It lives in its own
-# file so build.yml can run the macOS Intel build outside the set of jobs the
-# release gate waits for (see build-macos-intel there) without copying the
-# macOS/Linux/Windows steps, and so the tauri-cli pin, DMG customisation and
-# asset naming stay in exactly one place.
+# One callable build for every platform build.yml ships, so the tauri-cli
+# pin, DMG customisation and asset naming stay in exactly one place.
 
 on:
   workflow_call:
@@ -220,15 +217,14 @@ jobs:
           Home Energy Manager — macOS Install Notes
           ======================================
 
-          1. Drag Home Energy Manager.app into the Applications folder
+          1. Drag Home Energy Manager.app to your Desktop, not Applications
+             (macOS 26.5+ blocks ad-hoc signed apps there)
           2. Double-click Launch.command to start the app (auto-handles Gatekeeper)
-             Or open Terminal and run: xattr -d com.apple.quarantine /Applications/Home\ Energy\ Manager.app
+             Or open Terminal and run: xattr -d com.apple.quarantine ~/Desktop/Home\ Energy\ Manager.app
              Or right-click the app → Open → Open
 
           If Gatekeeper still blocks it on first launch:
           System Settings → Privacy & Security → click "Open Anyway"
-
-          For Intel Macs, use the x86_64 (Intel) release.
           EOF
 
           # Rebuild DMG from staging directory.
@@ -289,9 +285,10 @@ jobs:
               arch = arch_label()
 
               if ext_lower == ".dmg":
-                  if "aarch64" in target:
-                      return f"macOS-Apple-Silicon-{product}-{version}.dmg"
-                  return f"macOS-Intel-{product}-{version}.dmg"
+                  # macOS ships for Apple Silicon only (#543).
+                  if "aarch64" not in target:
+                      raise SystemExit(f"unsupported macOS target: {target}")
+                  return f"macOS-Apple-Silicon-{product}-{version}.dmg"
               if ext_lower == ".msi":
                   return f"Windows-MSI-{product}-{version}.msi"
               if ext_lower == ".msix":
@@ -383,8 +380,7 @@ jobs:
 
             | File prefix | Platform |
             |---|---|
-            | `macOS-Apple-Silicon-...dmg` | **macOS** — Apple Silicon (M1/M2/M3/M4) |
-            | `macOS-Intel-...dmg` | **macOS** — Intel |
+            | `macOS-Apple-Silicon-...dmg` | **macOS** — Apple Silicon (M1/M2/M3/M4); Intel Macs: see [Intel Macs](https://github.com/psylsph/home-energy-manager/blob/master/INSTALL.md#intel-macs) |
             | `Windows-MSI-...msi` | **Windows** — MSI installer |
             | `Windows-Store-MSIX-...msix` | **Microsoft Store submission** — unsigned package, not for direct installation |
             | `Linux-Debian-x86_64-...deb` | **Linux** — Debian/Ubuntu (x86_64) |
@@ -395,7 +391,7 @@ jobs:
 
             > **Windows security notice**: Windows SmartScreen may warn that the MSI is from an unknown publisher because the app is not code-signed. The installer is scanned clean by VirusTotal. If your antivirus flags it as malware, please report a security vulnerability at <https://github.com/psylsph/home-energy-manager/issues>.
 
-            > **macOS users**: Drag the app to your Applications folder. On first launch Gatekeeper may block it — open System Settings → Privacy & Security → click "Open Anyway". Or right-click the app → Open. See README.txt inside the DMG for details.
+            > **macOS users**: Drag the app to your Desktop, not Applications (macOS 26.5+ blocks ad-hoc signed apps there), then double-click Launch.command. On first launch Gatekeeper may block it — open System Settings → Privacy & Security → click "Open Anyway". Or right-click the app → Open. See README.txt inside the DMG for details.
 
             ---
 
