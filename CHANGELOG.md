@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.35.2] - 2026-12-18
+
+### Fixed
+
+- **HEM no longer hammers the dongle when a reading stays garbled.** If a setting on the inverter kept reading back as nonsense, HEM re-read it back-to-back without pausing. It now tries a few times and then goes back to its normal polling interval, while real changes, like an EV charger pushing the house past its usual peak, still show within seconds.
+- **A garbled three-phase battery cutoff no longer looks like a real setting.** A corrupted read could turn into a normal-looking percentage. HEM now ignores it and keeps the last good value, or shows nothing until it has one.
+
 ## [1.35.1] - 2026-12-17
 
 ### Fixed
