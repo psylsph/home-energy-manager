@@ -920,7 +920,8 @@ fn decode_holding_0_59(
     raw.enable_discharge = snap.enable_discharge;
 
     // Active power rate: HR(50) — inverter max output percentage (0-100)
-    snap.active_power_rate = get_reg(data, 50) as u8;
+    // Saturate, never wrap: a corrupt 336 must not read as 80 (#555).
+    snap.active_power_rate = u8::try_from(get_reg(data, 50)).unwrap_or(u8::MAX);
 
     // Max battery power from inverter hardware.
     // Per givenergy-modbus: hybrid (DTC "20xx") uses ARM FW version to determine
@@ -1309,14 +1310,14 @@ fn record_raw_pause_registers(snap: &mut InverterSnapshot, mode: u16, start: u16
 ///
 /// HR 1000-1079: Three-phase high configuration block.
 ///
-/// Covers registers HR 1005 (REAL_TIME_CONTROL) and HR 1078
-/// (BATTERY_RESERVE_PERCENT) that the lower config block (1080-1124)
-/// doesn't reach. Additional registers are decoded by the three-phase
+/// Covers registers HR 1002 (active rate) and HR 1078 (the cutoff SOC)
+/// that the lower config block (1080-1124) doesn't reach. Additional registers are decoded by the three-phase
 /// register getter (inverter_threephase.py).
 fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mut RawConfig) {
     // HR 1002: active_rate — max inverter output percentage for every model
     // using the 1000-range layout. This supersedes single-phase HR(50).
-    snap.active_power_rate = get_reg(data, 1002 - 1000) as u8;
+    // Saturate, never wrap (#555); the sanitizer clamps it to 100.
+    snap.active_power_rate = u8::try_from(get_reg(data, 1002 - 1000)).unwrap_or(u8::MAX);
 
     // HR 1063 is the three-phase export power *rate* (0.1% of rated power,
     // 0-1000), not a limit in watts, so it is deliberately not read as one:
@@ -1337,7 +1338,10 @@ fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mu
     // commits pending settings to EEPROM on three-phase models (the mirror of
     // single-phase HR 166 ENABLE_RTC). It is not a persistent setting and is
     // not useful to display, so we skip decoding it here.
-    snap.battery_power_cutoff = Some(get_reg(data, 1078 - 1000) as u8);
+    //
+    // Saturate rather than wrap so a corrupt word (336 -> 80) stays out of
+    // range for the sanitizer, which drops anything over 100 (#555).
+    snap.battery_power_cutoff = Some(u8::try_from(get_reg(data, 1078 - 1000)).unwrap_or(u8::MAX));
 }
 
 fn decode_holding_1080_1124(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawConfig) {
@@ -6316,7 +6320,10 @@ mod tests {
                 "HR 1002 = {corrupt}"
             );
         }
-        assert_eq!(three_phase_high_config_snapshot(60, 20).active_power_rate, 60);
+        assert_eq!(
+            three_phase_high_config_snapshot(60, 20).active_power_rate,
+            60
+        );
     }
 
     #[test]

@@ -3014,6 +3014,17 @@ pub(crate) fn sanitize_snapshot(
             snap.battery_cutoff = p.battery_cutoff.filter(|cutoff| *cutoff <= 100);
             sanitized = true;
         }
+
+        // Three-phase cutoff SOC (HR 1078): the same rule (#555).
+        if snap.battery_power_cutoff.is_some_and(|cutoff| cutoff > 100) {
+            tracing::warn!(
+                raw = ?snap.battery_power_cutoff,
+                prev = ?p.battery_power_cutoff,
+                "Three-phase cutoff out of range - using previous"
+            );
+            snap.battery_power_cutoff = p.battery_power_cutoff.filter(|cutoff| *cutoff <= 100);
+            sanitized = true;
+        }
     } else {
         if !(4..=100).contains(&snap.target_soc) {
             tracing::warn!(
@@ -3038,6 +3049,14 @@ pub(crate) fn sanitize_snapshot(
                 "Battery cutoff out of range - not shown"
             );
             snap.battery_cutoff = None;
+            sanitized = true;
+        }
+        if snap.battery_power_cutoff.is_some_and(|cutoff| cutoff > 100) {
+            tracing::warn!(
+                raw = ?snap.battery_power_cutoff,
+                "Three-phase cutoff out of range - not shown"
+            );
+            snap.battery_power_cutoff = None;
             sanitized = true;
         }
     }
