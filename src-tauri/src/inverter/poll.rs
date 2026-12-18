@@ -2108,12 +2108,23 @@ fn decide_after_cycle(
     // clock, and - if a flap is engaged - advances the stand-down count.
     reconnect.note_good_poll(now);
 
-    let _ = MAX_SANITIZED_REPOLLS;
-    if outcome.sanitized {
-        CycleStep::RepollSanitized
-    } else {
-        CycleStep::WaitForInterval
+    if !outcome.sanitized {
+        streaks.sanitized = 0;
+        return CycleStep::WaitForInterval;
     }
+    // A register stuck out of range is sanitized on every read, so the
+    // immediate re-read is capped: past it, wait for the interval until a
+    // clean cycle resets the count, rather than hitting the dongle
+    // back-to-back forever.
+    if streaks.sanitized >= MAX_SANITIZED_REPOLLS {
+        tracing::debug!(
+            repolls = streaks.sanitized,
+            "Sanitized again - waiting for the interval, not re-reading"
+        );
+        return CycleStep::WaitForInterval;
+    }
+    streaks.sanitized += 1;
+    CycleStep::RepollSanitized
 }
 
 // ---------------------------------------------------------------------------
