@@ -477,7 +477,7 @@ fn build_status(
     value["maintenance"] = json!({"mode":s.battery_maintenance_mode,"phase":maintenance_phase(s.battery_maintenance_mode)});
     value["limits"] = json!({"reserve_soc":s.battery_reserve,"target_soc":s.target_soc,
         "charge_rate_raw":s.charge_rate,"discharge_rate_raw":s.discharge_rate,
-        "battery_power_cutoff_percent":if s.device_type.uses_three_phase_schedule_slots() {Some(s.battery_power_cutoff)} else {None}});
+        "battery_power_cutoff_percent":if s.device_type.uses_three_phase_schedule_slots() {s.battery_power_cutoff} else {None}});
     let mut conditions = Vec::new();
     let mut condition = |present: bool, code: &str, label: &str| {
         if present {
@@ -949,6 +949,19 @@ mod tests {
             assert_eq!(capabilities["force_discharge"], force, "{device_type:?}");
             assert_eq!(capabilities["pause_modes"], pause_modes, "{device_type:?}");
         }
+    }
+
+    /// #555: an unknown HR 1078 is reported as null, not a made-up number.
+    #[test]
+    fn three_phase_cutoff_is_null_when_unknown() {
+        let mut s = snapshot();
+        s.device_type = DeviceType::ThreePhase;
+        s.battery_power_cutoff = None;
+        assert!(status(&s)["limits"]["battery_power_cutoff_percent"].is_null());
+        s.battery_power_cutoff = Some(20);
+        assert_eq!(status(&s)["limits"]["battery_power_cutoff_percent"], 20);
+        s.device_type = DeviceType::ACCoupled;
+        assert!(status(&s)["limits"]["battery_power_cutoff_percent"].is_null());
     }
 
     #[test]

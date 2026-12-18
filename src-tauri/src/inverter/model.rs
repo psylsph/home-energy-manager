@@ -1839,10 +1839,11 @@ pub struct InverterSnapshot {
     /// and GivTCP writes its Battery Cutoff here (hence the name, which
     /// matches GivTCP's `Battery_Power_Cutoff`). Whether it is the on-grid
     /// floor or the EPS cutoff awaits a capture (#542), so HEM only reads it.
-    /// Distinct from `battery_reserve` (HR 1109). 0 on non-3ph models where
-    /// the register is unmapped.
+    /// Distinct from `battery_reserve` (HR 1109). `None` on models that don't
+    /// read the 1000-range block, and when a corrupt read (over 100) leaves
+    /// no good value to fall back on (#555).
     #[serde(default)]
-    pub battery_power_cutoff: u8,
+    pub battery_power_cutoff: Option<u8>,
     /// Battery maintenance mode (HR 1124, three-phase only).
     /// 0=off, 1=discharge, 2=charge, 3=standby (per givenergy-modbus
     /// BatteryMaintenance enum). 0 on non-3ph models.
@@ -2009,7 +2010,7 @@ impl InverterSnapshot {
             gateway_work_mode: 0,
             gateway_fault_codes: Vec::new(),
             first_inverter_serial: String::new(),
-            battery_power_cutoff: 0,
+            battery_power_cutoff: None,
             battery_maintenance_mode: 0,
             solar_arrays: Vec::new(),
             pv1_pct: None,

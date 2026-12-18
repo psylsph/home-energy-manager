@@ -470,7 +470,7 @@ pub(crate) fn carry_forward_three_phase_high_config_values(
     if changed {
         tracing::warn!(
             active_rate_prev = prev.active_power_rate,
-            cutoff_prev = prev.battery_power_cutoff,
+            cutoff_prev = ?prev.battery_power_cutoff,
             "Three-phase high config block missing - carrying forward previous values"
         );
         snap.active_power_rate = prev.active_power_rate;
@@ -6345,7 +6345,7 @@ mod tests {
             let prev = InverterSnapshot {
                 device_type,
                 active_power_rate: 83,
-                battery_power_cutoff: 17,
+                battery_power_cutoff: Some(17),
                 export_limit_w: 5_000,
                 ..Default::default()
             };
@@ -6375,7 +6375,7 @@ mod tests {
                 device_type: DeviceType::ACThreePhase,
                 device_type_code: code.to_string(),
                 active_power_rate: 60,
-                battery_power_cutoff: 80,
+                battery_power_cutoff: Some(80),
                 ..Default::default()
             };
             let fresh = || InverterSnapshot {
@@ -6392,7 +6392,7 @@ mod tests {
                 false,
             ));
             assert_eq!(missed.active_power_rate, 60, "DTC {code}");
-            assert_eq!(missed.battery_power_cutoff, 80, "DTC {code}");
+            assert_eq!(missed.battery_power_cutoff, Some(80), "DTC {code}");
 
             let mut present = fresh();
             assert!(!carry_forward_three_phase_high_config_values(
@@ -6966,6 +6966,74 @@ mod tests {
 
         assert!(sanitize_for_test(&mut snap, None));
         assert_eq!(snap.battery_cutoff, None);
+    }
+
+    // Three-phase cutoff SOC, HR 1078 (#555): same rules as HR 114.
+
+    #[test]
+    fn sanitize_keeps_a_three_phase_cutoff_of_0_to_100() {
+        for cutoff in [0, 4, 15, 100] {
+            let mut snap = base_grid_connected_snap();
+            snap.battery_power_cutoff = Some(cutoff);
+            sanitize_for_test(&mut snap, None);
+            assert_eq!(snap.battery_power_cutoff, Some(cutoff));
+        }
+    }
+
+    #[test]
+    fn sanitize_three_phase_cutoff_above_100_uses_previous_value() {
+        for corrupt in [101, u8::MAX] {
+            let mut prev = base_grid_connected_snap();
+            prev.battery_power_cutoff = Some(15);
+            let mut snap = prev.clone();
+            snap.timestamp = 103;
+            snap.battery_power_cutoff = Some(corrupt);
+
+            assert!(sanitize_for_test(&mut snap, Some(&prev)));
+            assert_eq!(snap.battery_power_cutoff, Some(15), "raw {corrupt}");
+        }
+    }
+
+    #[test]
+    fn sanitize_three_phase_cutoff_above_100_without_previous_is_unknown() {
+        let mut snap = base_grid_connected_snap();
+        snap.battery_power_cutoff = Some(u8::MAX);
+
+        assert!(sanitize_for_test(&mut snap, None));
+        assert_eq!(snap.battery_power_cutoff, None);
+
+        // A previous reading that was itself unknown is no fallback either.
+        let prev = base_grid_connected_snap();
+        let mut snap = prev.clone();
+        snap.timestamp = 103;
+        snap.battery_power_cutoff = Some(u8::MAX);
+        assert!(sanitize_for_test(&mut snap, Some(&prev)));
+        assert_eq!(snap.battery_power_cutoff, None);
+    }
+
+    #[test]
+    fn a_corrupt_three_phase_cutoff_and_active_rate_do_not_drag_each_other() {
+        let mut prev = base_grid_connected_snap();
+        prev.battery_power_cutoff = Some(15);
+        prev.active_power_rate = 40;
+
+        // Corrupt cutoff, fresh good active rate: only the cutoff falls back.
+        let mut snap = prev.clone();
+        snap.timestamp = 103;
+        snap.battery_power_cutoff = Some(u8::MAX);
+        snap.active_power_rate = 60;
+        sanitize_for_test(&mut snap, Some(&prev));
+        assert_eq!(snap.battery_power_cutoff, Some(15));
+        assert_eq!(snap.active_power_rate, 60);
+
+        // Corrupt active rate, fresh good cutoff: the cutoff is kept.
+        let mut snap = prev.clone();
+        snap.timestamp = 103;
+        snap.battery_power_cutoff = Some(20);
+        snap.active_power_rate = u8::MAX;
+        sanitize_for_test(&mut snap, Some(&prev));
+        assert_eq!(snap.battery_power_cutoff, Some(20));
+        assert!(snap.active_power_rate <= 100);
     }
 
     #[test]

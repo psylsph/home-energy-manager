@@ -1337,7 +1337,7 @@ fn decode_holding_1000_1079(data: &[u16], snap: &mut InverterSnapshot, _raw: &mu
     // commits pending settings to EEPROM on three-phase models (the mirror of
     // single-phase HR 166 ENABLE_RTC). It is not a persistent setting and is
     // not useful to display, so we skip decoding it here.
-    snap.battery_power_cutoff = get_reg(data, 1078 - 1000) as u8;
+    snap.battery_power_cutoff = Some(get_reg(data, 1078 - 1000) as u8);
 }
 
 fn decode_holding_1080_1124(data: &[u16], snap: &mut InverterSnapshot, raw: &mut RawConfig) {
@@ -3962,7 +3962,8 @@ mod tests {
         let snap = decode_snapshot(&blocks);
         assert_eq!(snap.device_type, DeviceType::ThreePhase);
         assert_eq!(
-            snap.battery_power_cutoff, 65,
+            snap.battery_power_cutoff,
+            Some(65),
             "HR 1078 battery_power_cutoff must be decoded"
         );
         // battery_reserve (SOC floor) must still come from HR 1109, not HR 1078
@@ -6257,7 +6258,77 @@ mod tests {
         let snap = decode_snapshot(&blocks);
         assert_eq!(snap.device_type, DeviceType::ACThreePhase);
         assert_eq!(snap.active_power_rate, 60, "HR 1002 must supersede HR 50");
-        assert_eq!(snap.battery_power_cutoff, 80);
+        assert_eq!(snap.battery_power_cutoff, Some(80));
+    }
+
+    // --- Three-phase cutoff HR 1078 and active rate HR 1002 (#555) ---
+
+    /// A three-phase decode with HR 1002 (active rate) and HR 1078 (cutoff
+    /// SOC) set in the HR 1000-1079 block.
+    fn three_phase_high_config_snapshot(active_rate: u16, cutoff: u16) -> InverterSnapshot {
+        let mut holding_data = vec![0u16; 60];
+        holding_data[0] = 0x4001; // Three Phase
+        let mut high_config = vec![0u16; 80];
+        high_config[1002 - 1000] = active_rate;
+        high_config[1078 - 1000] = cutoff;
+        decode_snapshot(&[
+            make_block(RegisterType::Holding, 0, 60, "holding_0_59", holding_data),
+            make_block(
+                RegisterType::Holding,
+                1000,
+                80,
+                "holding_1000_1079",
+                high_config,
+            ),
+        ])
+    }
+
+    #[test]
+    fn hr_1078_decodes_0_to_100_as_read() {
+        for cutoff in [0, 4, 100] {
+            assert_eq!(
+                three_phase_high_config_snapshot(50, cutoff).battery_power_cutoff,
+                Some(cutoff as u8)
+            );
+        }
+    }
+
+    #[test]
+    fn hr_1078_out_of_u8_range_saturates_for_the_sanitizer() {
+        // A corrupt word must not wrap to a plausible SOC: 0x0150 (336) is
+        // not 80, and 0x010F (271) is not 15.
+        for corrupt in [0x0150, 0x010F, u16::MAX] {
+            assert_eq!(
+                three_phase_high_config_snapshot(50, corrupt).battery_power_cutoff,
+                Some(u8::MAX),
+                "HR 1078 = {corrupt}"
+            );
+        }
+    }
+
+    #[test]
+    fn hr_1002_out_of_u8_range_saturates_for_the_sanitizer() {
+        // Same wrap as HR 1078: 336 must not read as an 80% active rate.
+        for corrupt in [0x0150, 0x010F] {
+            assert_eq!(
+                three_phase_high_config_snapshot(corrupt, 20).active_power_rate,
+                u8::MAX,
+                "HR 1002 = {corrupt}"
+            );
+        }
+        assert_eq!(three_phase_high_config_snapshot(60, 20).active_power_rate, 60);
+    }
+
+    #[test]
+    fn hr_50_out_of_u8_range_saturates_for_the_sanitizer() {
+        // The single-phase active rate has the same `as u8` cast.
+        let mut blocks = test_blocks();
+        for block in &mut blocks {
+            if block.block.register_type == RegisterType::Holding && block.block.start == 0 {
+                block.data[50] = 0x0150;
+            }
+        }
+        assert_eq!(decode_snapshot(&blocks).active_power_rate, u8::MAX);
     }
 
     /// The All-in-One discharge limit must come from HR 112, not the AC-config
