@@ -1978,6 +1978,27 @@ impl ModelIdentity {
 /// fresh TCP session is forced.
 const MAX_SUSPICIOUS_CYCLES: u8 = 6;
 
+/// Immediate re-reads allowed in a row after sanitized cycles. Past this the
+/// loop waits for the interval until a clean cycle resets the count. It sits
+/// above the sanitizer's release windows, which accept a reading that stays
+/// out of range only after that many sanitized reads in a row, so a real
+/// change (an EV load over the soft limit) still shows within seconds.
+const MAX_SANITIZED_REPOLLS: u8 = 12;
+const _: () = assert!(
+    MAX_SANITIZED_REPOLLS > crate::inverter::sanitizer::SUSPECT_RELEASE_THRESHOLD
+        && MAX_SANITIZED_REPOLLS > crate::inverter::sanitizer::DELTA_CORRECTION_RELEASE_THRESHOLD
+        && MAX_SANITIZED_REPOLLS > crate::inverter::sanitizer::RATE_RELEASE_THRESHOLD
+);
+
+/// Consecutive streaks `decide_after_cycle` keeps across one connection.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct CycleStreaks {
+    /// Cycles in a row matching the dongle memory-leak fingerprint.
+    suspicious: u8,
+    /// Immediate re-reads in a row after a sanitized cycle.
+    sanitized: u8,
+}
+
 /// What one poll cycle produced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CycleOutcome {
@@ -2044,7 +2065,7 @@ enum CycleStep {
 /// forced reconnect unreachable).
 fn decide_after_cycle(
     outcome: CycleOutcome,
-    consecutive_suspicious: &mut u8,
+    streaks: &mut CycleStreaks,
     reconnect: &mut ReconnectController,
     now: Instant,
 ) -> CycleStep {
@@ -2064,29 +2085,30 @@ fn decide_after_cycle(
     }
 
     if outcome.block_suspicious {
-        *consecutive_suspicious += 1;
-        if *consecutive_suspicious >= MAX_SUSPICIOUS_CYCLES {
+        streaks.suspicious += 1;
+        if streaks.suspicious >= MAX_SUSPICIOUS_CYCLES {
             tracing::warn!(
-                suspicious = *consecutive_suspicious,
+                suspicious = streaks.suspicious,
                 max = MAX_SUSPICIOUS_CYCLES,
                 "Persistent fingerprint corruption - forcing reconnect"
             );
             return CycleStep::Reconnect;
         }
         tracing::warn!(
-            suspicious = *consecutive_suspicious,
+            suspicious = streaks.suspicious,
             max = MAX_SUSPICIOUS_CYCLES,
             "Dongle memory-leak corruption detected - skipping broadcast, re-polling immediately"
         );
         return CycleStep::RepollSuspicious;
     }
-    *consecutive_suspicious = 0;
+    streaks.suspicious = 0;
 
     // Fresh, sanitized data reached the UI/history. Resets the sustained-timeout
     // streak, marks the session productive, restarts the flap data-starvation
     // clock, and - if a flap is engaged - advances the stand-down count.
     reconnect.note_good_poll(now);
 
+    let _ = MAX_SANITIZED_REPOLLS;
     if outcome.sanitized {
         CycleStep::RepollSanitized
     } else {
@@ -4330,7 +4352,7 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
                 // here now lives in ReconnectController.)
                 //
                 // Resets to 0 on any successful poll.
-                let mut consecutive_suspicious: u8 = 0;
+                let mut cycle_streaks = CycleStreaks::default();
 
                 // Grace period: for the first few reads after connect, skip
                 // delta sanitization. The dongle can return plausible-but-wrong
@@ -7067,7 +7089,7 @@ pub(crate) async fn run_poll_loop(state: Arc<AppState>) {
 
                     let step = decide_after_cycle(
                         outcome,
-                        &mut consecutive_suspicious,
+                        &mut cycle_streaks,
                         &mut reconnect,
                         Instant::now(),
                     );
@@ -11033,7 +11055,7 @@ mod tests {
     /// before demanding a reconnect (so the tests don't hard-code the constant).
     fn timeouts_until_reconnect() -> u8 {
         let mut reconnect = fresh_reconnect();
-        let mut streak = 0u8;
+        let mut streak = CycleStreaks::default();
         for n in 1..=20u8 {
             let step = decide_after_cycle(
                 CycleOutcome::TRANSIENT_FAILURE,
@@ -11051,7 +11073,7 @@ mod tests {
 
     fn step(
         outcome: CycleOutcome,
-        streak: &mut u8,
+        streak: &mut CycleStreaks,
         reconnect: &mut ReconnectController,
     ) -> CycleStep {
         decide_after_cycle(outcome, streak, reconnect, Instant::now())
@@ -11059,7 +11081,7 @@ mod tests {
 
     #[test]
     fn clean_cycle_waits_for_the_interval() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         assert_eq!(
             step(CycleOutcome::published(false), &mut streak, &mut reconnect),
             CycleStep::WaitForInterval
@@ -11068,23 +11090,77 @@ mod tests {
 
     #[test]
     fn sanitized_cycle_repolls_immediately() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         assert_eq!(
             step(CycleOutcome::published(true), &mut streak, &mut reconnect),
             CycleStep::RepollSanitized
         );
     }
 
+    /// A field that stays out of range (an uninitialised 0xFFFF, say) is
+    /// sanitized on every read. Re-reading at once each time would hit the
+    /// dongle back-to-back forever, so after a few tries HEM waits for the
+    /// interval and keeps waiting until a clean cycle comes back.
+    /// The sanitizer accepts a reading that stays out of range (a real 17 kW
+    /// EV load, a counter that really jumped) only after a run of sanitized
+    /// reads. The cap must leave room for that run back-to-back, or a real
+    /// change would take that many poll intervals to show (#555 review).
+    #[test]
+    fn the_sanitized_repoll_cap_leaves_room_for_the_release_windows() {
+        use crate::inverter::sanitizer::{
+            DELTA_CORRECTION_RELEASE_THRESHOLD, RATE_RELEASE_THRESHOLD, SUSPECT_RELEASE_THRESHOLD,
+        };
+        let longest = SUSPECT_RELEASE_THRESHOLD
+            .max(DELTA_CORRECTION_RELEASE_THRESHOLD)
+            .max(RATE_RELEASE_THRESHOLD);
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
+        for n in 1..=longest {
+            assert_eq!(
+                step(CycleOutcome::published(true), &mut streak, &mut reconnect),
+                CycleStep::RepollSanitized,
+                "sanitized cycle {n} of a {longest}-read release window"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitized_repolls_are_capped_until_a_clean_cycle() {
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
+        for n in 1..=MAX_SANITIZED_REPOLLS {
+            assert_eq!(
+                step(CycleOutcome::published(true), &mut streak, &mut reconnect),
+                CycleStep::RepollSanitized,
+                "sanitized cycle {n}"
+            );
+        }
+        for n in 0..3 {
+            assert_eq!(
+                step(CycleOutcome::published(true), &mut streak, &mut reconnect),
+                CycleStep::WaitForInterval,
+                "a stuck field must not start a new burst (after cap +{n})"
+            );
+        }
+        assert_eq!(
+            step(CycleOutcome::published(false), &mut streak, &mut reconnect),
+            CycleStep::WaitForInterval
+        );
+        assert_eq!(
+            step(CycleOutcome::published(true), &mut streak, &mut reconnect),
+            CycleStep::RepollSanitized,
+            "a clean cycle restores the immediate re-read"
+        );
+    }
+
     #[test]
     fn fingerprint_cycles_repoll_until_the_streak_forces_a_reconnect() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         for n in 1..MAX_SUSPICIOUS_CYCLES {
             assert_eq!(
                 step(CycleOutcome::FINGERPRINT, &mut streak, &mut reconnect),
                 CycleStep::RepollSuspicious,
                 "fingerprint cycle {n}"
             );
-            assert_eq!(streak, n);
+            assert_eq!(streak.suspicious, n);
         }
         assert_eq!(
             step(CycleOutcome::FINGERPRINT, &mut streak, &mut reconnect),
@@ -11095,7 +11171,7 @@ mod tests {
 
     #[test]
     fn a_clean_cycle_resets_the_fingerprint_streak() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         for _ in 1..MAX_SUSPICIOUS_CYCLES {
             step(CycleOutcome::FINGERPRINT, &mut streak, &mut reconnect);
         }
@@ -11103,7 +11179,7 @@ mod tests {
             step(CycleOutcome::published(false), &mut streak, &mut reconnect),
             CycleStep::WaitForInterval
         );
-        assert_eq!(streak, 0);
+        assert_eq!(streak.suspicious, 0);
         // A fresh run of fingerprint cycles must start counting from zero again.
         for n in 1..MAX_SUSPICIOUS_CYCLES {
             assert_eq!(
@@ -11116,10 +11192,10 @@ mod tests {
 
     #[test]
     fn a_sanitized_cycle_also_resets_the_fingerprint_streak() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         step(CycleOutcome::FINGERPRINT, &mut streak, &mut reconnect);
         step(CycleOutcome::published(true), &mut streak, &mut reconnect);
-        assert_eq!(streak, 0);
+        assert_eq!(streak.suspicious, 0);
     }
 
     #[test]
@@ -11127,7 +11203,7 @@ mod tests {
         // Review H2: the fingerprint cycle decoded nothing real, so it must not
         // clear the sustained-timeout streak.
         let limit = timeouts_until_reconnect();
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         for _ in 1..limit {
             assert_eq!(
                 step(CycleOutcome::TRANSIENT_FAILURE, &mut streak, &mut reconnect),
@@ -11146,7 +11222,7 @@ mod tests {
     fn a_published_cycle_clears_the_sustained_timeout_streak() {
         let limit = timeouts_until_reconnect();
         for sanitized in [false, true] {
-            let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+            let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
             for _ in 1..limit {
                 step(CycleOutcome::TRANSIENT_FAILURE, &mut streak, &mut reconnect);
             }
@@ -11171,7 +11247,7 @@ mod tests {
 
     #[test]
     fn a_dead_socket_reconnects_immediately() {
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         assert_eq!(
             step(CycleOutcome::CONNECTION_LOST, &mut streak, &mut reconnect),
             CycleStep::Reconnect
@@ -11181,10 +11257,10 @@ mod tests {
     #[test]
     fn a_failed_poll_leaves_the_fingerprint_streak_alone() {
         // Existing behaviour, pinned: only a decoded cycle resets the streak.
-        let (mut streak, mut reconnect) = (0u8, fresh_reconnect());
+        let (mut streak, mut reconnect) = (CycleStreaks::default(), fresh_reconnect());
         step(CycleOutcome::FINGERPRINT, &mut streak, &mut reconnect);
         step(CycleOutcome::TRANSIENT_FAILURE, &mut streak, &mut reconnect);
-        assert_eq!(streak, 1);
+        assert_eq!(streak.suspicious, 1);
     }
 
     #[test]

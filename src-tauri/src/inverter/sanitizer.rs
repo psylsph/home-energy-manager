@@ -7052,7 +7052,8 @@ mod tests {
         snap.active_power_rate = u8::MAX;
         sanitize_for_test(&mut snap, Some(&prev));
         assert_eq!(snap.battery_power_cutoff, Some(20));
-        assert!(snap.active_power_rate <= 100);
+        // HR 1002 saturates and is clamped, as HR 50 always has been.
+        assert_eq!(snap.active_power_rate, 100);
     }
 
     #[test]
