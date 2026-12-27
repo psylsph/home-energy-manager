@@ -4283,6 +4283,141 @@ mod tests {
             .collect()
     }
 
+    /// A Gateway poll: each All-in-One's SOC and power (0 SOC = not reported).
+    fn gateway_snap(timestamp: i64, soc: [u16; 3], power: [i32; 3]) -> InverterSnapshot {
+        InverterSnapshot {
+            device_type: crate::inverter::model::DeviceType::Gateway,
+            per_aio_soc: soc,
+            per_aio_power: power,
+            ..poll_snap(timestamp, 0, 0.0)
+        }
+    }
+
+    type AioRow = [(Option<i64>, Option<i64>); 3];
+
+    /// Every row's (SOC, power) for the three All-in-Ones, oldest first.
+    fn aio_rows(db: &HistoryDb) -> Vec<AioRow> {
+        let conn = db.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT aio1_soc, aio1_power, aio2_soc, aio2_power, aio3_soc, aio3_power \
+                 FROM readings ORDER BY timestamp",
+            )
+            .unwrap();
+        stmt.query_map([], |r| {
+            Ok([
+                (r.get(0)?, r.get(1)?),
+                (r.get(2)?, r.get(3)?),
+                (r.get(4)?, r.get(5)?),
+            ])
+        })
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+    }
+
+    #[test]
+    fn a_gateway_minute_stores_each_all_in_one() {
+        let db = test_db();
+        db.record_poll(gateway_snap(POLL_NOON + 5, [61, 48, 0], [400, -100, 0]));
+        db.record_poll(gateway_snap(POLL_NOON + 35, [60, 47, 0], [600, -300, 0]));
+        db.close_open_minutes();
+        assert_eq!(
+            aio_rows(&db),
+            [[(Some(60), Some(500)), (Some(47), Some(-200)), (None, None)]],
+            "latest SOC, averaged power, and nothing for a unit that isn't there"
+        );
+    }
+
+    #[test]
+    fn an_idle_all_in_one_stores_zero_power_not_null() {
+        let db = test_db();
+        db.record_poll(gateway_snap(POLL_NOON + 5, [100, 99, 0], [0, 0, 0]));
+        assert_eq!(
+            aio_rows(&db),
+            [[(Some(100), Some(0)), (Some(99), Some(0)), (None, None)]]
+        );
+    }
+
+    #[test]
+    fn an_all_in_one_missing_from_some_polls_keeps_the_polls_it_has() {
+        let db = test_db();
+        for (offset, soc, power) in [(5, 48, 300), (25, 47, 500), (45, 0, 0)] {
+            db.record_poll(gateway_snap(
+                POLL_NOON + offset,
+                [60, soc, 0],
+                [400, power, 0],
+            ));
+        }
+        // The whole of the next minute without it is a gap, not a carry-over.
+        db.record_poll(gateway_snap(POLL_NOON + 65, [59, 0, 0], [400, 0, 0]));
+        db.close_open_minutes();
+        assert_eq!(
+            aio_rows(&db),
+            [
+                [(Some(60), Some(400)), (Some(47), Some(400)), (None, None)],
+                [(Some(59), Some(400)), (None, None), (None, None)],
+            ]
+        );
+    }
+
+    #[test]
+    fn a_corrupt_all_in_one_reading_is_not_stored() {
+        let db = test_db();
+        db.record_poll(gateway_snap(POLL_NOON + 5, [60, 47, 0], [400, 500, 0]));
+        // An impossible SOC, and a power register saturated by the dongle.
+        db.record_poll(gateway_snap(
+            POLL_NOON + 35,
+            [0xFFFF, 46, 0],
+            [900, -32_767, 0],
+        ));
+        db.close_open_minutes();
+        assert_eq!(
+            aio_rows(&db),
+            [[(Some(60), Some(400)), (Some(47), Some(500)), (None, None)]]
+        );
+    }
+
+    #[test]
+    fn a_single_inverter_leaves_the_all_in_one_columns_empty() {
+        let db = test_db();
+        db.record_poll(poll_snap(POLL_NOON + 5, 500, 0.0));
+        db.insert_reading(&poll_snap(POLL_NOON + 65, 500, 0.0));
+        assert_eq!(aio_rows(&db), [[(None, None); 3]; 2]);
+    }
+
+    #[test]
+    fn an_existing_database_gains_the_all_in_one_columns() {
+        let dir = unique_test_dir("givenergy-history-test-aio-mig");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.db");
+        {
+            let db = HistoryDb::open(&path).unwrap();
+            db.record_poll(gateway_snap(POLL_NOON + 5, [60, 47, 0], [400, 500, 0]));
+            let conn = db.conn.lock().unwrap();
+            for unit in 1..=3 {
+                for kind in ["soc", "power"] {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE readings DROP COLUMN aio{unit}_{kind}"
+                    ))
+                    .unwrap();
+                }
+            }
+        }
+        let db = HistoryDb::open(&path).unwrap();
+        db.record_poll(gateway_snap(POLL_NOON + 65, [59, 46, 0], [410, 510, 0]));
+        assert_eq!(
+            aio_rows(&db),
+            [
+                [(None, None); 3],
+                [(Some(59), Some(410)), (Some(46), Some(510)), (None, None)],
+            ],
+            "the old row is kept with nothing recorded for either unit"
+        );
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn ten_second_polls_store_one_averaged_row_per_minute() {
         let db = test_db();
