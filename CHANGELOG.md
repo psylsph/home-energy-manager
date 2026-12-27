@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.36.0] - 2026-12-27
+
+### Added
+
+- **HEM now records each battery behind a Gateway separately.** With more than one All-in-One, history only kept the average of their charge levels, which could hide one battery running down faster than the other. HEM now also saves each one's percentage and power every minute from this version on. The figures are in the history database for anyone doing their own analysis; they aren't on the History page yet.
+
 ## [1.35.2] - 2026-12-18
 
 ### Fixed
