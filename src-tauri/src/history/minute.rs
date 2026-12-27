@@ -15,7 +15,9 @@
 //! neither lost nor over-represented. Everything else — SOC, rates, limits
 //! and the cumulative `today_*` counters — is the latest poll's, and the row
 //! carries the latest poll's own timestamp, so counters are stamped when they
-//! were read. The writer replaces only rows it inserted itself for the same
+//! were read. Behind a Gateway each All-in-One's power is averaged and its SOC
+//! is the latest, over the polls that reported that unit ([`aio_reading`]).
+//! The writer replaces only rows it inserted itself for the same
 //! minute, and never overwrites a row already there; existing history is
 //! never touched.
 //!
@@ -28,6 +30,7 @@ use std::collections::VecDeque;
 
 use super::rate_stamp::RateStamp;
 use crate::inverter::model::InverterSnapshot;
+use crate::inverter::sanitizer::HARD_CORRUPTION_CEILING;
 
 /// Seconds per history bucket.
 pub const BUCKET_SECS: i64 = 60;
@@ -62,6 +65,27 @@ const AVERAGED_READINGS: [fn(&mut InverterSnapshot) -> &mut f32; 10] = [
 const AVERAGED_PERCENT: [fn(&mut InverterSnapshot) -> &mut Option<f64>; 2] =
     [|s| &mut s.pv1_pct, |s| &mut s.pv2_pct];
 
+/// All-in-Ones a Gateway can report.
+pub(super) const AIO_UNITS: usize = 3;
+
+/// SOC (%) and power (W, + = discharging) of All-in-One `unit` (0-based), or
+/// `None` when the poll has no reading for it. The Gateway reports SOC 0 for
+/// a unit that is absent or has dropped out, and the aggregate SOC leaves it
+/// out on the same rule; an impossible SOC or a saturated power register is
+/// dongle corruption.
+pub(super) fn aio_reading(snap: &InverterSnapshot, unit: usize) -> Option<(u16, i32)> {
+    let (soc, power) = (snap.per_aio_soc[unit], snap.per_aio_power[unit]);
+    ((1..=100).contains(&soc) && power.abs() < HARD_CORRUPTION_CEILING).then_some((soc, power))
+}
+
+/// One All-in-One's readings over a minute.
+#[derive(Debug, Clone, Copy, Default)]
+struct AioSums {
+    polls: u32,
+    power: i64,
+    latest_soc: u16,
+}
+
 #[derive(Debug)]
 struct Bucket {
     start: i64,
@@ -70,6 +94,8 @@ struct Bucket {
     reading_sums: [f64; AVERAGED_READINGS.len()],
     /// Sum and count per percentage; polls without a rated array are skipped.
     percent_sums: [(f64, u32); AVERAGED_PERCENT.len()],
+    /// Per All-in-One; polls without a reading for the unit are skipped.
+    aio_sums: [AioSums; AIO_UNITS],
     /// The minute's row as of its latest poll, until it is written.
     pending: Option<InverterSnapshot>,
     /// The rates in force at the minute's first poll, kept for every rewrite
@@ -85,6 +111,7 @@ impl Bucket {
             power_sums: [0; AVERAGED_POWER.len()],
             reading_sums: [0.0; AVERAGED_READINGS.len()],
             percent_sums: [(0.0, 0); AVERAGED_PERCENT.len()],
+            aio_sums: [AioSums::default(); AIO_UNITS],
             pending: None,
             stamp,
         }
@@ -113,6 +140,19 @@ impl Bucket {
                 *count += 1;
             }
             *value = (*count > 0).then(|| *sum / f64::from(*count));
+        }
+        for (unit, sums) in self.aio_sums.iter_mut().enumerate() {
+            if let Some((soc, power)) = aio_reading(snap, unit) {
+                sums.polls += 1;
+                sums.power += i64::from(power);
+                sums.latest_soc = soc;
+            }
+            // SOC 0 is "no reading", so a unit unseen all minute stays empty.
+            snap.per_aio_soc[unit] = sums.latest_soc;
+            snap.per_aio_power[unit] = match sums.polls {
+                0 => 0,
+                polls => (sums.power as f64 / f64::from(polls)).round() as i32,
+            };
         }
     }
 

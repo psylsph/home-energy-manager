@@ -1348,6 +1348,8 @@ fn insert_reading_into(
     } else {
         ("INSERT", " ON CONFLICT(timestamp) DO NOTHING")
     };
+    let [aio1, aio2, aio3]: [_; minute::AIO_UNITS] =
+        std::array::from_fn(|unit| minute::aio_reading(snap, unit));
     let changed = conn.execute(
         &format!("{verb} INTO readings (
             timestamp, solar_power, pv1_power, pv2_power,
@@ -1362,8 +1364,9 @@ fn insert_reading_into(
             today_ac_charge_kwh, home_energy_today_kwh,
             charge_rate, discharge_rate, battery_reserve, target_soc,
             pv1_pct, pv2_pct,
-            import_rate, export_rate, standing_charge_p_per_day
-        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38){on_conflict}"),
+            import_rate, export_rate, standing_charge_p_per_day,
+            aio1_soc, aio1_power, aio2_soc, aio2_power, aio3_soc, aio3_power
+        ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44){on_conflict}"),
         params![
             snap.timestamp,
             snap.solar_power,
@@ -1403,6 +1406,12 @@ fn insert_reading_into(
             stamp.import_rate,
             stamp.export_rate,
             stamp.standing_charge_p_per_day,
+            aio1.map(|(soc, _)| soc),
+            aio1.map(|(_, power)| power),
+            aio2.map(|(soc, _)| soc),
+            aio2.map(|(_, power)| power),
+            aio3.map(|(soc, _)| soc),
+            aio3.map(|(_, power)| power),
         ],
     )?;
     Ok(changed > 0)
@@ -1497,6 +1506,15 @@ impl HistoryDb {
         add_readings_column_if_missing(&conn, "import_rate", "REAL")?;
         add_readings_column_if_missing(&conn, "export_rate", "REAL")?;
         add_readings_column_if_missing(&conn, "standing_charge_p_per_day", "REAL")?;
+
+        // Each All-in-One behind a Gateway (discussion #566): the `soc` column
+        // is their average, which hides one unit falling behind the other.
+        // NULL is "no reading": every other model, an absent unit, and every
+        // earlier row.
+        for unit in 1..=minute::AIO_UNITS {
+            add_readings_column_if_missing(&conn, &format!("aio{unit}_soc"), "INTEGER")?;
+            add_readings_column_if_missing(&conn, &format!("aio{unit}_power"), "INTEGER")?;
+        }
 
         // The newest reading at 100% (issue #426's full-charge reminder)
         // without scanning every reading when there isn't one. Built after
